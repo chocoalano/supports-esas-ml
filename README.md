@@ -853,7 +853,7 @@ Template di `deploy/` — contoh, bukan keputusan sizing:
 | `deploy/systemd/fsa-speech.service` | Runtime Speech: working directory dan env file sendiri (tidak pernah membaca `.env` Face), `HF_HUB_OFFLINE=1`, tanpa jumlah worker atau batas resource |
 | `deploy/systemd/fsa-speech.service.d/limits.conf.example` | **Opsional**: contoh `MemoryMax`, `CPUWeight`, `OOMScoreAdjust` — diisi berdasarkan pengukuran di host itu |
 | `deploy/env/speech.env.example` | Setting runtime Speech, dikelompokkan: mesin, kapasitas, kebijakan API |
-| `deploy/nginx/fsa-zones.conf` | Dua zona `limit_req` (Face dan Speech tidak pernah berbagi jatah) dan upstream |
+| `deploy/nginx/fsa-zones.conf` | Dua zona `limit_req` (Face dan Speech tidak pernah berbagi jatah), dihitung per kunci dan per workspace; batas agregat per kunci sebagai contoh opsional; upstream |
 | `deploy/nginx/fsa.conf` | Rute ke kedua runtime; `/speech/` dengan `client_max_body_size 32m` dan `proxy_read_timeout 120s`; selain rute API → 404 |
 
 Urutannya: pasang dependency (`requirements.txt`), provision model, isi `speech.env`, pasang
@@ -1185,10 +1185,27 @@ Zona pembatas didefinisikan di konteks `http` (biasanya `/etc/nginx/nginx.conf`)
 dalam `server`:
 
 ```nginx
-# Dikunci pada kunci API, bukan pada alamat IP: seluruh trafik datang dari satu server
-# Laravel, sehingga membatasi per-IP akan membatasi semua penyewa sebagai satu.
-limit_req_zone $http_x_api_key zone=faceapi:10m rate=60r/m;
+# Dihitung per kunci API DAN per workspace (header X-Tenant) - bucket yang sama dengan
+# yang dihitung aplikasinya. Bukan per alamat IP: seluruh trafik datang dari satu server
+# Laravel. Bukan pula per kunci saja: satu pemasangan Laravel adalah satu kunci, sehingga
+# semua penyewa akan berbagi satu jatah dan perusahaan pertama yang absen pukul 08:00
+# menghabiskannya untuk semua yang lain.
+#
+# Permintaan tanpa kunci tidak dihitung: ia tidak memakan inference dan dijawab 401.
+map $http_x_api_key $fsa_workspace {
+    ""      "";
+    default "$http_x_api_key|$http_x_tenant";
+}
+
+limit_req_zone $fsa_workspace zone=faceapi:10m rate=60r/m;
 ```
+
+`X-Tenant` diisi pemanggil, jadi zona di atas membatasi satu workspace, bukan kunci yang
+menyebutkannya. Bila deployment menginginkan batas agregat per kunci, tambahkan zona kedua
+yang dikunci pada `$http_x_api_key` dan baris `limit_req` kedua di `location` yang sama —
+nginx menerapkan keduanya. Lajunya keputusan deployment: ia harus di atas total permintaan
+semua workspace pada menit tersibuknya, atau jatah bersama tadi kembali lagi. Contohnya ada
+(dikomentari) di `deploy/nginx/fsa-zones.conf`.
 
 ```nginx
 server {
