@@ -307,7 +307,10 @@ class VerificationService:
             )
 
         image = decode_image(
-            capture, max_side=self._settings.image_max_side, label="Capture"
+            capture,
+            max_side=self._settings.image_max_side,
+            max_pixels=self._settings.image_max_pixels,
+            label="Capture",
         )
         faces = self._engine.detect(image)
 
@@ -464,7 +467,10 @@ class VerificationService:
         for upload in references:
             label = f"Reference image #{upload.index + 1}"
             image = decode_image(
-                upload.payload, max_side=self._settings.image_max_side, label=label
+                upload.payload,
+                max_side=self._settings.image_max_side,
+                max_pixels=self._settings.image_max_pixels,
+                label=label,
             )
             faces = self._engine.detect(image)
             if not faces:

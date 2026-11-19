@@ -67,6 +67,13 @@ class Settings(BaseSettings):
     max_image_bytes: int = 8 * 1024 * 1024
     #: Downscale reference photos whose longest side exceeds this before detection.
     image_max_side: int = 1600
+    #: Refuse a photo whose header declares more pixels than this, before it is
+    #: decoded. `image_max_side` shrinks a picture only *after* decoding it, and
+    #: `max_image_bytes` counts the file, not the picture: a 240 KB PNG declared as
+    #: 16000 x 16000 took ~590 MB to decode, and the format allows far more. 100
+    #: megapixels is above any phone or camera photo anyone enrols with. 0 turns
+    #: the check off.
+    image_max_pixels: int = 100_000_000
     allowed_image_types: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["image/jpeg", "image/png", "image/webp", "image/bmp"]
     )
