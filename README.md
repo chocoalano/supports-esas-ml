@@ -432,9 +432,10 @@ Semua error domain memakai bentuk yang sama:
 | 422 | `invalid_upload` | Jumlah foto salah, file kosong, bukan gambar |
 | 422 | `no_face_detected` | Foto referensi yang berwajah kurang dari minimum |
 | 422 | `video_decode_failed` | Video tidak bisa dibuka / terlalu panjang (diperiksa juga setelah decode, karena WebM dari MediaRecorder sering tidak mencantumkan durasi) |
-| 413 | `payload_too_large` | Foto atau video melewati batas ukuran |
+| 413 | `payload_too_large` | Foto atau video melewati batas ukuran; untuk foto juga batas piksel (`FSA_IMAGE_MAX_PIXELS`, dihitung dari header sebelum gambar didecode — `details` memuat `width`, `height`, `max_pixels`) |
 | 415 | `unsupported_media_type` | Content-type tidak diizinkan |
 | 503 | `engine_unavailable` | Model gagal dimuat |
+| 503 | `busy` | Tidak ada slot inference yang kosong dalam `FSA_INFERENCE_QUEUE_TIMEOUT_SECONDS`; header `Retry-After` dan `details.retry_after_seconds` menyebut kapan mencoba lagi. Ini bukan `429`: yang penuh service-nya, bukan pemanggil yang terlalu sering meminta |
 
 ---
 
@@ -453,6 +454,8 @@ Semua env var berprefix `FSA_`, daftar lengkap ada di `.env.example`. Yang palin
 | `FSA_MODEL_PACK` | `buffalo_l` | Ganti `buffalo_s` untuk CPU lemah (lebih cepat, sedikit kurang akurat) |
 | `FSA_CTX_ID` | `-1` | `-1` CPU, `0` GPU pertama (butuh `onnxruntime-gpu`) |
 | `FSA_MAX_CONCURRENT_INFERENCES` | `2` | Batas request berat yang jalan bersamaan |
+| `FSA_INFERENCE_QUEUE_TIMEOUT_SECONDS` | `20` | Lama maksimum menunggu slot di atas; lewat itu `503 busy`. Jaga di bawah timeout pemanggil (Laravel 45 detik). `0` = tanpa batas |
+| `FSA_IMAGE_MAX_PIXELS` | `100000000` | Foto yang header-nya menyatakan lebih dari ini ditolak `413` sebelum didecode. `0` mematikan |
 | `FSA_CHALLENGE_SECRET` | — | **Wajib diisi di produksi**, sama di semua worker |
 | `FSA_CHALLENGE_TTL_SECONDS` | `120` | Umur token; makin pendek makin sempit peluang replay |
 | `FSA_CHALLENGE_ACTIONS` | 5 aksi | Kolam aksi yang diundi |
@@ -533,7 +536,7 @@ Suite memakai engine palsu, jadi tidak perlu mengunduh model:
 
 ```bash
 make install-test    # atau: pip install -r requirements-test.txt
-make test            # 90 test
+make test            # 181 test
 make lint
 ```
 
@@ -870,6 +873,10 @@ membuat permintaan tanpa kunci dilayani.
 
 ## Batasan yang perlu diketahui
 
+- **Jangan jalankan service ini tanpa reverse proxy di depannya.** FastAPI mem-parse dan
+  men-spool seluruh body multipart *sebelum* API key diperiksa, jadi permintaan tanpa kunci
+  tetap memakai disk dan CPU sebesar ukuran bodynya. Yang membatasinya adalah nginx:
+  `client_max_body_size` dan `limit_req`. Aplikasi sendiri tidak punya batas ukuran body.
 - **Liveness ini bukan anti-spoofing lengkap.** Challenge-response menghadang serangan paling
   umum (foto diangkat, video lama diputar ulang), tapi tidak menghadang deepfake real-time
   atau orang yang benar-benar mengikuti instruksi sambil menyamar. Untuk risiko tinggi,
