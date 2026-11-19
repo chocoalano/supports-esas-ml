@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 
 from anyio import Semaphore, fail_after
 
+from app.core.disconnect import mark_stage
 from app.core.errors import ServiceBusyError
 
 
@@ -23,8 +24,11 @@ async def bounded_slot(limiter: Semaphore, *, timeout: float) -> AsyncIterator[N
     bound (the TTS wall-clock, the audio length cap), and a timeout that cut it
     short would throw away what had already been paid for.
     """
+    mark_stage("queued")
+
     if timeout <= 0:
         async with limiter:
+            mark_stage("running")
             yield
         return
 
@@ -39,6 +43,7 @@ async def bounded_slot(limiter: Semaphore, *, timeout: float) -> AsyncIterator[N
             retry_after_seconds=max(1, math.ceil(timeout)),
         ) from exc
 
+    mark_stage("running")
     try:
         yield
     finally:

@@ -64,6 +64,17 @@ class ServiceBusyError(AppError):
         )
 
 
+class ClientDisconnectedError(AppError):
+    """The caller hung up before the answer was ready.
+
+    499 is nginx's name for it. Nobody is left to read the response, so what matters
+    is that it is raised at all: it is what stops work that nobody is waiting for.
+    """
+
+    code = "client_disconnected"
+    status_code = 499
+
+
 class NoFaceDetectedError(AppError):
     code = "no_face_detected"
     status_code = 422

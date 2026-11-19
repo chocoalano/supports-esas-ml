@@ -6,9 +6,10 @@ import logging
 import time
 from dataclasses import asdict
 
-from fastapi import APIRouter, File, Form, UploadFile
+from fastapi import APIRouter, File, Form, Request, UploadFile
 
 from app.api.deps import ChallengeServiceDep, GuardDep, LivenessServiceDep, SettingsDep
+from app.core.disconnect import until_disconnect
 from app.schemas.liveness import (
     ChallengeAction,
     ChallengeRequest,
@@ -70,6 +71,7 @@ async def create_challenge(
     },
 )
 async def verify_liveness(
+    request: Request,
     caller: GuardDep,
     settings: SettingsDep,
     challenges: ChallengeServiceDep,
@@ -82,7 +84,9 @@ async def verify_liveness(
 
     ensure_content_type(video, settings.allowed_video_types, label="Video")
     async with temp_file(video, max_bytes=settings.max_video_bytes, label="Video") as path:
-        outcome = await liveness.verify(challenge, path)
+        outcome = await until_disconnect(
+            request, lambda: liveness.verify(challenge, path), what="liveness.verify"
+        )
 
     logger.info(
         "liveness caller=%s challenge=%s live=%s actions=%s",

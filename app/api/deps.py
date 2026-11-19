@@ -16,6 +16,7 @@ from fastapi import Depends, Header
 from app.api.security import require_api_key
 from app.api.throttle import FixedWindowLimiter
 from app.core.config import Settings, get_settings
+from app.core.disconnect import CancellableFaceEngine, CancellableFrameSampler
 from app.core.errors import SttDisabledError, TtsDisabledError
 from app.services.challenge import ChallengeService
 from app.services.face_engine import FaceEngine, InsightFaceEngine
@@ -114,8 +115,8 @@ def get_verification_service(
     settings: SettingsDep,
 ) -> VerificationService:
     return VerificationService(
-        engine=engine,
-        sampler=sampler,
+        engine=CancellableFaceEngine(engine),
+        sampler=CancellableFrameSampler(sampler),
         settings=settings,
         limiter=get_inference_limiter(),
     )
@@ -136,8 +137,8 @@ def get_liveness_service(
     settings: SettingsDep,
 ) -> LivenessService:
     return LivenessService(
-        engine=engine,
-        sampler=sampler,
+        engine=CancellableFaceEngine(engine),
+        sampler=CancellableFrameSampler(sampler),
         settings=settings,
         limiter=get_inference_limiter(),
     )
