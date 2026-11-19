@@ -263,3 +263,28 @@ def test_a_slot_wait_that_times_out_is_busy_and_not_a_disconnect():
 
     anyio.run(main)
     assert limiter.value == 1
+
+
+def test_a_running_request_is_not_cancelled_from_outside_so_its_cleanup_can_finish():
+    """Cancelling lands in whatever is blocked at that moment - a provider's generator, say -
+    and its cleanup then stops at the first await. A request that holds a slot is stopped by
+    its own checks instead; until then it runs on, and what it cleans up, it cleans up whole."""
+    limiter = anyio.Semaphore(1)
+    cleaned_up: list[str] = []
+
+    async def work() -> None:
+        async with bounded_slot(limiter, timeout=5):
+            try:
+                await anyio.sleep(0.3)  # running: the client leaves while this is awaited
+            finally:
+                await anyio.sleep(0)  # a checkpoint, as closing a socket is
+                cleaned_up.append("closed")
+
+    async def main() -> None:
+        with pytest.raises(ClientDisconnectedError):
+            await until_disconnect(request_leaving_after(0.1), work, what="test")
+
+    anyio.run(main)
+
+    assert cleaned_up == ["closed"]
+    assert limiter.value == 1

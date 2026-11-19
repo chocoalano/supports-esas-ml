@@ -6,10 +6,14 @@ away - for nobody, while the people still waiting waited longer.
 
 What is done about it depends on how far the request got:
 
-* waiting for a slot       - dropped at once; it never takes one.
+* waiting for a slot       - dropped at once; it never takes one. The only stage that is
+                             cancelled: nothing is running yet, so there is nothing to harm.
 * between two native calls - stopped before the next one (`check_abandoned`, which the
                              engine wrapper below calls). Cooperative: the code that
                              would be interrupted agrees to be, at a point where it is safe.
+                             A running request is never cancelled from outside: cancellation
+                             lands in whatever code is blocked at that moment, and a provider's
+                             own cleanup stops at its first await.
 * inside a native call     - left to finish. ONNX Runtime and CTranslate2 cannot be
                              interrupted from outside, and killing a thread that is
                              inside one is not safe. Its slot is held until it returns
@@ -136,7 +140,14 @@ async def _watch(request: Request, state: Abandonment, scope: anyio.CancelScope)
         await anyio.sleep(POLL_SECONDS)
 
     state.gone.set()
-    scope.cancel()  # stops `work()` at its next await; a native call in a thread finishes first
+
+    # Cancelling is for work that is only waiting. Once it holds a slot it is running,
+    # and a cancellation is delivered into whatever code is blocked at that moment -
+    # a provider's own generator, say, whose cleanup then stops at its first await and
+    # leaves a socket half closed. So a running request is not cancelled: it is stopped
+    # by its own checks (`check_abandoned`), at points where stopping is safe.
+    if state.stage != "running":
+        scope.cancel()
 
 
 def _single(exc: BaseException) -> BaseException:
