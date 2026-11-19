@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 from anyio import Semaphore, to_thread
 
+from app.core.concurrency import bounded_slot
 from app.core.config import Settings
 from app.core.errors import NoFaceDetectedError, ReferenceFacesUnusableError
 from app.schemas.liveness import LivenessReport
@@ -129,7 +130,7 @@ class VerificationService:
         include_best_frame: bool = False,
     ) -> VerificationResponse:
         """Run the (CPU-bound) pipeline in a worker thread, bounded by a semaphore."""
-        async with self._limiter:
+        async with self._slot():
             return await to_thread.run_sync(
                 self._run, references, video_path, challenge, include_best_frame
             )
@@ -147,10 +148,14 @@ class VerificationService:
         CPU-bound model, and letting stills bypass the limiter would let them
         starve the clips sharing the process.
         """
-        async with self._limiter:
+        async with self._slot():
             return await to_thread.run_sync(
                 self._run_image, references, capture, include_capture
             )
+
+    def _slot(self):  # noqa: ANN202 - an async context manager
+        """A place at the model, or `ServiceBusyError` if none frees up in time."""
+        return bounded_slot(self._limiter, timeout=self._settings.inference_queue_timeout_seconds)
 
     # -- pipeline -------------------------------------------------------------
 

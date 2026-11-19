@@ -17,10 +17,18 @@ class AppError(Exception):
     code: str = "error"
     status_code: int = 400
 
-    def __init__(self, message: str, *, details: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        details: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.details = details or {}
+        #: Response headers this error carries with it, e.g. `Retry-After`.
+        self.headers = headers or {}
 
 
 class InvalidUploadError(AppError):
@@ -36,6 +44,24 @@ class PayloadTooLargeError(AppError):
 class UnsupportedMediaError(AppError):
     code = "unsupported_media_type"
     status_code = 415
+
+
+class ServiceBusyError(AppError):
+    """No slot came free within the configured wait.
+
+    503 and not 429: it is the service that is full, not this caller that is asking
+    too often - and 429 is the rate limit's, which a caller answers differently.
+    """
+
+    code = "busy"
+    status_code = 503
+
+    def __init__(self, message: str, *, retry_after_seconds: int) -> None:
+        super().__init__(
+            message,
+            details={"retry_after_seconds": retry_after_seconds},
+            headers={"Retry-After": str(retry_after_seconds)},
+        )
 
 
 class NoFaceDetectedError(AppError):
@@ -79,4 +105,5 @@ def register_exception_handlers(app: FastAPI) -> None:
                     "details": exc.details,
                 }
             },
+            headers=exc.headers or None,
         )
