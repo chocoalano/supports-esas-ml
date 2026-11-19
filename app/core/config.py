@@ -593,6 +593,12 @@ class Settings(BaseSettings):
     #: every value read from a picture, which also catches a wrong letter read with full
     #: confidence - at the price of two more reads per field, so raise ocr_verify_max_rereads.
     ocr_verify_scope: Literal["critical", "all"] = "critical"
+    #: Look at the shapes of an identifier's look-alike characters (O/0, 1/I) against the zeros,
+    #: ones and letters the same page prints plainly. `correct` replaces a character the picture
+    #: contradicts - the correction must still satisfy the caller's schema; `suggest` holds the
+    #: value for review with the correction offered; `off` leaves the engine's reading alone.
+    #: Measured on drawn text only (`scripts/verify_glyphs.py`), never on real scans - see README.
+    ocr_glyph_check: Literal["off", "suggest", "correct"] = "correct"
 
     @property
     def serves_face(self) -> bool:

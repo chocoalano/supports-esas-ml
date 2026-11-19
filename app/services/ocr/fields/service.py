@@ -147,6 +147,7 @@ class FieldExtractionService:
             max_rereads=settings.ocr_verify_max_rereads,
             verify_below=settings.ocr_verify_confidence,
             verify_scope=settings.ocr_verify_scope,
+            glyph_mode=settings.ocr_glyph_check,
         )
 
         return engine.run(
@@ -155,6 +156,7 @@ class FieldExtractionService:
             options,
             deadline=Deadline(settings.ocr_extract_deadline_seconds),
             reread=session.reread if settings.ocr_verify_retry else None,
+            glyphs=session.glyphs,
             languages=languages,
         )
 

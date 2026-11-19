@@ -266,6 +266,19 @@ REREAD_PAD_Y = 0.5
 REREAD_BORDER = 12
 
 
+def crop_word(gray: np.ndarray, box, margin: int = 4) -> np.ndarray | None:  # noqa: ANN001
+    """A word's own pixels with a few pixels of paper around them; None when the box is empty."""
+    height, width = gray.shape
+    x0 = max(0, int(box.x * width) - margin)
+    x1 = min(width, round((box.x + box.width) * width) + margin)
+    y0 = max(0, int(box.y * height) - margin)
+    y1 = min(height, round((box.y + box.height) * height) + margin)
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        return None
+
+    return np.ascontiguousarray(gray[y0:y1, x0:x1])
+
+
 def crop_for_reread(
     gray: np.ndarray,
     box,

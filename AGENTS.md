@@ -139,6 +139,7 @@ app/
   services/ocr/
     service.py           orkestrasi: parameter, upload ke direktori privat, per halaman native/ocr/hybrid, batas piksel, deadline
     tesseract.py         mesin = proses anak (argv list, env sendiri, di-kill + di-reap), parse TSV, OSD
+    glyphs.py            bentuk karakter mirip (O/0, 1/I): kalibrasi dari contoh halaman, bukan ambang tetap
     engine.py factory.py Protocol OcrEngine + pabrik + `library_problem()`
     pdf.py               PDFium di balik satu lock proses; teks native + kotak, render, cat putih
     imaging.py layout.py decode PNG, kontras, rotasi, deskew + map_back; kata → baris/halaman
@@ -236,9 +237,10 @@ enrolment rusak disuruh mendekat ke kamera — instruksi yang mustahil dipenuhi.
 
 | Yang diperiksa | Hasil |
 |---|---|
-| `pytest` (branch Speech) | **1329 passed** (206 Face/Liveness + 326 Speech + 797 OCR, 439 di antaranya ekstraksi field), 1 warning, 129 detik. Termasuk `tests/test_disconnect_live.py`, `test_speech_disconnect.py`, `test_ocr_lifecycle.py` dan `test_ocr_fields_lifecycle.py`, yang membuka uvicorn dan socket sungguhan |
+| `pytest` (branch Speech) | **1399 passed** (206 Face/Liveness + 326 Speech + 867 OCR, 466 di antaranya ekstraksi field), 1 warning, 186 detik. Termasuk `tests/test_disconnect_live.py`, `test_speech_disconnect.py`, `test_ocr_lifecycle.py` dan `test_ocr_fields_lifecycle.py`, yang membuka uvicorn dan socket sungguhan |
 | OCR asli | Tesseract 5.5.4 + `tessdata_fast` 4.1.0 (ind, eng, osd; hash disematkan di `scripts/provision_ocr_languages.py`) dan pypdfium2 5.15.2 / PDFium 159, diverifikasi 2026-11-19 lewat route asli terhadap 19 dokumen sintetis (`scripts/verify_ocr.py`): 18 lulus; satu dokumen bersih **gagal** kriteria angka-persis karena "III" terbaca "111" (CER-nya 1,12%). Bukan bagian suite. Linux dan nginx belum dijalankan |
 | Ekstraksi field asli | Tesseract + `multilingual-e5-small` int8 asli, 4 set × 20–30 dokumen sintetis (`scripts/verify_fields.py`, kriteria dan korpus dibekukan lebih dulu). Jalan pertama tiap set: lihat README ("Hasil evaluasi") — **dua set gagal recall, satu gagal presisi**; kode akhir: nilai kritis diterima 100% persis (n=111–114 per set), halusinasi 0, tetapi presisi `dev` 98,65% dan recall `heldout` 94,0% di bawah target. Angka akhir dipandu pengembangan. **Evaluasi independen (40 dokumen baru, ditulis tanpa akses ke engine, dibekukan lalu dijalankan sekali) GAGAL:** presisi 68,3%, recall teks jelas 51,7%, nilai kritis persis 81,2%, 37 field tak terduga, 9 nilai terkarang diterima (skema/tipe 100%); penyebab utama dan angka lengkap di README ("Evaluasi independen"). Bukan bagian suite |
+| Pembeda karakter mirip (`glyphs.py`) | `scripts/verify_glyphs.py`: kode acak penuh `O/0/I/l/1` di halaman 5 baris, Tesseract asli, font sistem macOS. Set buta-5 (25 wajah font yang tak pernah diukur sebelum kode dibekukan), jalan pertama: kesehatan bukti **100,00%** (829/829 bersih, 806/806 terdegradasi), 0 bacaan benar dirusak; sebelumnya buta-1/3/4 **gagal** (97,9%/98,7%/99,1%) dan memaksa aturan ambang tetap, aturan bendera, dan kelas `I/l` diganti. Cakupan: ±13% salah-baca diperbaiki, ±2% ditahan, ±85% tidak terdeteksi. Pada korpus field: 1 nilai diperbaiki, 0 regresi. Hanya teks yang digambar, bukan pindaian nyata. Bukan bagian suite |
 | Model STT asli | `Systran/faster-whisper-small` (int8, CPU), `model.bin` sha256 `3e305921…`, dimuat offline 3,55 s; 15 berkas audio sintetis lewat route asli pada 2026-11-19. Bukan bagian suite (bobot 460 MB tidak masuk Git) — lihat catatan di §6 |
 | `ruff check .` | **All checks passed** |
 | `pip check` | bersih; menambah Speech tidak menggeser versi paket Face mana pun |
@@ -326,6 +328,13 @@ Ini semua sudah diketahui, terdokumentasi di `README.md:871`, dan dipilih sadar:
 - **`FSA_CORS_ORIGINS` bukan kendali akses.** CORS adalah aturan yang diterapkan browser pada
   dirinya sendiri; curl, klien mobile, dan skrip mengabaikannya. Pemanggil service ini adalah
   server.
+- **Pembeda karakter mirip (`app/services/ocr/glyphs.py`) tidak boleh diberi aturan ambang tetap.**
+  Ambang lebar `0` vs `O` sehat 100% pada 10 font pengembangan dan 97,9% pada 16 font yang belum dilihat;
+  aturan "bendera" salah pada huruf miring; kelas `I/l` tanpa salah satu anggotanya salah menggolongkan `I`
+  berserif. Yang tersisa hanya nol bertanda dan kalibrasi dari contoh halaman itu sendiri, dengan `I` dan `l`
+  satu kelas. Setiap perubahan aturan harus diukur ulang dengan `scripts/verify_glyphs.py` pada font yang
+  belum pernah diukur (set `blind*` yang sudah dipakai bukan bukti lagi) dan tidak boleh merusak satu pun
+  bacaan benar. Teks mentah `/ocr/extract` sengaja tidak diubah.
 - **Lisensi `buffalo_l` non-komersial** (InsightFace). Perlu diperiksa sebelum dipakai di
   produk komersial.
 - **Speech sinkron dan dibatasi.** Panjang audio dibatasi `FSA_STT_MAX_AUDIO_SECONDS` (kebijakan

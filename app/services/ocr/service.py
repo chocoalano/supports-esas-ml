@@ -42,6 +42,7 @@ from app.core.errors import (
     PayloadTooLargeError,
     UnsupportedMediaError,
 )
+from app.services.ocr import glyphs as shapes
 from app.services.ocr import imaging
 from app.services.ocr.engine import OcrEngine
 from app.services.ocr.gate import OcrGate
@@ -497,6 +498,10 @@ class OcrService:
 REREAD_SECONDS = 15.0
 #: Upright pages kept while values on them are read again; more would be pixels held for nothing.
 REREAD_PAGES_KEPT = 2
+#: Words of a page that teach what its zeros and letters look like, and how sure the engine must
+#: have been of them. A page has hundreds; the first few hundred are plenty.
+CALIBRATION_WORDS = 600
+CALIBRATION_CONFIDENCE = 0.80
 
 
 class DocumentSession:
@@ -514,6 +519,7 @@ class DocumentSession:
         self._kind = kind
         self.extraction = extraction
         self._upright: dict[int, object] = {}
+        self._calibrations: dict[int, shapes.Calibration] = {}
         self._rendered = extraction.rendered_pixels
 
     def reread(self, page: int, box: Box, languages: tuple[str, ...], scale: float) -> str | None:
@@ -530,6 +536,37 @@ class DocumentSession:
         text = " ".join(word.text for word in words).strip()
 
         return text or None
+
+    def glyphs(self, page: int, box: Box, text: str) -> list[shapes.Evidence] | None:
+        """What the shapes of the look-alike characters of `text` allow them to be.
+
+        `text` is one word of an OCR'd page, `box` where it stands. The yardstick is the page
+        itself: `_calibration` collects its plain zeros, ones, letters O and I and `l`. None when
+        the page cannot be looked at or the word cannot be measured mark for mark.
+        """
+        gray = self._page(page)
+        crop = imaging.crop_word(gray, box) if gray is not None else None
+        if crop is None:
+            return None
+
+        return shapes.inspect(crop, text, calibration=self._calibration(page, gray))
+
+    def _calibration(self, number: int, gray) -> shapes.Calibration:  # noqa: ANN001
+        if number in self._calibrations:
+            return self._calibrations[number]
+
+        calibration = shapes.Calibration()
+        page = next((p for p in self.extraction.pages if p.page == number), None)
+        words = [w for line in (page.lines if page else []) for w in line.words]
+        for word in words[:CALIBRATION_WORDS]:
+            if word.confidence is None or word.confidence < CALIBRATION_CONFIDENCE:
+                continue  # a text layer has no shapes; a doubtful reading teaches nothing
+            crop = imaging.crop_word(gray, word.box)
+            if crop is not None:
+                calibration.add(crop, word.text)
+        self._calibrations[number] = calibration
+
+        return calibration
 
     def _page(self, number: int):  # noqa: ANN202 - an ndarray, or None
         if number in self._upright:

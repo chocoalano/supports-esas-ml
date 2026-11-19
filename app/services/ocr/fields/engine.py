@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.core.errors import InvalidSchemaError
+from app.services.ocr import glyphs as shapes
 from app.services.ocr.fields.document import DocumentModel, Label, Ref
 from app.services.ocr.fields.lexicon import coverage
 from app.services.ocr.fields.matcher import (
@@ -147,6 +148,10 @@ class _Run:
     max_rereads: int = MAX_REREADS
     verify_below: float = VERIFY_BELOW
     verify_all: bool = False
+    #: `look(page, box, text) -> list[shapes.Evidence] | None`: what the shapes of a word's
+    #: look-alike characters say. None when the check is off or the document has no pictures.
+    look: Any = None
+    glyph_mode: str = "off"
     stats: dict[str, int] = field(default_factory=dict)
     results: dict[str, FieldResult] = field(default_factory=dict)
     ranks: dict[tuple[str, int], tuple[Score, float]] = field(default_factory=dict)
@@ -164,6 +169,7 @@ class FieldEngine:
         max_rereads: int = MAX_REREADS,
         verify_below: float = VERIFY_BELOW,
         verify_scope: str = "critical",
+        glyph_mode: str = "correct",
     ) -> None:
         self._scorer = scorer
         self._max_texts = max_texts
@@ -172,6 +178,7 @@ class FieldEngine:
         self._max_rereads = max_rereads
         self._verify_below = verify_below
         self._verify_scope = verify_scope
+        self._glyph_mode = glyph_mode
 
     # -- the request ---------------------------------------------------------------------------
 
@@ -183,10 +190,12 @@ class FieldEngine:
         *,
         deadline: Any = None,
         reread: Any = None,
+        glyphs: Any = None,
         languages: tuple[str, ...] = ("ind", "eng"),
     ) -> Outcome:
         """`reread(page, box, languages, scale) -> text | None` reads a place on the page again;
-        without it the first reading decides, as it always did."""
+        without it the first reading decides, as it always did. `glyphs(page, box, text)` says what
+        the shapes of a word's look-alike characters allow them to be (`glyphs.py`)."""
         _require_reference_dates(schema.root, options)
         ctx = Context(options.date_order, options.number_style, _infer_style(doc))
 
@@ -212,6 +221,8 @@ class FieldEngine:
         state.reread, state.languages = reread, languages
         state.max_rereads, state.verify_below = self._max_rereads, self._verify_below
         state.verify_all = self._verify_scope == "all"
+        state.glyph_mode = self._glyph_mode
+        state.look = glyphs if self._glyph_mode != "off" else None
         data = self._object(schema.root, state)
 
         return Outcome(
@@ -303,7 +314,10 @@ class FieldEngine:
         if len(distinct[_hashable(chosen.value)]) > 1:
             steps = (*steps, "corroborated")
 
-        look_alike = _look_alike_characters(spec, chosen.value)
+        seen = self._look_at_shapes(spec, st, checked, chosen)
+        look_alike = _look_alike_characters(
+            spec, seen.resolution.text if seen else chosen.value, seen.confirmed if seen else ()
+        )
         if look_alike:
             result = self._fail(spec, st, LOW_CONFIDENCE, "ambiguous_characters", chosen.cand, band)
             result.page, result.source_text, result.refs = checked.page, checked.text, chosen.refs
@@ -311,6 +325,11 @@ class FieldEngine:
             result.steps = (*steps, f"look_alike:{look_alike}")
 
             return result
+
+        if seen is not None and seen.resolution.doubts:
+            return self._shapes_hold(
+                spec, st, checked, chosen, band, steps, "ambiguous_characters", seen
+            )
 
         hard = self._hard_to_read(spec, st, checked, chosen)
         verdict, readings = self._check_by_rereading(spec, st, checked, chosen, hard)
@@ -336,10 +355,22 @@ class FieldEngine:
 
             return result
 
+        value = chosen.value
+        if seen is not None and seen.resolution.replaced:
+            value = self._corrected(spec, st, seen)
+            if value is None:
+                return self._shapes_hold(
+                    spec, st, checked, chosen, band, steps, "glyph_disagrees", seen
+                )
+            steps = (
+                *steps,
+                *(f"glyph_corrected:{i}:{old}>{new}" for i, old, new in seen.resolution.replaced),
+            )
+
         return FieldResult(
             path=spec.path,
             status=EXTRACTED,
-            value=chosen.value,
+            value=value,
             page=checked.page,
             source_text=checked.text,
             refs=chosen.refs,
@@ -350,6 +381,77 @@ class FieldEngine:
             steps=steps,
             required=spec.required,
         )
+
+    def _look_at_shapes(self, spec: FieldSpec, st: _Run, evidence, chosen: Read):  # noqa: ANN001, ANN202
+        """What the shapes of this value's look-alike characters say, or None when not asked.
+
+        Only a critical string that is exactly one word of an OCR'd page: a text layer has no
+        shapes to misread, and a value of several words cannot be matched mark for mark.
+        """
+        if st.look is None or spec.type != "string" or not isinstance(chosen.value, str):
+            return None
+        if len(chosen.refs) != 1 or not is_critical(spec, chosen.value):
+            return None
+
+        ref = chosen.refs[0]
+        if st.doc.method(ref.page) == "native":
+            return None
+        line = st.doc.line(ref.page, ref.line)
+        words = [w for w in line.words if w.start < ref.end and w.end > ref.start] if line else []
+        if len(words) != 1 or words[0].box is None or words[0].text != chosen.value:
+            return None
+        if words[0].confidence is None:
+            return None  # a text layer has no shapes to misread (a hybrid page mixes both)
+
+        found = st.look(ref.page, words[0].box, words[0].text)
+        if not found:
+            return None
+        st.stats["glyph_checked"] = st.stats.get("glyph_checked", 0) + 1
+
+        return _Shapes(shapes.resolve(chosen.value, found), _confirmed(found), found)
+
+    def _corrected(self, spec: FieldSpec, st: _Run, seen: _Shapes) -> Any:
+        """The value the shapes correct it to - or None: not asked to apply it, or the schema,
+        which the caller wrote and the shapes did not, will not have it."""
+        if st.glyph_mode != "correct":
+            return None
+        try:
+            return normalize(spec, seen.resolution.text, st.ctx).value
+        except ValueRejected:
+            return None
+
+    def _shapes_hold(
+        self,
+        spec: FieldSpec,
+        st: _Run,
+        evidence,  # noqa: ANN001
+        chosen: Read,
+        band: list[Cand],
+        steps: tuple[str, ...],
+        reason: str,
+        seen: _Shapes,
+    ) -> FieldResult:
+        """The value is held: the shapes contradict what was read, and either cannot say what
+        it is (`ambiguous_characters`) or were not allowed to decide (`glyph_disagrees`)."""
+        result = self._fail(spec, st, LOW_CONFIDENCE, reason, chosen.cand, band)
+        result.page, result.source_text, result.refs = evidence.page, evidence.text, chosen.refs
+        result.box, result.ocr_confidence = evidence.box, evidence.confidence
+        result.steps = (
+            *steps,
+            *(f"glyph_doubt:{d.index}:{d.char}" for d in seen.resolution.doubts),
+        )
+
+        offered = _alternatives(chosen.value, seen.resolution)
+        for text in offered:
+            try:
+                value = normalize(spec, text, st.ctx).value
+            except ValueRejected:
+                continue
+            result.candidates.append(
+                CandidateInfo(evidence.page, text, 0.0, to_json(spec, value), "glyph")
+            )
+
+        return result
 
     def _check_by_rereading(
         self,
@@ -731,26 +833,76 @@ _LOOK_ALIKES = (
     ("Z", "2"),
     ("G", "6"),
 )
-_TOKEN_BREAKS = re.compile(r"[\s/\\\-_.,:;()\[\]]+")
 _NEXT_TO_EACH_OTHER = [
     re.compile(f"[{letters}]{digit}|{digit}[{letters}]") for letters, digit in _LOOK_ALIKES
 ]
 
 
-def _look_alike_characters(spec: FieldSpec, value: Any) -> str | None:
+@dataclass
+class _Shapes:
+    resolution: shapes.Resolution
+    #: Positions the shapes settle: what the picture shows is what was (or now is) written there.
+    confirmed: frozenset[int]
+    evidence: list[shapes.Evidence]
+
+
+def _confirmed(evidence: list[shapes.Evidence]) -> frozenset[int]:
+    """Positions whose character the picture pins to one kind: a zero, a letter O, a one, or a
+    letter's stroke. A set that spans a digit and a letter settles nothing."""
+    done = set()
+    for item in evidence:
+        if not item.allows:
+            continue
+        kinds = {ch.isdigit() for ch in item.allows}
+        if len(kinds) == 1 and (len(item.allows) == 1 or item.char in item.allows):
+            done.add(item.index)
+
+    return frozenset(done)
+
+
+def _alternatives(read: str, resolution: shapes.Resolution, limit: int = 4) -> list[str]:
+    """What the value would be under each character the picture allows where it doubts."""
+    texts: list[str] = []
+    for doubt in resolution.doubts:
+        for char in sorted(doubt.allows):
+            chars = list(read)
+            chars[doubt.index] = char
+            text = "".join(chars)
+            if text != read and text not in texts:
+                texts.append(text)
+    if resolution.replaced and resolution.text != read:
+        texts.insert(0, resolution.text)
+
+    return texts[:limit]
+
+
+_TOKEN = re.compile(r"[^\s/\\\-_.,:;()\[\]]+")
+
+
+def _look_alike_characters(spec: FieldSpec, value: Any, confirmed=()) -> str | None:  # noqa: ANN001
     """A critical identifier with a letter *beside* the digit it resembles.
 
     `KTR/211/X1/2026` may be a Roman month (`XI`) read with a one, or may truly say X1; the
-    page has nothing that settles it and the engine's own figure cannot, so it is not settled
-    here either - the value is held for a person with what was read. Nothing is replaced. Side
-    by side is where a look-alike is a doubt: `B92800` has a B and an 8 and no doubt at all.
+    page's text has nothing that settles it and the engine's own figure cannot, so it is not
+    settled here either - the value is held for a person with what was read. Nothing is replaced.
+    Side by side is where a look-alike is a doubt: `B92800` has a B and an 8 and no doubt at all.
+
+    What can settle it is the picture: a pair whose look-alike character the shapes pin to one
+    kind (`confirmed`, positions in `value`) is no longer a doubt.
     """
     if spec.type != "string" or not is_critical(spec, value):
         return None
 
-    for token in _TOKEN_BREAKS.split(value):
+    for token in _TOKEN.finditer(value):
+        text = token.group()
         for (letters, digit), pattern in zip(_LOOK_ALIKES, _NEXT_TO_EACH_OTHER, strict=True):
-            if pattern.search(token):
+            for i in range(len(text) - 1):
+                if not pattern.fullmatch(text[i : i + 2]):
+                    continue
+                positions = (token.start() + i, token.start() + i + 1)
+                open_ = [p for p in positions if value[p] in shapes.CONFUSABLE]
+                if open_ and all(p in confirmed for p in open_):
+                    continue  # the picture shows which it is
                 return f"{letters[0]}{digit}"
 
     return None

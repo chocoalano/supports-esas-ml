@@ -1607,6 +1607,74 @@ PYTHONPATH=. .venv/bin/python scripts/verify_fields.py --tessdata <dir> --semant
 PYTHONPATH=. .venv/bin/python scripts/benchmark_fields.py --tessdata <dir> --semantic-dir <dir>
 ```
 
+### Membedakan `O`/`0` dan `1`/`I` dari bentuk huruf (`FSA_OCR_GLYPH_CHECK`)
+
+Mesin membaca `RC-BSOO-109` untuk `RC-BSO0-109` dan melaporkannya dengan yakin: pada kode tanpa kata di
+sekitarnya, hanya bentuk huruf yang bisa membedakan, dan model bahasa hanya melihat katanya. Pada kode acak
+penuh karakter mirip, Tesseract hanya benar 57–68% dari karakter sulit (`0→O`, `O→0`, `l→I`, `I→1`), tergantung font, di **semua**
+font yang diuji. `app/services/ocr/glyphs.py` melihat ulang gambar per karakter untuk **identifier kritis satu
+kata** (string yang memuat digit) pada halaman hasil OCR; halaman dengan teks digital (native) dilewati karena
+tidak ada bentuk yang salah dibaca.
+
+**Tidak ada aturan bentuk yang berlaku di semua font** — itu hasil ukur, bukan dugaan: ambang lebar tetap
+(`0` lebih sempit dari `O`) sehat 100% pada 10 font pengembangan, tetapi **97,9% pada 15 font berbukti (16 dicoba) yang belum
+pernah dilihat** (nol Hoefler Text selebar huruf; `O` American Typewriter hampir selebar angka; angka `1` Gill
+Sans tanpa bendera), sehingga dibuang. Yang dipakai kini hanya dua sumber bukti:
+
+1. **Nol bertanda** — ada garis miring/titik di dalam bulatan: itu nol di font mana pun, tak ada huruf yang begitu.
+2. **Halaman itu sendiri.** Halaman yang sama memuat contoh jelas: nol dan satu di dalam bilangan
+   (`12/10/2026`, `1.250.000`), `O`, `I` dan `l` di dalam kata biasa (`NOMOR`, `Alamat`). Sebuah tanda
+   dinilai mirip kelas mana dari contoh-contoh itu (font dan ukuran yang sama), hanya bila bentuknya jauh
+   lebih dekat ke satu kelas, dan contoh tiap kelas — **semua anggotanya** — cukup (≥ 3) dan terpisah. Bila
+   contoh dua kelas tampak sama, atau tak cukup, jawabannya "tidak diketahui", bukan tebakan.
+
+`I` besar dan `l` kecil dijadikan **satu kelas** ("batang huruf"): di Arial/Helvetica keduanya gambar yang
+sama, dan blur menghapus bedanya di font lain. Yang diklaim hanya digit-vs-huruf (`1` vs `I/l`, `0` vs `O`).
+
+Keputusan engine: karakter yang dibantah gambar dengan **satu** jawaban dikoreksi (mode `correct`; koreksi
+tetap harus lolos `pattern`/`enum`/`format` skema pemanggil — bila tidak, nilai ditahan `glyph_disagrees`);
+bantahan yang jawabannya lebih dari satu ditahan `ambiguous_characters` dengan kandidat; mode `suggest`
+selalu menahan dengan koreksi sebagai saran; `off` memakai bacaan mesin apa adanya. Bukti yang **mengonfirmasi**
+juga melepas penahanan lama "huruf bersebelahan dengan digit mirip" (`X1`/`XI` pada nomor surat) untuk
+pasangan yang karakter ambigunya sudah dipastikan gambar. `source_text` tetap bacaan mesin; koreksi tercatat
+di `normalization` sebagai `glyph_corrected:<indeks>:<dibaca>><jadi>`.
+
+**Hasil terukur** (`scripts/verify_glyphs.py`; kode acak penuh `O/0/I/l/1` di dalam halaman 5 baris, dibaca
+Tesseract asli; font sistem macOS dipakai hanya untuk merender di mesin lokal dan tidak disalin ke repo).
+"Sehat" = karakter sebenarnya selalu ada di dalam himpunan yang disebut gambar — harus 100%, dan tidak boleh
+ada bacaan benar yang dirusak:
+
+| Set (jalan pertama) | Wajah font (dicoba / berbukti) | Sehat | Dirusak | Catatan |
+|---|---|---|---|---|
+| dev, ambang tetap (v1) | 10 / 10 | 100,00% | 0 | dikembangkan di sini |
+| buta-1, ambang tetap (v1) | 16 / 15 | **97,88%** (2172/2219) | **13** | **GAGAL** → ambang tetap dibuang |
+| buta-2, kalibrasi halaman (v3) | 15 / 14 | 100,00% (828/828) | 0 | lalu aturan contoh diperluas karena halaman nyata kekurangan contoh |
+| buta-3, kode setelahnya | 13 / 13 | **98,68%** (824/835) | 0 | **GAGAL**: `I` miring (italic) dianggap bendera, 8 bacaan benar ditahan sia-sia → aturan bendera dibuang |
+| buta-4 | 15 / 15 | **99,05%** (729/736) | **4** | **GAGAL**: `I` berserif terbaca `1` karena halaman hanya punya `l` kecil → kelas wajib punya semua anggota |
+| **buta-5, kode akhir** | 25 / 23 | **100,00% (829/829)** bersih; **100,00% (806/806)** terdegradasi | **0** | font yang tidak pernah diukur sebelum kode dibekukan |
+
+Setiap set "buta" hanya buta pada jalan pertamanya; set yang gagal dipakai untuk memperbaiki, sehingga tidak
+lagi bukti bagi kode sesudahnya — itulah sebabnya ada lima. Cakupan jujur pada kode akhir (buta-5, bersih):
+dari 984 salah-baca mesin, **±13% diperbaiki, ±2% ditahan, ±85% tidak terdeteksi** — terutama `I`↔`l` (tak
+bisa dibedakan secara fisik), halaman tanpa contoh cukup, dan font monospace tanpa tanda pada nolnya.
+Pada korpus field yang ada (engine, Tesseract dan model semantik asli) dampaknya kecil: **1 nilai diperbaiki
+dan benar** (`GKT-0065` → `GKT-0O65`), **0 regresi** di lima split.
+
+Batas yang harus diketahui:
+
+- **Hanya diukur pada teks yang digambar**, tidak pada pindaian nyata (rotasi, JPEG, kertas kusut). Karena itu
+  `suggest` adalah pilihan yang lebih hati-hati sampai dicoba pada dokumen Anda sendiri.
+- `/ocr/extract` (teks mentah) **tidak diubah**: bacaan mesin tetap apa adanya dan `III`→`111` pada fixture
+  `id_letter` tetap ada. Menukar karakter di teks mentah akan mengubah kontraknya tanpa sepengetahuan
+  pemanggil, dan `III`↔`lll` justru kasus `I`/`l` yang tak bisa dipastikan dari gambar.
+- Nilai berisi beberapa kata, nilai tanpa digit (nama), tanggal/angka, dan halaman native tidak diperiksa.
+- Tidak ada pengganti karakter "karena biasanya": tidak ada aturan "di antara digit pasti nol".
+
+```bash
+PYTHONPATH=. .venv/bin/python scripts/verify_glyphs.py --tessdata <dir> --set blind5 --codes 40
+PYTHONPATH=. .venv/bin/python scripts/verify_glyphs.py --tessdata <dir> --set blind5 --codes 40 --degrade
+```
+
 ### Keterbatasan `extract-fields` (bukan bug — jangan diperlakukan sebagai bug)
 
 - **Nilai tanpa label** hanya dikenali bila tanggal/angka diawali kata-kata field (kalimat naratif) —
@@ -1619,7 +1687,8 @@ PYTHONPATH=. .venv/bin/python scripts/benchmark_fields.py --tessdata <dir> --sem
 - **Salah-baca yang diyakini mesin** pada teks bebas (`SQL`→`SOL`, `Jl.`→`Jl`) tidak punya sinyal dan
   diterima; identifier kritis dijaga dengan pembacaan ulang dan penahanan karakter mirip berdampingan,
   yang juga menahan identifier sah seperti `C1`/`X1` untuk ditinjau.
-- Angka romawi/digit (`III` vs `111`, `XI` vs `X1`) tidak diputuskan sepihak: ditahan untuk ditinjau.
+- Angka romawi/digit (`III` vs `111`, `XI` vs `X1`) tidak diputuskan sepihak: ditahan untuk ditinjau —
+  kecuali bila halaman memuat contoh yang cukup untuk membuktikan bentuknya (lihat bagian di atas).
   Pada korpus 17 dari 493 nilai kritis (3,4%; 4,4% di tiga set held-out) ditahan karena pembacaan
   ulang tidak sepakat atau karakter mirip berdampingan — hampir semuanya nomor surat/kontrak/
   batch dengan bulan romawi, termasuk yang sebenarnya terbaca benar.
@@ -1762,7 +1831,7 @@ Suite memakai engine palsu, jadi tidak perlu mengunduh model:
 
 ```bash
 make install-test    # atau: pip install -r requirements-test.txt
-make test            # 1329 test: 206 Face/Liveness, 326 Speech, 797 OCR (439 di antaranya ekstraksi field)
+make test            # 1399 test: 206 Face/Liveness, 326 Speech, 867 OCR (466 di antaranya ekstraksi field)
 make lint
 ```
 
