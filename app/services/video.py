@@ -29,6 +29,20 @@ class SampledVideo:
     fps: float | None = None
     total_frames: int | None = None
     duration_seconds: float | None = None
+    #: The clip had more frames than `max_decoded_frames`, so the rest were never read.
+    #: `total_frames` and `duration_seconds` still describe the whole clip.
+    truncated: bool = False
+
+
+def truncation_warning(sampled: SampledVideo, limit: int) -> str:
+    """What to tell the caller about a clip that was only read as far as the decode cap."""
+    seconds = f" (about {limit / sampled.fps:.0f}s)" if sampled.fps else ""
+
+    return (
+        f"Only the first {limit} frames{seconds} of the clip were examined: it is longer "
+        f"than the decode limit (FSA_MAX_DECODED_FRAMES={limit}). Anything that happens "
+        "after that point was never looked at."
+    )
 
 
 class FrameSampler(Protocol):
@@ -67,8 +81,14 @@ class OpenCVFrameSampler:
             self._enforce_duration(duration)
 
             target = max(1, max_frames or self._settings.max_sampled_frames)
-            stride = self._initial_stride(total_frames, fps, target)
-            kept = self._decode(capture, stride=stride, target=target)
+            # The stride is spread over what will be decoded, not over the whole clip:
+            # decoding stops at `max_decoded_frames`, so a stride worked out from a
+            # clip twice that long used up only half its samples before it did.
+            decodable = (
+                min(total_frames, self._settings.max_decoded_frames) if total_frames else None
+            )
+            stride = self._initial_stride(decodable, fps, target)
+            kept, truncated = self._decode(capture, stride=stride, target=target)
         finally:
             capture.release()
 
@@ -91,6 +111,7 @@ class OpenCVFrameSampler:
             fps=fps,
             total_frames=total_frames or (kept[-1].index + 1),
             duration_seconds=round(duration, 3) if duration else None,
+            truncated=truncated,
         )
 
     def _enforce_duration(self, duration: float | None) -> None:
@@ -118,7 +139,8 @@ class OpenCVFrameSampler:
             return max(1, int(round(fps / 4.0)))
         return 5
 
-    def _decode(self, capture, *, stride: int, target: int) -> list[SampledFrame]:
+    def _decode(self, capture, *, stride: int, target: int) -> tuple[list[SampledFrame], bool]:
+        """The sampled frames, and whether the clip had more than the cap allowed to read."""
         import cv2
 
         kept: list[SampledFrame] = []
@@ -141,11 +163,17 @@ class OpenCVFrameSampler:
                     stride *= 2
             index += 1
 
+        # Reaching the cap is not the same as being cut off by it: a clip of exactly
+        # `max_decoded_frames` was read whole. One more read says which it was.
+        truncated = False
         if index >= self._settings.max_decoded_frames:
-            logger.info(
-                "Stopped decoding at the %d frame cap.", self._settings.max_decoded_frames
-            )
-        return kept
+            more, _ = capture.read()
+            truncated = bool(more)
+            if truncated:
+                logger.info(
+                    "Stopped decoding at the %d frame cap.", self._settings.max_decoded_frames
+                )
+        return kept, truncated
 
 
 def evenly_spaced(frames: list[SampledFrame], target: int) -> list[SampledFrame]:

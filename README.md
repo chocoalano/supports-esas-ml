@@ -536,7 +536,7 @@ Suite memakai engine palsu, jadi tidak perlu mengunduh model:
 
 ```bash
 make install-test    # atau: pip install -r requirements-test.txt
-make test            # 181 test
+make test            # 191 test
 make lint
 ```
 
@@ -877,6 +877,12 @@ membuat permintaan tanpa kunci dilayani.
   men-spool seluruh body multipart *sebelum* API key diperiksa, jadi permintaan tanpa kunci
   tetap memakai disk dan CPU sebesar ukuran bodynya. Yang membatasinya adalah nginx:
   `client_max_body_size` dan `limit_req`. Aplikasi sendiri tidak punya batas ukuran body.
+- **Klip dengan fps tinggi hanya dibaca sampai batas decode.** `FSA_MAX_VIDEO_SECONDS` (60
+  detik) dan `FSA_MAX_DECODED_FRAMES` (1800 frame) hanya sejalan pada 30 fps. Klip 60 fps
+  berdurasi 40 detik lolos batas durasi tetapi dibaca hanya 30 detik pertamanya. Sampel
+  frame disebar di bagian yang dibaca, dan responsnya memuat peringatan di `warnings`
+  (menyebut `FSA_MAX_DECODED_FRAMES`) — gerakan liveness yang terjadi setelah titik itu tidak
+  pernah dilihat. Naikkan batas itu bila kameranya memang fps tinggi.
 - **Liveness ini bukan anti-spoofing lengkap.** Challenge-response menghadang serangan paling
   umum (foto diangkat, video lama diputar ulang), tapi tidak menghadang deepfake real-time
   atau orang yang benar-benar mengikuti instruksi sambil menyamar. Untuk risiko tinggi,

@@ -32,7 +32,7 @@ from app.core.concurrency import bounded_slot
 from app.core.config import Settings
 from app.services.challenge import ACTION_CATALOGUE, Challenge
 from app.services.face_engine import DetectedFace, FaceEngine
-from app.services.video import FrameSampler, SampledFrame
+from app.services.video import FrameSampler, SampledFrame, truncation_warning
 
 logger = logging.getLogger(__name__)
 
@@ -370,9 +370,13 @@ class LivenessService:
             if entry is not None:
                 metrics.append(entry)
 
-        return self._analyzer.analyze(
+        outcome = self._analyzer.analyze(
             metrics,
             challenge.actions,
             frames_sampled=len(sampled.frames),
             challenge_id=challenge.challenge_id,
         )
+        if sampled.truncated:
+            outcome.warnings.append(truncation_warning(sampled, self._settings.max_decoded_frames))
+
+        return outcome
