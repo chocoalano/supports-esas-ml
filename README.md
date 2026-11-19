@@ -536,7 +536,7 @@ Suite memakai engine palsu, jadi tidak perlu mengunduh model:
 
 ```bash
 make install-test    # atau: pip install -r requirements-test.txt
-make test            # 191 test
+make test            # 206 test
 make lint
 ```
 
