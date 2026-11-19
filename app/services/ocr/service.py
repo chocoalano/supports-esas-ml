@@ -1,0 +1,521 @@
+"""OCR: one request in, one array of pages out.
+
+What decides how a page is read, in `mode=auto`:
+
+* The page has a text layer of at least `ocr_native_min_chars` visible characters: that text
+  is the answer (`native`). One character is not "a text layer": a page number on a scan is a
+  text layer, and the page is still a picture.
+* ...and pictures cover a real share of the page: the words the text layer already has are
+  painted out of a render of the page and the rest is read by the engine (`hybrid`). Painting
+  them out is what stops the same words being read twice. Only readable words are kept - a
+  photograph yields noise, and noise is not text.
+* Anything else is read as a picture (`ocr`).
+
+`mode=native` never reads a picture and `mode=ocr` never trusts a text layer; neither is ever
+turned into the other behind the caller's back.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+import shutil
+import tempfile
+import time
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+
+from anyio import to_thread
+from fastapi import UploadFile
+
+from app.core.config import Settings
+from app.core.errors import (
+    AppError,
+    InvalidOcrRequestError,
+    InvalidUploadError,
+    LanguageNotSupportedError,
+    OcrLanguageDataMissingError,
+    PayloadTooLargeError,
+    UnsupportedMediaError,
+)
+from app.services.ocr import imaging
+from app.services.ocr.engine import OcrEngine
+from app.services.ocr.gate import OcrGate
+from app.services.ocr.layout import lines_from_raw, mean_confidence, renumber
+from app.services.ocr.lifecycle import Deadline
+from app.services.ocr.pdf import PageInfo, PdfFile
+from app.services.ocr.types import Box, Line, Page
+
+logger = logging.getLogger(__name__)
+
+CHUNK_SIZE = 1024 * 1024
+#: Declared Content-Types that are not refused outright. Not a boundary - the signature and the
+#: decoder are - but a caller that says `image/jpeg` is told so without a byte being read.
+ACCEPTED_TYPES = {
+    "image/png",
+    "application/pdf",
+    "application/x-pdf",
+    "application/octet-stream",
+}
+#: Pictures covering at least this share of a page make `auto` look for text inside them.
+HYBRID_IMAGE_COVERAGE = 0.15
+#: A word read out of a picture on a page that already has text must be this sure to be kept.
+HYBRID_MIN_CONFIDENCE = 0.60
+MAX_LANGUAGES = 4
+
+
+@dataclass(frozen=True)
+class ExtractionParams:
+    languages: tuple[str, ...]
+    detail: str
+    mode: str
+    page_from: int | None
+    page_to: int | None
+
+
+@dataclass
+class Extraction:
+    pages: list[Page]
+    file_type: str
+    total_pages: int
+    page_from: int
+    page_to: int
+    params: ExtractionParams
+    engine: str
+    engine_version: str
+    processing_ms: int = 0
+    upload_bytes: int = 0
+    rendered_pixels: int = 0
+    queue_wait_ms: int = 0
+
+
+@dataclass
+class _Budget:
+    """Pixels this request may still render, so the cumulative limit is one running total."""
+
+    pixels: int
+    used: int = 0
+
+    def allows(self, pixels: int) -> bool:
+        return self.used + pixels <= self.pixels
+
+    def spend(self, pixels: int) -> None:
+        self.used += pixels
+
+
+class OcrService:
+    def __init__(self, *, engine: OcrEngine, settings: Settings, gate: OcrGate) -> None:
+        self._engine = engine
+        self._settings = settings
+        self._gate = gate
+
+    # -- the request -------------------------------------------------------------------------
+
+    def parameters(
+        self,
+        *,
+        languages: str | None,
+        detail: str,
+        mode: str,
+        page_from: int | None,
+        page_to: int | None,
+    ) -> ExtractionParams:
+        """Check everything that can be checked without the document."""
+        settings = self._settings
+        if page_from is not None and page_to is not None and page_from > page_to:
+            raise InvalidOcrRequestError(
+                "page_from must not be greater than page_to.",
+                details={"field": "page_from", "page_from": page_from, "page_to": page_to},
+            )
+
+        requested = [c for c in _split(languages)] if languages and languages.strip() else None
+        codes = tuple(dict.fromkeys(requested or settings.ocr_default_languages))
+        if not codes or len(codes) > MAX_LANGUAGES:
+            raise InvalidOcrRequestError(
+                f"languages must name between 1 and {MAX_LANGUAGES} languages.",
+                details={"field": "languages"},
+            )
+
+        outside = [c for c in codes if c not in settings.ocr_allowed_languages]
+        if outside:
+            raise LanguageNotSupportedError(
+                "That language is not supported by this service.",
+                details={
+                    "languages": [c[:16] for c in outside],
+                    "allowed": settings.ocr_allowed_languages,
+                },
+            )
+
+        return ExtractionParams(codes, detail, mode, page_from, page_to)
+
+    async def extract(
+        self,
+        upload: UploadFile,
+        params: ExtractionParams,
+        *,
+        kind_hint: str | None = None,
+    ) -> Extraction:
+        """Read the upload. Raises an `AppError` for every refusal; never returns a part."""
+        started = time.perf_counter()
+        settings = self._settings
+
+        declared = (upload.content_type or "").split(";")[0].strip().lower()
+        if declared and declared not in ACCEPTED_TYPES:
+            raise UnsupportedMediaError(
+                "Only PNG and PDF documents are accepted.",
+                details={"supported": ["png", "pdf"]},
+            )
+
+        # Before the upload is read: a language whose data is not installed is a refusal that
+        # costs nothing, and the engine is asked in a thread because it is a child process.
+        installed = await to_thread.run_sync(self._engine.installed_languages)
+        missing = [code for code in params.languages if code not in installed]
+        if missing:
+            raise OcrLanguageDataMissingError(
+                "Language data for this request is not installed on this server.",
+                details={"reason": "language_data_missing", "languages": missing},
+            )
+
+        workdir = Path(tempfile.mkdtemp(prefix="fsa-ocr-", dir=settings.ocr_temp_dir or None))
+        try:
+            os.chmod(workdir, 0o700)  # `mkdtemp` already does; stated, not assumed
+            path = workdir / "document"  # a name this service chose; the client's is never used
+            size, kind = await self._receive(upload, path)
+            self._check_scope(kind, params)
+
+            async with self._gate.slot():
+                waited = time.perf_counter()
+                result = await to_thread.run_sync(partial(self._process, path, kind, params))
+
+            result.upload_bytes = size
+            result.queue_wait_ms = int((waited - started) * 1000)
+            result.processing_ms = int((time.perf_counter() - started) * 1000)
+
+            return result
+        finally:
+            # A directory of one file this service wrote. `rmtree` unlinks; it does not claim
+            # the bytes are gone from the disk, and nothing here says they are.
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    async def _receive(self, upload: UploadFile, path: Path) -> tuple[int, str]:
+        """Copy the upload to `path`, refusing at the byte limit, and say what it is."""
+        limit = self._settings.ocr_max_upload_bytes
+        total = 0
+        head = b""
+
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as handle:
+            while chunk := await upload.read(CHUNK_SIZE):
+                total += len(chunk)
+                if total > limit:
+                    raise PayloadTooLargeError(
+                        f"The upload exceeds the maximum of {limit} bytes.",
+                        details={"limit": "upload_bytes", "max": limit},
+                    )
+                if len(head) < 1024:
+                    head += chunk[: 1024 - len(head)]
+                handle.write(chunk)
+        await upload.close()
+
+        if total == 0:
+            raise InvalidUploadError("The upload is empty.")
+
+        return total, imaging.sniff(head)
+
+    def _check_scope(self, kind: str, params: ExtractionParams) -> None:
+        if kind == "png":
+            if params.mode == "native":
+                raise InvalidOcrRequestError(
+                    "mode=native applies to PDF only; a PNG has no text layer.",
+                    details={"field": "mode"},
+                )
+            if params.page_from not in (None, 1) or params.page_to not in (None, 1):
+                raise InvalidOcrRequestError(
+                    "A PNG is one page; page_from and page_to may only be 1.",
+                    details={"field": "page_from"},
+                )
+
+    # -- reading (a worker thread; nothing here touches the event loop) ----------------------
+
+    def _process(self, path: Path, kind: str, params: ExtractionParams) -> Extraction:
+        deadline = Deadline(self._settings.ocr_processing_deadline_seconds)
+        base = {
+            "params": params,
+            "engine": self._engine.name,
+            "engine_version": self._engine.version(),
+        }
+
+        if kind == "png":
+            gray = imaging.decode_png(
+                path.read_bytes(), max_pixels=self._settings.ocr_max_image_pixels
+            )
+            deadline.checkpoint()
+            page = self._read_picture(1, gray, params, deadline)
+
+            return Extraction(
+                pages=[page], file_type="png", total_pages=1, page_from=1, page_to=1, **base
+            )
+
+        budget = _Budget(self._settings.ocr_max_cumulative_rendered_pixels)
+        with PdfFile(path) as pdf:
+            total = pdf.page_count
+            first = params.page_from or 1
+            last = params.page_to or total
+            if first > total or last > total:
+                raise InvalidOcrRequestError(
+                    f"The document has {total} pages.",
+                    details={"field": "page_to", "total_pages": total},
+                )
+            if last - first + 1 > self._settings.ocr_max_pdf_pages:
+                raise PayloadTooLargeError(
+                    f"Reading {last - first + 1} pages at once exceeds the maximum of "
+                    f"{self._settings.ocr_max_pdf_pages}; use page_from and page_to.",
+                    details={"limit": "pdf_pages", "max": self._settings.ocr_max_pdf_pages},
+                )
+
+            pages: list[Page] = []
+            for number in range(first, last + 1):
+                deadline.checkpoint()  # between pages: the place a departed client is noticed
+                pages.append(self._read_pdf_page(pdf, number, params, deadline, budget))
+
+        result = Extraction(
+            pages=pages,
+            file_type="pdf",
+            total_pages=total,
+            page_from=first,
+            page_to=last,
+            **base,
+        )
+        result.rendered_pixels = budget.used
+
+        return result
+
+    def _read_pdf_page(
+        self,
+        pdf: PdfFile,
+        number: int,
+        params: ExtractionParams,
+        deadline: Deadline,
+        budget: _Budget,
+    ) -> Page:
+        settings = self._settings
+        index = number - 1
+        info = pdf.info(index)
+
+        if params.mode == "ocr":
+            return self._render_and_read(pdf, number, index, info, params, deadline, budget)
+
+        native = pdf.native(index, with_words=True)
+        warnings: list[str] = []
+        if native.lines and not native.boxes_available:
+            warnings.append("Positions are unavailable for this page's text layer.")
+
+        if params.mode == "native":
+            if native.visible_chars == 0:
+                warnings.append(
+                    "The page has no text layer; mode=native does not read pictures. "
+                    "Use mode=auto or mode=ocr."
+                )
+            return _page(number, "native", native.lines, warnings)
+
+        # auto
+        if native.visible_chars < settings.ocr_native_min_chars:
+            if native.visible_chars:
+                warnings.append(
+                    f"The text layer has only {native.visible_chars} visible characters; "
+                    "the page was read as a picture."
+                )
+            return self._render_and_read(
+                pdf, number, index, info, params, deadline, budget, warnings=warnings
+            )
+
+        if info.image_coverage >= HYBRID_IMAGE_COVERAGE:
+            extra = self._read_pictures_on_text_page(
+                pdf, index, info, native.lines, params, deadline, budget
+            )
+            if extra is None:
+                warnings.append(
+                    "Pictures on this page were not read: rendering it would exceed a size limit."
+                )
+            elif extra:
+                lines = renumber([*native.lines, *extra])
+                return _page(number, "hybrid", lines, warnings)
+
+        return _page(number, "native", native.lines, warnings)
+
+    def _render_and_read(
+        self,
+        pdf: PdfFile,
+        number: int,
+        index: int,
+        info: PageInfo,
+        params: ExtractionParams,
+        deadline: Deadline,
+        budget: _Budget,
+        *,
+        warnings: list[str] | None = None,
+    ) -> Page:
+        pixels = self._render_pixels(info)
+        if pixels > self._settings.ocr_max_rendered_page_pixels:
+            raise PayloadTooLargeError(
+                f"Page {number} would render at {pixels} pixels at {self._settings.ocr_render_dpi} "
+                f"dpi; the maximum is {self._settings.ocr_max_rendered_page_pixels}.",
+                details={
+                    "limit": "rendered_pixels",
+                    "page": number,
+                    "max": self._settings.ocr_max_rendered_page_pixels,
+                },
+            )
+        if not budget.allows(pixels):
+            raise PayloadTooLargeError(
+                "The pages of this request would render more pixels than one request may.",
+                details={
+                    "limit": "cumulative_rendered_pixels",
+                    "max": self._settings.ocr_max_cumulative_rendered_pixels,
+                },
+            )
+
+        deadline.checkpoint()
+        budget.spend(pixels)
+        gray = pdf.render_gray(index, self._settings.ocr_render_dpi)
+
+        return self._read_picture(number, gray, params, deadline, warnings=warnings)
+
+    def _read_pictures_on_text_page(
+        self,
+        pdf: PdfFile,
+        index: int,
+        info: PageInfo,
+        native_lines: list[Line],
+        params: ExtractionParams,
+        deadline: Deadline,
+        budget: _Budget,
+    ) -> list[Line] | None:
+        """Lines found in what the text layer does not cover. None: could not be attempted."""
+        pixels = self._render_pixels(info)
+        if pixels > self._settings.ocr_max_rendered_page_pixels or not budget.allows(pixels):
+            return None
+
+        boxes: list[Box] = [
+            word.box for line in native_lines for word in line.words if word.box is not None
+        ]
+        deadline.checkpoint()
+        budget.spend(pixels)
+        gray = imaging.prepare(
+            pdf.render_gray(index, self._settings.ocr_render_dpi, white_out=boxes)
+        )
+        raw = self._engine.recognize(gray, params.languages, deadline)
+        kept = [
+            word
+            for word in raw
+            if word.confidence is not None
+            and word.confidence >= HYBRID_MIN_CONFIDENCE
+            and sum(ch.isalnum() for ch in word.text) >= 2
+        ]
+
+        return lines_from_raw(kept, gray.shape[1], gray.shape[0], with_words=True)
+
+    def _read_picture(
+        self,
+        number: int,
+        gray,  # noqa: ANN001 - ndarray
+        params: ExtractionParams,
+        deadline: Deadline,
+        *,
+        warnings: list[str] | None = None,
+    ) -> Page:
+        gray = imaging.prepare(gray)
+        rotation = 0
+        if self._settings.ocr_auto_rotate:
+            estimate = self._engine.detect_rotation(gray, deadline)
+            if estimate is not None and estimate.degrees:
+                gray = imaging.rotate_clockwise(gray, estimate.degrees)
+                rotation = estimate.degrees
+
+        deadline.checkpoint()
+        height, width = gray.shape
+        level, inverse = imaging.deskew(gray)
+        raw = self._engine.recognize(level, params.languages, deadline)
+        if inverse is not None:
+            # Read on the straightened page; answered in the page as it was turned upright.
+            raw = imaging.map_back(raw, inverse, width, height)
+        lines = lines_from_raw(raw, width, height, with_words=True)
+
+        return _page(number, "ocr", lines, warnings or [], rotation)
+
+    def _render_pixels(self, info: PageInfo) -> int:
+        scale = self._settings.ocr_render_dpi / 72.0
+
+        return math.ceil(info.width_pt * scale) * math.ceil(info.height_pt * scale)
+
+
+def _page(
+    number: int, method: str, lines: list[Line], warnings: list[str], rotation: int = 0
+) -> Page:
+    text = "\n".join(line.text for line in lines)
+    figures = [word.confidence for line in lines for word in line.words]
+
+    return Page(
+        page=number,
+        method=method,
+        status="completed" if text.strip() else "no_text",
+        text=text,
+        confidence=mean_confidence(figures),
+        lines=lines,
+        warnings=warnings,
+        rotation_applied=rotation,
+    )
+
+
+def _split(languages: str) -> list[str]:
+    return [item.strip().lower() for item in languages.replace("+", ",").split(",") if item.strip()]
+
+
+__all__ = ["sweep_stale_workdirs", "ExtractionParams", "Extraction", "OcrService", "AppError"]
+
+
+#: How old a working directory must be before it is taken to belong to nobody. Far more than a
+#: request can last (the deadline is 90 s by default and the queue wait is on top of it), so a
+#: directory this old cannot be a request in flight - in this worker or in another sharing the
+#: same temporary directory.
+STALE_WORKDIR_SECONDS = 3600
+
+
+def sweep_stale_workdirs(
+    directory: str | None, *, older_than_seconds: int = STALE_WORKDIR_SECONDS
+) -> int:
+    """Remove working directories a dead process left behind; return how many.
+
+    A request removes its own directory in a `finally`, which does not run when the process is
+    killed outright (`kill -9`, the OOM killer, a crash). What it was reading - somebody's
+    document - would then stay on disk for ever. At boot, directories named like this service's
+    own and old enough to belong to nobody are removed.
+
+    Only real directories (a symlink is never followed), only those whose name starts with the
+    prefix this service uses, only those untouched for `older_than_seconds`. Anything else in the
+    directory is not this service's to remove. `rmtree` unlinks; it does not erase the disk.
+    """
+    root = Path(directory or tempfile.gettempdir())
+    cutoff = time.time() - older_than_seconds
+    removed = 0
+
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return 0
+
+    for entry in entries:
+        try:
+            if (
+                entry.name.startswith("fsa-ocr-")
+                and entry.is_dir(follow_symlinks=False)
+                and entry.stat(follow_symlinks=False).st_mtime < cutoff
+            ):
+                shutil.rmtree(entry.path, ignore_errors=True)
+                removed += 1
+        except OSError:
+            continue
+
+    return removed

@@ -11,11 +11,18 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse
 
-from app.api.deps import get_challenge_service, get_face_engine, get_stt_engine
-from app.api.routes import health, liveness, speech, verify
+from app.api.deps import (
+    get_challenge_service,
+    get_face_engine,
+    get_ocr_engine,
+    get_stt_engine,
+)
+from app.api.routes import health, liveness, ocr, speech, verify
 from app.core.config import RuntimeRole, Settings, get_settings
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging
+from app.services.ocr.factory import library_problem
+from app.services.ocr.service import sweep_stale_workdirs
 from app.services.speech.providers import stt_provisioning_problem
 
 logger = logging.getLogger(__name__)
@@ -38,6 +45,12 @@ SPEECH_DESCRIPTION = (
     "`/speech/synthesize` turns text into MP3. Voices are this service's own "
     "aliases, listed by `/speech/voices`; no provider's identifiers are part of "
     "the contract. Nothing is persisted."
+)
+
+OCR_DESCRIPTION = (
+    "OCR: `/ocr/extract` reads a PNG or a PDF and returns its text as an array of pages, "
+    "each with lines, positions and the engine's own confidence. `/ocr/ready` says whether "
+    "it could. Nothing is persisted."
 )
 
 
@@ -94,7 +107,53 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             "process with FSA_RUNTIME_ROLE=speech.",
             settings.runtime_role.value,
         )
+    if settings.serves_ocr:
+        _start_ocr(settings)
+    elif settings.ocr_enabled:
+        logger.warning(
+            "FSA_OCR_ENABLED is set, but FSA_RUNTIME_ROLE=%s mounts no OCR endpoints, so it has "
+            "no effect here. OCR is served by its own process with FSA_RUNTIME_ROLE=ocr.",
+            settings.runtime_role.value,
+        )
     yield
+
+
+def _start_ocr(settings: Settings) -> None:
+    """Say at boot what would otherwise surface as a 503 on the first document.
+
+    Logged, never raised: an OCR runtime without its engine still starts and still answers
+    `/ocr/ready` - with why not - and a Face or Speech runtime is not involved at all.
+    """
+    if settings.runtime_role is RuntimeRole.ALL:
+        logger.warning(
+            "FSA_RUNTIME_ROLE=all serves OCR with Face and Speech in one process. That is for "
+            "development and tests; in production each runs as its own process."
+        )
+
+    if not settings.ocr_enabled:
+        logger.warning(
+            "FSA_RUNTIME_ROLE=%s mounts the OCR endpoints, but FSA_OCR_ENABLED is off: every "
+            "OCR request will be refused with 503.",
+            settings.runtime_role.value,
+        )
+        return
+
+    # Documents a killed process left on disk: removed before anything new is read.
+    if swept := sweep_stale_workdirs(settings.ocr_temp_dir):
+        logger.warning(
+            "Removed %d OCR working director%s a dead process left behind.",
+            swept,
+            "y" if swept == 1 else "ies",
+        )
+
+    status = get_ocr_engine().readiness()
+    problem = library_problem() or (None if status.ready else status.reason)
+    if problem:
+        logger.error(
+            "OCR is enabled but cannot read documents: %s. Requests will be refused with 503 "
+            "until this is fixed. See scripts/provision_ocr_languages.py.",
+            problem,
+        )
 
 
 def _start_speech(settings: Settings) -> None:
@@ -145,6 +204,7 @@ def create_app() -> FastAPI:
             for part, served in (
                 (FACE_DESCRIPTION, settings.serves_face),
                 (SPEECH_DESCRIPTION, settings.serves_speech),
+                (OCR_DESCRIPTION, settings.serves_ocr),
             )
             if served
         ),
@@ -173,6 +233,9 @@ def create_app() -> FastAPI:
 
     if settings.serves_speech:
         app.include_router(speech.router, prefix=settings.api_prefix)
+
+    if settings.serves_ocr:
+        app.include_router(ocr.router, prefix=settings.api_prefix)
 
     return app
 

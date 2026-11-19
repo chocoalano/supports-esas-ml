@@ -20,3 +20,13 @@ edge-tts~=7.2.8
 # tiga build FFmpeg berbeda untuk satu codebase. 17.x adalah yang tertinggi yang
 # tersedia di ketiganya.
 av>=17.1,<18
+
+# --- OCR (hanya dipakai FSA_RUNTIME_ROLE=ocr/all; di-import lazy) ------------------
+# Mesin OCR-nya sendiri, Tesseract, adalah program native yang dipasang oleh sistem
+# operasi (apt install tesseract-ocr / brew install tesseract) dan dijalankan sebagai
+# proses anak - bukan paket Python. Data bahasa disediakan oleh
+# scripts/provision_ocr_languages.py. OpenCV (di atas) dipakai ulang untuk gambar.
+# pypdfium2 membawa PDFium sendiri (BSD-3/Apache-2.0); mayor 5 adalah API yang dites.
+pypdfium2>=5.0,<6
+# Decode PNG (palet, 16-bit, alpha). >=10.1: font bawaan yang bisa diberi ukuran dipakai tes.
+Pillow>=10.1,<13

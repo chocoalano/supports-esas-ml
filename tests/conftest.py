@@ -540,3 +540,8 @@ def speech_client(
 ):
     with make_speech_client(speech_settings, stt_engine, tts_engine) as test_client:
         yield test_client
+
+
+# The OCR fixtures live beside the OCR fakes; importing them here is what makes them available
+# to every test file, as the Speech fixtures above are.
+from tests.ocr_fixtures import ocr_client, ocr_engine, ocr_settings  # noqa: E402,F401

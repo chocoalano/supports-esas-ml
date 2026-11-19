@@ -957,13 +957,334 @@ Detail teknis (library, device, path) hanya ada di log, tidak di respons.
 
 ---
 
+## Modul OCR (PNG/PDF → teks)
+
+Service ekstraksi teks dokumen yang berdiri sendiri: kirim satu file PNG atau PDF lewat HTTP
+POST, terima array halaman berisi teks, baris, posisi, dan confidence dari mesin OCR. Ia hanya
+membaca dokumen. Ia **tidak** menafsirkan isinya (tidak ada persetujuan, validasi legalitas,
+pembuatan data karyawan, atau posting transaksi) dan **tidak** menulis ke database mana pun:
+itu urusan aplikasi pemanggil.
+
+### Format dan cara membaca
+
+| Input | Perlakuan |
+|---|---|
+| PNG | Satu halaman, selalu OCR. Transparansi diratakan ke latar putih; diputar tegak (0/90/180/270°) bila mesin yakin; diluruskan bila miring sampai ±10°. |
+| PDF dengan teks digital | Teks bawaan PDF diambil apa adanya (`method: native`). Tidak melewati OCR. |
+| PDF hasil scan | Halaman dirender pada `FSA_OCR_RENDER_DPI` lalu di-OCR (`method: ocr`). |
+| PDF campuran | Diputuskan **per halaman**; halaman 1 bisa `native` dan halaman 2 `ocr`. |
+| Halaman dengan teks digital **dan** gambar berisi teks | Teks bawaan dicat putih dari hasil render, sisanya di-OCR, lalu digabung (`method: hybrid`). Hanya kata dengan confidence ≥ 0,60 yang dipakai, supaya foto tidak menghasilkan "teks" derau. |
+| Jenis lain (JPEG, GIF, WebP, …) | Ditolak `415`. Yang menentukan jenis file adalah byte awalnya, bukan nama file atau Content-Type. |
+
+`mode=auto` (default) memilih per halaman: teks bawaan dianggap memadai bila punya setidaknya
+`FSA_OCR_NATIVE_MIN_CHARS` (20) karakter terlihat. **Satu karakter bukan "lapisan teks"**: nomor
+halaman pada hasil scan adalah teks, dan halamannya tetap gambar. `mode=native` tidak pernah
+berubah diam-diam menjadi OCR (halaman tanpa teks bawaan dijawab `no_text` dengan peringatan),
+dan `mode=ocr` tidak pernah mempercayai teks bawaan.
+
+### Arsitektur dan isolasi
+
+Role runtime ketiga, `FSA_RUNTIME_ROLE=ocr`, di samping `face` dan `speech` (dan `all`, hanya
+untuk development/test). Proses OCR hanya memasang `/api/v1/ocr/*` dan `/api/v1/health`; tidak
+memuat model Face, Liveness, STT, atau TTS, dan runtime Face/Speech tidak memuat pustaka PDF
+maupun gambar. Semua itu dibuktikan lewat `sys.modules` di proses terpisah
+(`tests/test_ocr_isolation.py`).
+
+- **Kapasitas sendiri.** Semaphore dan antrean OCR (`OcrGate`) milik OCR; tidak memakai
+  `get_inference_limiter()` Face maupun limiter STT/TTS.
+- **Mesin = proses anak.** Tesseract dijalankan sebagai proses terpisah dengan daftar argumen
+  (tanpa shell) dan environment sendiri yang tidak memuat kunci API. Karena itu satu hal yang
+  tidak bisa ditawarkan Face/Speech bisa ditawarkan di sini: saat klien pergi atau deadline
+  habis, prosesnya **di-kill dan di-reap** (hard cancellation pada Tesseract).
+- **PDFium diserialisasi.** PDFium tidak thread-safe, jadi seluruh panggilannya memegang satu
+  lock proses; Tesseract, tempat waktu habis, berjalan di luar lock. Setiap halaman, teks, bitmap,
+  dan dokumen ditutup deterministik.
+- **Opsional.** Tesseract, pypdfium2, atau Pillow yang tidak terpasang tidak menggagalkan boot
+  runtime mana pun; OCR menjawab `503` dengan `details.reason` yang jelas.
+
+### Instalasi
+
+```bash
+# Mesin OCR: program native dari sistem operasi, bukan paket Python.
+sudo apt install tesseract-ocr          # Ubuntu 22.04/24.04 (membawa eng + osd)
+brew install tesseract                  # macOS
+
+make install                            # pypdfium2 dan Pillow ikut terpasang
+
+# Data bahasa (ind + eng + osd), dari tessdata_fast pada tag terkunci, hash SHA-256 diperiksa:
+cp deploy/env/ocr.env.example /opt/face-api/ocr.env     # lalu edit kunci API-nya
+scripts/provision_ocr_languages.py --env-file /opt/face-api/ocr.env
+```
+
+Request tidak pernah mengunduh data bahasa. Bahasa yang diizinkan tetapi datanya belum ada
+dijawab `503 ocr_language_data_missing` dengan nama bahasanya.
+
+### Menjalankan secara manual
+
+```bash
+FSA_RUNTIME_ROLE=ocr FSA_OCR_ENABLED=true FSA_OCR_TESSDATA_DIR=/opt/face-api/models/tessdata \
+  FSA_API_KEYS=laravel:RAHASIA .venv/bin/uvicorn app.main:app --port 8003
+```
+
+Produksi memakai `deploy/systemd/fsa-ocr.service`, `deploy/env/ocr.env.example`, dan lokasi
+`/api/v1/ocr/` di `deploy/nginx/fsa.conf` (batas body 25 MB, `proxy_read_timeout 120s`). Karena
+OCR dan Face berebut CPU di host yang sama (terukur: Face ±1,7× lebih lambat saat dua request OCR
+berjalan), pada host bersama batasi OCR dengan `CPUQuota` (`fsa-ocr.service.d/limits.conf.example`)
+atau beri host sendiri.
+
+### Health dan readiness
+
+`GET /api/v1/ocr/ready` terbuka seperti `/health` (probe tidak punya kunci). `200` bila OCR siap
+membaca dokumen; `503` dengan `{"status":"not_ready","reason": ...}` bila tidak:
+`disabled`, `engine_not_installed`, `engine_failed_to_run`, `language_data_missing`,
+`pdf_reader_not_installed`, `image_library_not_installed`. Tidak ada path atau pesan pustaka di
+dalamnya. `/api/v1/health` di runtime OCR tetap melaporkan kontrak Face (`model_loaded: false`
+adalah hal biasa di sini), sama seperti di runtime Speech.
+
+### `POST /api/v1/ocr/extract`
+
+`multipart/form-data`, dengan `X-API-Key` (dan `X-Tenant` bila ada, seperti rute lain).
+
+| Field | Wajib | Nilai |
+|---|---|---|
+| `file` | ya | PNG atau PDF |
+| `languages` | tidak | kode Tesseract, dipisah `,` atau `+` (default `ind,eng`); harus ada di `FSA_OCR_ALLOWED_LANGUAGES` |
+| `detail` | tidak | `page` (hanya teks halaman, `lines` kosong) · `line` (default) · `word` (setiap baris membawa `words`) |
+| `mode` | tidak | `auto` (default) · `native` (hanya PDF) · `ocr` |
+| `page_from`, `page_to` | tidak | mulai dari 1; PNG hanya boleh 1. Rentang yang dipilih adalah lingkup request, bukan hasil sebagian. |
+
+Field di luar tabel ditolak `422`. Header `X-Request-ID` dari pemanggil dipakai bila berbentuk
+wajar (`[A-Za-z0-9._-]{8,64}`), kalau tidak dibuat baru; ia dikembalikan di header dan di `request_id`.
+
+```json
+{
+  "success": true,
+  "request_id": "9f3c1c2e5b7a4e0c8d1a6f2b3c4d5e6f",
+  "data": [
+    {
+      "page": 1,
+      "method": "ocr",
+      "status": "completed",
+      "text": "Faktur Penjualan No: INV/2026/0042\nTotal Rp 1.132.200,00 (lunas)",
+      "confidence": 0.9425,
+      "lines": [
+        {
+          "index": 0,
+          "text": "Faktur Penjualan No: INV/2026/0042",
+          "confidence": 0.944,
+          "bounding_box": {
+            "x": 0.067647,
+            "y": 0.055,
+            "width": 0.443529,
+            "height": 0.02
+          }
+        },
+        {
+          "index": 1,
+          "text": "Total Rp 1.132.200,00 (lunas)",
+          "confidence": 0.9409,
+          "bounding_box": {
+            "x": 0.065882,
+            "y": 0.091818,
+            "width": 0.355294,
+            "height": 0.020454
+          }
+        }
+      ],
+      "rotation_applied": 0
+    }
+  ],
+  "meta": {
+    "schema_version": "1.0",
+    "file_type": "png",
+    "total_pages": 1,
+    "processed_pages": 1,
+    "page_from": 1,
+    "page_to": 1,
+    "languages": [
+      "ind",
+      "eng"
+    ],
+    "detail": "line",
+    "mode": "auto",
+    "processing_time_ms": 1457,
+    "engine": "tesseract",
+    "engine_version": "5.5.4",
+    "status": "completed"
+  }
+}
+```
+
+*(Keluaran nyata dari Tesseract 5.5.4 untuk dokumen sintetis; `request_id` diganti agar contoh stabil.)*
+
+- **`method`**: `native`, `ocr`, atau `hybrid` — hanya yang benar-benar dijalankan pada halaman itu.
+- **`status`**: `completed`, atau `no_text` (dokumen sah tanpa teks: HTTP 200, `text: ""`,
+  `lines: []`, `confidence: null`; bukan error dan tidak pernah berisi teks karangan).
+- **`confidence`** (0,0–1,0) berasal dari angka kata milik mesin, atau `null`. Teks native tidak
+  punya angka itu, jadi `null`, **bukan 1,0**. Baris = rata-rata aritmetika angka kata-katanya;
+  halaman = rata-rata semua kata; kata tanpa angka tidak dihitung (bukan 0, bukan 1). Ini bukan
+  probabilitas bahwa teksnya benar.
+- **`bounding_box`**: pecahan halaman 0,0–1,0, asal kiri-atas, pada halaman **sebagaimana ditampilkan**
+  setelah diputar tegak (`rotation_applied` derajat searah jarum jam). Pada halaman miring yang
+  diluruskan, kotak dikembalikan ke halaman asal sebagai persegi terkecil yang memuatnya, jadi
+  sedikit lebih tinggi dari teksnya. `null` bila tidak ada persegi yang sah.
+- JSON tidak pernah memuat `NaN`/`Infinity`.
+
+Semua-atau-tidak-sama-sekali: halaman yang gagal atau deadline yang habis menghasilkan error,
+bukan daftar yang lebih pendek berstatus selesai.
+
+### Error
+
+Bentuk sama dengan service lain: `{"error": {"code", "message", "details"}}`. Kesalahan skema
+(field tak dikenal, enum salah) memakai bentuk `{"detail": [...]}` bawaan FastAPI, konsisten
+dengan Face dan Speech.
+
+| Status | `code` | Penyebab |
+|---|---|---|
+| 401 / 429 | `unauthorized` / `rate_limited` | seperti rute lain |
+| 413 | `payload_too_large` | `details.limit`: `upload_bytes`, `image_pixels`, `pdf_pages`, `rendered_pixels`, `cumulative_rendered_pixels`, `response_bytes` |
+| 415 | `unsupported_media_type` | bukan PNG/PDF (mis. JPEG), atau Content-Type yang dinyatakan bukan PNG/PDF |
+| 422 | `invalid_upload` | kosong, atau bukan dokumen |
+| 422 | `document_decode_failed` | PNG/PDF rusak atau terpotong |
+| 422 | `pdf_password_protected` | PDF berpassword |
+| 422 | `invalid_request` | rentang halaman salah, `mode=native` untuk PNG, terlalu banyak bahasa |
+| 422 | `language_not_supported` | bahasa di luar allow-list |
+| 499 | `client_disconnected` | klien memutus (tidak ada yang membacanya) |
+| 500 | `ocr_engine_failed` | mesin gagal membaca dokumen ini (detail hanya di log) |
+| 503 | `busy` | antrean penuh atau menunggu slot melewati `FSA_OCR_QUEUE_TIMEOUT_SECONDS`; ada `Retry-After` |
+| 503 | `ocr_disabled`, `ocr_engine_unavailable`, `ocr_language_data_missing` | OCR mati / mesin atau data bahasa belum ada (`details.reason`) |
+| 504 | `processing_timeout` | melewati `FSA_OCR_PROCESSING_DEADLINE_SECONDS` |
+
+### Batas, kapasitas, dan waktu
+
+| Setting | Default | Arti |
+|---|---|---|
+| `FSA_OCR_MAX_UPLOAD_BYTES` | 20 MiB | dipaksa saat upload disalin ke disk, sebelum satu byte pun didecode |
+| `FSA_OCR_MAX_PDF_PAGES` | 30 | halaman **yang diproses** per request; PDF lebih panjang dibaca per rentang |
+| `FSA_OCR_MAX_IMAGE_PIXELS` | 40 MP | dibaca dari header PNG, sebelum decode (bom dekompresi) |
+| `FSA_OCR_MAX_RENDERED_PAGE_PIXELS` | 20 MP | satu halaman pada DPI render; lewat = ditolak, **tidak** diam-diam dirender lebih rendah |
+| `FSA_OCR_MAX_CUMULATIVE_RENDERED_PIXELS` | 200 MP | semua halaman satu request |
+| `FSA_OCR_RENDER_DPI` | 300 | |
+| `FSA_OCR_MAX_RESPONSE_BYTES` | 8 MiB | jawaban lebih besar = error, bukan jawaban terpotong |
+| `FSA_OCR_MAX_CONCURRENT` / `MAX_QUEUED` | 2 / 4 | yang berjalan / yang boleh menunggu; satu lagi ditolak seketika (`503 busy`, 0,03 detik terukur) |
+| `FSA_OCR_QUEUE_TIMEOUT_SECONDS` | 15 | tunggu slot; jaga di bawah timeout pemanggil |
+| `FSA_OCR_PROCESSING_DEADLINE_SECONDS` | 90 | dari memegang slot sampai jawaban siap; waktu antre tidak dihitung |
+| `FSA_OCR_ENGINE_THREADS` | 1 | thread OpenMP per proses Tesseract |
+
+Tidak ada "tanpa batas": setiap angka wajib > 0. Nilai-nilai ini adalah titik awal, bukan sertifikasi
+kapasitas produksi; semuanya sama dengan nilai awal yang disarankan. Deadline diperiksa di antara
+halaman dan sebelum setiap panggilan mesin, dan menghentikan Tesseract seketika; ia **bukan** hard
+timeout untuk PDFium atau konversi gambar, yang tidak bisa diinterupsi dan selesai dulu.
+
+### Keamanan dan privasi
+
+- **Autentikasi dan tenant** memakai `GuardDep` yang sama (`X-API-Key`, `X-Tenant`), tanpa sistem baru.
+  Satu tenant = satu perusahaan; rate limit dihitung per kunci dan tenant.
+- Jenis file ditentukan dari byte awal lalu dibuktikan oleh decoder. Nama file dan Content-Type
+  tidak pernah dipercaya (nama file tidak dipakai sama sekali).
+- Ukuran upload, piksel PNG, jumlah halaman, piksel render, dan ukuran jawaban semuanya dibatasi
+  **sebelum** pekerjaan mahal dimulai.
+- PDF diperlakukan sebagai data: tidak ada mesin JavaScript, form tidak diinisialisasi, lampiran dan
+  tautan tidak dibuka, dan tidak ada yang diambil dari jaringan.
+- Tidak ada shell: perintah Tesseract berupa daftar argumen; bahasa dicocokkan dengan pola dan
+  allow-list sebelum sampai ke sana; proses anak tidak mewarisi environment service.
+- **Stateless.** Tiap request bekerja di satu direktori privat (`0700`, berkas `0600`, nama dipilih
+  server), dihapus di `finally` pada keberhasilan, error, deadline, maupun klien pergi. Ini
+  `unlink`, bukan penghapusan fisik yang aman. Tidak ada dokumen atau teks hasil yang disimpan, dan
+  tidak ada tabel dokumen.
+- **Log** hanya memuat metadata operasional (`request_id`, pemanggil, hasil, jenis file, jumlah
+  halaman, metode, durasi), tidak pernah isi dokumen, teks hasil, atau nama file. Pesan stderr
+  Tesseract tidak diteruskan ke log maupun ke klien.
+
+Batas yang diketahui: seperti Face dan Speech, FastAPI mem-parse body multipart sebelum kunci diperiksa,
+jadi `client_max_body_size` di nginx adalah batas sebenarnya untuk upload tanpa kunci.
+
+### Siklus hidup request
+
+| Saat | Perilaku |
+|---|---|
+| Sebelum / selama antre | dibuang tanpa mengambil slot (dibatalkan; belum ada yang berjalan) |
+| Antar halaman, sebelum render, sebelum panggilan mesin | berhenti di titik itu (kooperatif) |
+| Tesseract sedang berjalan | **di-kill dan di-reap** segera (hard cancellation, karena proses terpisah) |
+| PDFium / konversi gambar sedang berjalan | tidak bisa diinterupsi: selesai dulu, hasil dibuang, slot dilepas sekali setelahnya |
+| Exception di worker | slot dilepas sekali; direktori kerja dihapus |
+| Shutdown | uvicorn menyelesaikan request yang sedang dikerjakan lalu berhenti (terbukti pada proses nyata) |
+
+### Contoh pemakaian
+
+```bash
+curl -s -X POST https://face-api.example.com/api/v1/ocr/extract \
+  -H "X-API-Key: $KEY" -H "X-Tenant: acme" \
+  -F file=@faktur.pdf -F languages=ind,eng -F detail=line
+```
+
+```python
+import httpx, time
+
+def extract(path, key, *, retries=3):
+    with open(path, "rb") as handle:
+        files = {"file": (path, handle)}
+        for attempt in range(retries + 1):
+            r = httpx.post("https://face-api.example.com/api/v1/ocr/extract",
+                           headers={"X-API-Key": key}, files=files, timeout=120)
+            if r.status_code != 503 or r.json()["error"]["code"] != "busy":
+                break
+            time.sleep(int(r.headers.get("Retry-After", 5)))   # antre penuh: tunggu, lalu coba lagi
+            handle.seek(0)
+    r.raise_for_status()
+    return [page["text"] for page in r.json()["data"]]         # satu string per halaman
+```
+
+```php
+// Laravel: kirim, hormati Retry-After pada 503 busy, jangan ulangi 413/422 (isi yang sama akan sama).
+$response = Http::withHeaders(['X-API-Key' => config('services.ocr.key'), 'X-Tenant' => tenant('id')])
+    ->timeout(120)->connectTimeout(10)
+    ->attach('file', fopen($path, 'r'), basename($path))
+    ->post(config('services.ocr.url').'/api/v1/ocr/extract', ['languages' => 'ind,eng']);
+
+if ($response->status() === 503 && $response->json('error.code') === 'busy') {
+    $wait = (int) $response->header('Retry-After');   // detik; satu kali coba ulang yang dibatasi, dengan jitter
+}
+$pages = $response->json('data');                     // array halaman; kosong bukan error: lihat `status`
+```
+
+Tanggung jawab pemanggil: menolak mengulang `413`/`422` dengan file yang sama, membatasi percobaan ulang
+`503 busy` (dengan `Retry-After` ditambah jitter) dan total waktu, tidak menganggap kegagalan OCR sebagai
+dokumen kosong, memperlakukan `status: no_text` apa adanya, dan memvalidasi isi hasil sebelum dipakai.
+
+### Keterbatasan yang diketahui
+
+- Akurasi terukur hanya pada dokumen sintetis tercetak (lihat bawah); **bukan** klaim untuk dokumen
+  produksi, foto kamera, tulisan tangan, tabel kompleks, atau KTP.
+- `I` kapital dan angka `1` nyaris sama pada banyak font: "III" terbaca "111" pada fixture pengujian.
+  Validasi angka penting (nomor, nominal) di sisi pemanggil.
+- Hybrid: hanya kata ber-confidence ≥ 0,60 dari area gambar yang dipakai; teks kecil/buram di gambar
+  bisa terlewat. Gambar yang menutup < 15% halaman tidak dibaca pada `mode=auto`.
+- Urutan baca mengikuti mesin untuk OCR dan atas-ke-bawah untuk halaman hybrid; tata letak berkolom
+  tidak dijamin.
+- PDF yang hanya dikunci pemilik (tanpa password pengguna) tetap dibaca.
+- Hard timeout tidak ada untuk PDFium dan decode gambar; mereka dibatasi oleh batas ukuran dan piksel.
+- Verifikasi di Linux dan nginx belum dijalankan (lihat `AGENTS.md`).
+
+### Pengujian OCR
+
+```bash
+make test                                                # suite lengkap; mesin OCR dipalsukan, PDFium/Pillow/OpenCV asli
+PYTHONPATH=. .venv/bin/python scripts/verify_ocr.py --tessdata <dir> --output hasil.json   # Tesseract ASLI vs ground truth
+PYTHONPATH=. .venv/bin/python scripts/benchmark_ocr.py --tessdata <dir> --with-face        # latensi, antrean, dampak ke Face
+```
+
+`verify_ocr.py` menulis kriteria penerimaan di kepala berkasnya (CER ≤ 3% dan angka persis untuk
+dokumen bersih; CER ≤ 10% dan ≥ 75% angka persis untuk dokumen sulit; teks native harus persis) dan
+tidak mengubah teks harapan setelah melihat hasil.
+
 ## Testing
 
 Suite memakai engine palsu, jadi tidak perlu mengunduh model:
 
 ```bash
 make install-test    # atau: pip install -r requirements-test.txt
-make test            # 532 test: 206 Face/Liveness, 326 Speech
+make test            # 822 test: 206 Face/Liveness, 326 Speech, 290 OCR
 make lint
 ```
 

@@ -17,10 +17,14 @@ from app.api.security import require_api_key
 from app.api.throttle import FixedWindowLimiter
 from app.core.config import Settings, get_settings
 from app.core.disconnect import CancellableFaceEngine, CancellableFrameSampler
-from app.core.errors import SttDisabledError, TtsDisabledError
+from app.core.errors import OcrDisabledError, SttDisabledError, TtsDisabledError
 from app.services.challenge import ChallengeService
 from app.services.face_engine import FaceEngine, InsightFaceEngine
 from app.services.liveness import LivenessService
+from app.services.ocr.engine import OcrEngine
+from app.services.ocr.factory import build_ocr_engine
+from app.services.ocr.gate import OcrGate
+from app.services.ocr.service import OcrService
 from app.services.speech.providers import build_stt_engine, build_tts_engine
 from app.services.speech.stt import SpeechToTextEngine, SpeechToTextService
 from app.services.speech.telemetry import LogTelemetry, SpeechTelemetry
@@ -224,3 +228,46 @@ def get_tts_service(
 TtsEnabledDep = Annotated[None, Depends(require_tts)]
 SttServiceDep = Annotated[SpeechToTextService, Depends(get_stt_service)]
 TtsServiceDep = Annotated[TextToSpeechService, Depends(get_tts_service)]
+
+
+# --- OCR ---------------------------------------------------------------------
+#
+# OCR shares nothing with Face or Speech below this line but the guard above: its own engine,
+# its own gate - a semaphore of its own and a bounded queue in front of it. A burst of
+# documents cannot take a slot attendance was waiting for, and the other way round.
+
+
+@lru_cache
+def get_ocr_engine() -> OcrEngine:
+    return build_ocr_engine(get_settings())
+
+
+@lru_cache
+def get_ocr_gate() -> OcrGate:
+    settings = get_settings()
+
+    return OcrGate(
+        max_concurrent=settings.ocr_max_concurrent,
+        max_queued=settings.ocr_max_queued,
+        queue_timeout=settings.ocr_queue_timeout_seconds,
+    )
+
+
+def require_ocr(settings: SettingsDep) -> None:
+    if not settings.ocr_enabled:
+        raise OcrDisabledError("OCR is disabled on this service.")
+
+
+# Declared before the engine, as the Speech gates are: a disabled OCR refuses the request
+# before anything about it is constructed.
+def get_ocr_service(
+    settings: SettingsDep,
+    _enabled: Annotated[None, Depends(require_ocr)],
+    engine: Annotated[OcrEngine, Depends(get_ocr_engine)],
+    gate: Annotated[OcrGate, Depends(get_ocr_gate)],
+) -> OcrService:
+    return OcrService(engine=engine, settings=settings, gate=gate)
+
+
+OcrEngineDep = Annotated[OcrEngine, Depends(get_ocr_engine)]
+OcrServiceDep = Annotated[OcrService, Depends(get_ocr_service)]

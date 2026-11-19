@@ -188,6 +188,63 @@ class SpeechProviderTimeoutError(AppError):
     status_code = 504
 
 
+# --- OCR ---------------------------------------------------------------------
+#
+# A document reaches this service from outside, so every way it can be refused has its own
+# code: a caller that falls back to another path has to know *which* limit it hit without
+# parsing a sentence. Size and page limits all share `payload_too_large` (413) with
+# `details.limit` naming the one that was exceeded, as the image pixel cap already does.
+
+
+class OcrDisabledError(AppError):
+    code = "ocr_disabled"
+    status_code = 503
+
+
+class DocumentDecodeError(AppError):
+    """The bytes carry the right signature and the decoder still cannot read them."""
+
+    code = "document_decode_failed"
+    status_code = 422
+
+
+class PdfPasswordProtectedError(AppError):
+    code = "pdf_password_protected"
+    status_code = 422
+
+
+class InvalidOcrRequestError(AppError):
+    """A parameter is outside its contract. Same code as the Speech equivalent, on purpose."""
+
+    code = "invalid_request"
+    status_code = 422
+
+
+class OcrEngineUnavailableError(AppError):
+    """Not `engine_unavailable` (Face) or `speech_engine_unavailable`: a caller has to know
+    it is OCR that is down."""
+
+    code = "ocr_engine_unavailable"
+    status_code = 503
+
+
+class OcrLanguageDataMissingError(AppError):
+    code = "ocr_language_data_missing"
+    status_code = 503
+
+
+class OcrEngineFailedError(AppError):
+    """The engine ran and did not produce a reading. Its own words stay in the log."""
+
+    code = "ocr_engine_failed"
+    status_code = 500
+
+
+class ProcessingTimeoutError(AppError):
+    code = "processing_timeout"
+    status_code = 504
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
     async def _handle_app_error(_: Request, exc: AppError) -> JSONResponse:

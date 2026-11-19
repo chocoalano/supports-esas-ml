@@ -1,0 +1,25 @@
+# OPTIONAL deployment tuning - an example, not an application requirement.
+#
+#   /etc/systemd/system/fsa-ocr.service.d/limits.conf
+#
+# The application sets no resource limits and assumes no hardware. OCR is CPU-bound and, on a
+# host it shares with Face, competes with attendance for the same cores: measured once on a
+# development host, a Face check ran about 1.7 times slower while two OCR requests were being
+# read. Whether to cap it, and at what, depends on that host. Measure first -
+# scripts/benchmark_ocr.py --with-face reports it - then uncomment what the deployment needs.
+[Service]
+# Whole cores the unit may use, all workers and all Tesseract children together (200% = two).
+# Tesseract runs as children of the worker and is counted here, which the application's own
+# FSA_OCR_ENGINE_THREADS cannot do across requests.
+#CPUQuota=<percent>
+
+# Relative CPU share under contention (default 100). Lower than the Face unit's on a shared
+# host if attendance should win.
+#CPUWeight=<n>
+
+# Hard memory ceiling for the unit. Measured: a worker held ~800 MB with the Face model loaded
+# beside it and a Tesseract child ~110 MB; an OCR-only worker is far smaller.
+#MemoryMax=<measured peak x workers + headroom>
+
+# Which process the kernel's OOM killer prefers on a host that runs out.
+#OOMScoreAdjust=<n>

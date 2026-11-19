@@ -51,6 +51,17 @@ memilih berdasarkan hardware. Pemanggil hanya mengenal alias voice, tidak pernah
 penyedia. Tidak ada model yang diunduh oleh request (`HF_HUB_OFFLINE=1` di produksi, model
 diprovision dengan `scripts/provision_stt_model.py`).
 
+### Modul OCR
+
+Ekstraksi teks dokumen: `POST /ocr/extract` menerima satu PNG atau PDF (multipart) dan mengembalikan
+array halaman berisi teks, baris, posisi (pecahan halaman), dan confidence dari mesin. Role ketiga,
+`FSA_RUNTIME_ROLE=ocr` (juga ikut di `all`). Mesin: **Tesseract sebagai proses anak** (bukan binding)
+supaya bisa di-kill dan di-reap; PDF: **pypdfium2/PDFium** dengan satu lock proses (PDFium tidak
+thread-safe); gambar: Pillow + OpenCV. Kapasitas sendiri (`OcrGate`: semaphore + antrean terbatas),
+tidak memakai limiter Face/Speech. Stateless: satu direktori kerja privat per request, dihapus di
+`finally`. Detail lengkap, kontrak, dan batas ada di `README.md` ("Modul OCR"). OCR hanya membaca
+dokumen; interpretasi dan validasi isinya urusan pemanggil.
+
 ---
 
 ## 2. Endpoint
@@ -69,6 +80,8 @@ Semua di bawah prefix `FSA_API_PREFIX` (default `/api/v1`).
 | `POST /speech/synthesize` | ✅ | JSON `text`, `voice` (alias), `rate`, `volume` → MP3 langsung di body. |
 | `GET /speech/voices` | ✅ | Alias voice yang dikonfigurasi — tanpa panggilan jaringan. |
 | `GET /speech/capabilities` | ✅ | Batas dan fitur aktif, dari konfigurasi saja. |
+| `POST /ocr/extract` | ✅ | Multipart `file` (PNG/PDF) + `languages`, `detail`, `mode`, `page_from/to` → `{success, request_id, data: [halaman], meta}`. Role `ocr`/`all`. |
+| `GET /ocr/ready` | ❌ | Siap membaca dokumen atau alasan tidak (`disabled`, `engine_not_installed`, `language_data_missing`, …). Terbuka seperti `/health`: probe tak punya kunci. |
 
 Bentuk respons ada di `app/schemas/`. Field yang dimaksudkan untuk di-gate: **`passed`**.
 `match` hanya bernilai true saat `decision is MATCH`; `passed` menambahkan syarat liveness.
@@ -105,6 +118,17 @@ app/
       telemetry.py       satu event per request speech; sink log, siap untuk sink metrik
       providers/         faster_whisper.py, edge.py, factory + pemeriksaan kesiapan saat boot
   api/routes/speech.py   4 route, semuanya di balik GuardDep
+  api/routes/ocr.py      /ocr/extract (GuardDep) dan /ocr/ready (terbuka)
+  schemas/ocr.py         form dan respons OCR (envelope success/request_id/data/meta)
+  services/ocr/
+    service.py           orkestrasi: parameter, upload ke direktori privat, per halaman native/ocr/hybrid, batas piksel, deadline
+    tesseract.py         mesin = proses anak (argv list, env sendiri, di-kill + di-reap), parse TSV, OSD
+    engine.py factory.py Protocol OcrEngine + pabrik + `library_problem()`
+    pdf.py               PDFium di balik satu lock proses; teks native + kotak, render, cat putih
+    imaging.py layout.py decode PNG, kontras, rotasi, deskew + map_back; kata → baris/halaman
+    gate.py lifecycle.py OcrGate (semaphore sendiri + antrean terbatas); Deadline.checkpoint()
+  core/concurrency.py    bounded_slot: tunggu slot paling lama N detik, lalu 503 `busy`
+  core/disconnect.py     until_disconnect + check_abandoned + pembungkus engine/sampler Face
   schemas/speech.py      request ketat (extra="forbid"), respons
 deploy/                  template systemd/nginx/env — contoh, tanpa sizing
 scripts/                 provision_stt_model, smoke_{face,speech,deploy}, benchmark_stt,
@@ -188,7 +212,8 @@ enrolment rusak disuruh mendekat ke kamera — instruksi yang mustahil dipenuhi.
 
 | Yang diperiksa | Hasil |
 |---|---|
-| `pytest` (branch Speech) | **532 passed** (206 Face/Liveness + 326 Speech), 1 warning. Termasuk `tests/test_disconnect_live.py` dan `tests/test_speech_disconnect.py`, yang membuka uvicorn dan socket sungguhan |
+| `pytest` (branch Speech) | **822 passed** (206 Face/Liveness + 326 Speech + 290 OCR), 1 warning. Termasuk `tests/test_disconnect_live.py`, `tests/test_speech_disconnect.py` dan `tests/test_ocr_lifecycle.py`, yang membuka uvicorn dan socket sungguhan |
+| OCR asli | Tesseract 5.5.4 + `tessdata_fast` 4.1.0 (ind, eng, osd; hash disematkan di `scripts/provision_ocr_languages.py`) dan pypdfium2 5.15.2 / PDFium 159, diverifikasi 2026-11-19 lewat route asli terhadap 19 dokumen sintetis (`scripts/verify_ocr.py`): 18 lulus; satu dokumen bersih **gagal** kriteria angka-persis karena "III" terbaca "111" (CER-nya 1,12%). Bukan bagian suite. Linux dan nginx belum dijalankan |
 | Model STT asli | `Systran/faster-whisper-small` (int8, CPU), `model.bin` sha256 `3e305921…`, dimuat offline 3,55 s; 15 berkas audio sintetis lewat route asli pada 2026-11-19. Bukan bagian suite (bobot 460 MB tidak masuk Git) — lihat catatan di §6 |
 | `ruff check .` | **All checks passed** |
 | `pip check` | bersih; menambah Speech tidak menggeser versi paket Face mana pun |
@@ -291,6 +316,20 @@ Ini semua sudah diketahui, terdokumentasi di `README.md:871`, dan dipilih sadar:
   cara skor dihitung, dan membiarkan pemanggil menggesernya sama dengan membiarkannya menggeser
   arti skor yang ia terima.
 
+- **OCR bukan platform dokumen.** Hanya membaca: tidak menafsirkan, memvalidasi, atau menyimpan. Akurasi
+  terukur hanya pada dokumen sintetis tercetak (`scripts/verify_ocr.py`); satu fixture bersih gagal
+  kriteria angka-persis ("III" → "111"), dilaporkan apa adanya dan **tidak** diperbaiki dengan mengubah
+  teks harapan atau ambang. Jangan menyatakan akurasi untuk dokumen produksi dari angka itu.
+- **Hanya Tesseract yang bisa dihentikan keras.** PDFium dan decode/konversi gambar adalah panggilan
+  native dalam proses: tidak bisa diinterupsi, jadi deadline dan klien-pergi hanya efektif di antara
+  halaman dan sebelum panggilan mesin. Deadline bukan hard timeout untuk keduanya.
+- **PDFium diserialisasi satu lock per proses.** Beberapa worker uvicorn = beberapa proses = beberapa
+  PDFium; kapasitas `FSA_OCR_MAX_CONCURRENT` dihitung per worker. Jangan menghapus lock itu.
+- **OCR dan Face berebut CPU di host yang sama** (terukur ±1,7× lebih lambat untuk Face). Isolasi CPU
+  antar-proses adalah urusan deployment (`CPUQuota`), bukan aplikasi.
+- **Gambar di halaman yang sudah punya teks native hanya dibaca bila menutup ≥ 15% halaman**, dan hanya
+  kata ber-confidence ≥ 0,60 yang dipakai (`hybrid`). Itu pilihan untuk tidak menghasilkan "teks" dari foto.
+
 ---
 
 ## 7. Perintah
@@ -330,7 +369,7 @@ membaca komentarnya.
 - Ruff: `line-length = 100`, target `py310`, rules `E,F,I,UP,B,SIM`, `B008` di-ignore (FastAPI
   memakai callable sebagai default argumen dengan sengaja).
 - `from __future__ import annotations` di setiap modul.
-- Dependency berat (`cv2`, `insightface`, `onnxruntime`) **diimpor lazy di dalam fungsi**,
+- Dependency berat (`cv2`, `insightface`, `onnxruntime`, `pypdfium2`, `PIL`) **diimpor lazy di dalam fungsi**,
   supaya aplikasi, skema OpenAPI, dan test bisa jalan tanpa model tersedia. Pertahankan pola
   ini.
 - Error domain selalu turunan `AppError` dengan `code` + `status_code`, supaya bentuk JSON-nya

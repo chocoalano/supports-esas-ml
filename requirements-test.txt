@@ -17,3 +17,9 @@ ruff>=0.6
 # *engines* (faster-whisper, edge-tts) are not installed here: the suite fakes
 # them, and proves the app imports without them.
 av>=17.1,<18
+
+# OCR: PDFium and Pillow are real in the suite - every PDF and PNG is built and read for real.
+# The OCR *engine* (Tesseract, a native program) is not needed here: the suite uses a fake
+# engine and a stand-in executable, and `scripts/verify_ocr.py` measures the real one.
+pypdfium2>=5.0,<6
+Pillow>=10.1,<13

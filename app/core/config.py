@@ -37,6 +37,10 @@ class RuntimeRole(str, Enum):
     #: into the process that already holds PyAV (two FFmpeg builds, one
     #: address space).
     SPEECH = "speech"
+    #: OCR only: one HTTP endpoint that reads PNG and PDF documents. Nothing of Face or
+    #: Speech is mounted, and no model of theirs is loaded - the OCR engine is a separate
+    #: native program (Tesseract) and PDFium is its own library.
+    OCR = "ocr"
     #: Everything in one process. Development and tests only.
     ALL = "all"
 
@@ -51,10 +55,14 @@ PROSODY_PATTERN = re.compile(r"[+-]\d{1,3}%")
 #: anybody asked for.
 PROSODY_RANGE = (-100, 100)
 
-#: Every Speech setting starts with one of these - on purpose, see the Speech
-#: section of `Settings`. It is also how the Face runtime recognises the values
-#: it does not read.
-SPEECH_FIELD_PREFIXES = ("stt_", "tts_")
+#: Every Speech and OCR setting starts with one of these - on purpose, see the sections of
+#: `Settings`. It is also how a runtime recognises the values it does not read: a value whose
+#: workload this role does not serve may be wrong without that stopping the boot.
+WORKLOAD_FIELD_PREFIXES: dict[str, frozenset[RuntimeRole]] = {
+    "stt_": frozenset({RuntimeRole.SPEECH, RuntimeRole.ALL}),
+    "tts_": frozenset({RuntimeRole.SPEECH, RuntimeRole.ALL}),
+    "ocr_": frozenset({RuntimeRole.OCR, RuntimeRole.ALL}),
+}
 
 #: `stt_device` values faster-whisper understands.
 STT_DEVICES = ("cpu", "cuda", "auto")
@@ -77,6 +85,14 @@ class SpeechConfigError(RuntimeError):
     holds `FSA_API_KEYS` and `FSA_CHALLENGE_SECRET`, and this message goes to
     the boot log. Any other exception type propagates untouched, carrying only
     the text below, which names env vars and never their neighbours' values.
+    """
+
+
+class OcrConfigError(RuntimeError):
+    """The OCR settings of an OCR runtime cannot be served. Raised at boot.
+
+    Not a `ValueError`, for the reason `SpeechConfigError` is not: pydantic would repeat the
+    whole settings input - API keys included - in its own message.
     """
 
 
@@ -463,6 +479,62 @@ class Settings(BaseSettings):
     #: once a slot is held. 0 waits for as long as it takes.
     tts_queue_timeout_seconds: float = 20.0
 
+    # --- OCR ---------------------------------------------------------------------
+    #
+    # Namespaced `ocr_` like Speech's `stt_`/`tts_`: nothing here widens what a Face or
+    # Speech setting means, and none of it is read - or validated - by a runtime that does
+    # not serve OCR.
+
+    #: Off by default: upgrading a deployment must not start a new workload.
+    ocr_enabled: bool = False
+    ocr_engine: Literal["tesseract"] = "tesseract"
+    #: The Tesseract executable: a name looked up on PATH, or an absolute path. It is run as
+    #: a child process with an argument list - never through a shell.
+    ocr_tesseract_binary: str = "tesseract"
+    #: Where `<lang>.traineddata` lives. Provisioned with `scripts/provision_ocr_languages.py`;
+    #: never downloaded by a request. Empty = the engine's own default directory.
+    ocr_tessdata_dir: str | None = None
+    #: ISO 639-2 codes as Tesseract names them: `ind` is Indonesian, `eng` English.
+    ocr_default_languages: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["ind", "eng"]
+    )
+    #: What a request may ask for. A language outside it is refused before any work.
+    ocr_allowed_languages: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["ind", "eng"]
+    )
+    #: Bytes of the upload, enforced while it is copied to disk and before any of it is decoded.
+    ocr_max_upload_bytes: int = 20 * 1024 * 1024
+    #: Pages one request may process. A longer PDF is read in ranges (`page_from`/`page_to`).
+    ocr_max_pdf_pages: int = 30
+    #: Pixels a PNG may declare in its header. Checked before decoding: a 240 KB PNG can
+    #: declare gigapixels. 40 MP is above a 600 dpi A4 scan.
+    ocr_max_image_pixels: int = 40_000_000
+    #: Pixels one rendered PDF page may need at `ocr_render_dpi`. Over it the request is
+    #: refused - the page is never silently rendered at a lower, worse resolution.
+    ocr_max_rendered_page_pixels: int = 20_000_000
+    #: Pixels all the pages of one request may render, together.
+    ocr_max_cumulative_rendered_pixels: int = 200_000_000
+    ocr_render_dpi: int = 300
+    #: Bytes of the JSON answer. Word-level detail of a long document can be large.
+    ocr_max_response_bytes: int = 8 * 1024 * 1024
+    #: OCR's own capacity - a semaphore of its own, never Face's or Speech's.
+    ocr_max_concurrent: int = 2
+    #: Requests allowed to wait for a slot. One more is refused at once with 503 `busy`.
+    ocr_max_queued: int = 4
+    ocr_queue_timeout_seconds: float = 15.0
+    #: From the moment a request holds a slot to the moment its answer is ready. Queue wait
+    #: is bounded by the setting above and is not part of this.
+    ocr_processing_deadline_seconds: float = 90.0
+    #: OpenMP threads one Tesseract process may use. Total CPU for OCR is roughly
+    #: `ocr_max_concurrent * ocr_engine_threads`, plus PDFium and OpenCV in this process.
+    ocr_engine_threads: int = 1
+    #: Directory for the one private working directory each request gets. Empty = system temp.
+    ocr_temp_dir: str | None = None
+    #: A PDF page whose text layer has fewer visible characters than this is read as a picture.
+    ocr_native_min_chars: int = 20
+    #: Turn pages upright when the engine is confident about their orientation.
+    ocr_auto_rotate: bool = True
+
     @property
     def serves_face(self) -> bool:
         return self.runtime_role in (RuntimeRole.FACE, RuntimeRole.ALL)
@@ -470,6 +542,10 @@ class Settings(BaseSettings):
     @property
     def serves_speech(self) -> bool:
         return self.runtime_role in (RuntimeRole.SPEECH, RuntimeRole.ALL)
+
+    @property
+    def serves_ocr(self) -> bool:
+        return self.runtime_role in (RuntimeRole.OCR, RuntimeRole.ALL)
 
     @property
     def voice_alias_map(self) -> dict[str, VoiceAlias]:
@@ -494,6 +570,14 @@ class Settings(BaseSettings):
         """
         if self.serves_speech and (problems := speech_config_problems(self)):
             raise SpeechConfigError("Invalid speech configuration: " + "; ".join(problems))
+
+        return self
+
+    @model_validator(mode="after")
+    def _validate_ocr(self) -> Settings:
+        """Refuse to boot an OCR runtime whose OCR configuration is wrong - and only that one."""
+        if self.serves_ocr and (problems := ocr_config_problems(self)):
+            raise OcrConfigError("Invalid OCR configuration: " + "; ".join(problems))
 
         return self
 
@@ -547,6 +631,8 @@ class Settings(BaseSettings):
         "api_keys",
         "stt_allowed_languages",
         "stt_allowed_audio_types",
+        "ocr_default_languages",
+        "ocr_allowed_languages",
         mode="before",
     )
     @classmethod
@@ -606,11 +692,16 @@ class Settings(BaseSettings):
         try:
             return handler(value)
         except ValidationError:
-            serves_speech_elsewhere = (
-                info.field_name.startswith(SPEECH_FIELD_PREFIXES)
-                and info.data.get("runtime_role") is RuntimeRole.FACE
+            role = info.data.get("runtime_role")
+            served_by = next(
+                (
+                    roles
+                    for prefix, roles in WORKLOAD_FIELD_PREFIXES.items()
+                    if info.field_name.startswith(prefix)
+                ),
+                None,
             )
-            if not serves_speech_elsewhere:
+            if served_by is None or role in served_by or role is None:
                 raise
 
             return cls.model_fields[info.field_name].get_default(call_default_factory=True)
@@ -693,6 +784,59 @@ def speech_config_problems(settings: Settings) -> list[str]:
         problems.append(
             f"FSA_TTS_DEFAULT_VOICE={settings.tts_default_voice!r} is not an id in "
             "FSA_TTS_VOICE_ALIASES"
+        )
+
+    return problems
+
+
+_OCR_LANGUAGE = re.compile(r"[a-z]{3}(?:_[a-z]{2,8})?")
+
+
+def ocr_config_problems(settings: Settings) -> list[str]:
+    """Every reason the OCR settings cannot be served, named by env var."""
+    problems: list[str] = []
+
+    positive = (
+        "ocr_max_upload_bytes",
+        "ocr_max_pdf_pages",
+        "ocr_max_image_pixels",
+        "ocr_max_rendered_page_pixels",
+        "ocr_max_cumulative_rendered_pixels",
+        "ocr_render_dpi",
+        "ocr_max_response_bytes",
+        "ocr_max_concurrent",
+        "ocr_max_queued",
+        "ocr_queue_timeout_seconds",
+        "ocr_processing_deadline_seconds",
+        "ocr_engine_threads",
+    )
+    for name in positive:
+        value = getattr(settings, name)
+        # Finite and above 0, and no "0 means unlimited": every one of these is a bound on
+        # work done for a document from outside, so there is no off switch.
+        if not (math.isfinite(value) and value > 0):
+            problems.append(f"FSA_{name.upper()} must be a finite number greater than 0")
+
+    if settings.ocr_native_min_chars < 0:
+        problems.append("FSA_OCR_NATIVE_MIN_CHARS must be 0 or more")
+
+    if not settings.ocr_tesseract_binary.strip():
+        problems.append("FSA_OCR_TESSERACT_BINARY must not be empty")
+
+    for name in ("ocr_default_languages", "ocr_allowed_languages"):
+        codes = getattr(settings, name)
+        if not codes:
+            problems.append(f"FSA_{name.upper()} must name at least one language")
+        for code in codes:
+            if not _OCR_LANGUAGE.fullmatch(code):
+                problems.append(
+                    f"FSA_{name.upper()} holds {code!r}, which is not a Tesseract language code"
+                )
+
+    outside = [c for c in settings.ocr_default_languages if c not in settings.ocr_allowed_languages]
+    if outside:
+        problems.append(
+            "FSA_OCR_DEFAULT_LANGUAGES is not in FSA_OCR_ALLOWED_LANGUAGES: " + ", ".join(outside)
         )
 
     return problems
