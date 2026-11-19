@@ -207,6 +207,16 @@ def inspect_audio(path: Path, *, max_seconds: float) -> AudioInfo:
 
         stream = container.streams.audio[0]
 
+        if stream.codec_context is None:
+            # FFmpeg has no decoder for this codec. PyAV does not raise for it:
+            # decoding the stream's packets dereferences the missing context and
+            # kills the process - every transcription in flight with it - so the
+            # refusal has to come before the first `packet.decode()`.
+            raise AudioDecodeError(
+                "The audio uses a codec this server cannot decode.",
+                details={"container": family, "reason": "codec_not_supported"},
+            )
+
         declared = _declared_seconds(av, container, stream)
         if declared is not None and declared > max_seconds:
             # The cheap refusal: nothing has been decoded yet. Metadata is only

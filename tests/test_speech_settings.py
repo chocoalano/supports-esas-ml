@@ -43,7 +43,13 @@ def test_every_no_decode_list_reads_comma_separated_values(tmp_path):
     fields = [name for name, field in Settings.model_fields.items() if NoDecode in field.metadata]
     assert {"stt_allowed_languages", "stt_allowed_audio_types"} <= set(fields)
 
-    for name in fields:
+    # Marked NoDecode for the other reason - a typo must reach a validator, not
+    # blow up inside the source - and JSON-only: an entry has five fields, one of
+    # them free text, so there is no CSV form. `test_voice_aliases_read_as_json`.
+    json_only = {"tts_voice_aliases"}
+    assert json_only <= set(fields)
+
+    for name in set(fields) - json_only:
         loaded = settings_from(tmp_path, f"FSA_{name.upper()}=aa,bb")
         assert getattr(loaded, name) == ["aa", "bb"], name
 
@@ -64,9 +70,11 @@ def test_voice_aliases_read_as_json(tmp_path):
 
 
 def test_a_misspelt_voice_alias_field_is_refused(tmp_path):
+    """Where Speech is served. A Face runtime never looks at this value at all."""
     with pytest.raises(ValidationError, match="extra"):
         settings_from(
             tmp_path,
+            "FSA_RUNTIME_ROLE=speech",
             'FSA_TTS_VOICE_ALIASES=[{"id":"a","provider_voice":"x","label":"A",'
             '"language":"id-ID","gender":"male","lable":"typo"}]',
         )
@@ -106,6 +114,13 @@ def test_the_shipped_example_says_face(tmp_path):
         ("FSA_TTS_DEFAULT_VOLUME=loud", "FSA_TTS_DEFAULT_VOLUME"),
         ("FSA_STT_MAX_AUDIO_SECONDS=0", "FSA_STT_MAX_AUDIO_SECONDS"),
         ("FSA_TTS_TIMEOUT_SECONDS=-1", "FSA_TTS_TIMEOUT_SECONDS"),
+        # Not "greater than 0" in the way that matters: every comparison against
+        # NaN is False, so the audio length cap never trips, and an infinite
+        # timeout never expires. Each of these used to boot.
+        ("FSA_STT_MAX_AUDIO_SECONDS=nan", "FSA_STT_MAX_AUDIO_SECONDS"),
+        ("FSA_STT_MAX_AUDIO_SECONDS=inf", "FSA_STT_MAX_AUDIO_SECONDS"),
+        ("FSA_TTS_TIMEOUT_SECONDS=nan", "FSA_TTS_TIMEOUT_SECONDS"),
+        ("FSA_TTS_TIMEOUT_SECONDS=inf", "FSA_TTS_TIMEOUT_SECONDS"),
         ("FSA_STT_DEVICE=tpu", "FSA_STT_DEVICE"),
         ("FSA_STT_ALLOWED_LANGUAGES=id,English", "FSA_STT_ALLOWED_LANGUAGES"),
         ("FSA_STT_DEFAULT_LANGUAGE=Indonesian", "FSA_STT_DEFAULT_LANGUAGE"),
@@ -207,6 +222,60 @@ def test_a_face_runtime_ignores_speech_settings_it_never_uses(tmp_path):
     )
 
     assert loaded.runtime_role.value == "face"
+
+
+#: Speech values that do not even parse - as opposed to parsing and then failing
+#: the checks above. Each of these used to be a boot failure in *every* role.
+UNPARSEABLE_SPEECH_SCALARS = [
+    ("FSA_STT_PROVIDER=whisper", "stt_provider", "faster_whisper"),
+    ("FSA_TTS_PROVIDER=polly", "tts_provider", "edge"),
+    ("FSA_STT_MAX_AUDIO_SECONDS=abc", "stt_max_audio_seconds", 300.0),
+    ("FSA_STT_MAX_CONCURRENT=many", "stt_max_concurrent", 1),
+    ("FSA_STT_ENABLED=maybe", "stt_enabled", False),
+]
+UNPARSEABLE_SPEECH_LISTS = [
+    "FSA_TTS_VOICE_ALIASES=notjson",
+    'FSA_TTS_VOICE_ALIASES=[{"id":"a"}]',
+    "FSA_STT_ALLOWED_AUDIO_TYPES=[bad",
+]
+
+
+@pytest.mark.parametrize(
+    ("line", "field", "default"),
+    UNPARSEABLE_SPEECH_SCALARS,
+    ids=[line for line, _, _ in UNPARSEABLE_SPEECH_SCALARS],
+)
+def test_a_face_runtime_boots_when_a_speech_value_does_not_parse(tmp_path, line, field, default):
+    """A typo in a Speech variable must not be what stops attendance from starting.
+
+    Not only the semantic checks are skipped for a Face runtime: the value is not
+    read, so what it holds is the default - which is what a Face runtime would
+    have used had the line not been there.
+    """
+    loaded = settings_from(tmp_path, "FSA_RUNTIME_ROLE=face", line)
+
+    assert loaded.runtime_role.value == "face"
+    assert getattr(loaded, field) == default
+
+
+@pytest.mark.parametrize("line", UNPARSEABLE_SPEECH_LISTS)
+def test_a_face_runtime_boots_when_a_speech_list_does_not_parse(tmp_path, line):
+    loaded = settings_from(tmp_path, "FSA_RUNTIME_ROLE=face", line)
+
+    assert loaded.runtime_role.value == "face"
+    assert [alias.id for alias in loaded.tts_voice_aliases] == ["default", "id_male", "id_female"]
+    assert "audio/wav" in loaded.stt_allowed_audio_types
+
+
+@pytest.mark.parametrize(
+    "line",
+    [line for line, _, _ in UNPARSEABLE_SPEECH_SCALARS] + UNPARSEABLE_SPEECH_LISTS,
+)
+@pytest.mark.parametrize("role", ["speech", "all"])
+def test_a_speech_runtime_still_refuses_a_value_that_does_not_parse(tmp_path, role, line):
+    """The other half: leniency is for the runtime that never reads the value."""
+    with pytest.raises((ValidationError, SpeechConfigError)):
+        settings_from(tmp_path, f"FSA_RUNTIME_ROLE={role}", line)
 
 
 # -- the prosody contract ----------------------------------------------------------------

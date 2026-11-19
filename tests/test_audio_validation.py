@@ -11,6 +11,8 @@ The files are real, encoded by FFmpeg while the suite runs.
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -23,6 +25,7 @@ from tests import audio_samples
 from tests.conftest import make_speech_client
 
 TRANSCRIBE = "/api/v1/speech/transcribe"
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def post_audio(
@@ -198,6 +201,45 @@ def test_a_container_without_sound_is_refused(speech_client, stt_engine):
     assert response.status_code == 422
     assert error_code(response) == "no_audio_stream"
     assert stt_engine.calls == []
+
+
+#: Run in a child process, because the failure this guards against is a dead one.
+REFUSAL_PROBE = """
+import sys
+from pathlib import Path
+from app.core.errors import AppError
+from app.services.speech.audio import inspect_audio
+try:
+    inspect_audio(Path(sys.argv[1]), max_seconds=300)
+except AppError as refusal:
+    print(type(refusal).__name__)
+else:
+    print("accepted")
+"""
+
+
+def test_an_audio_stream_nobody_can_decode_is_refused_not_fatal(tmp_path):
+    """A stream whose codec FFmpeg cannot decode has no codec context at all.
+
+    Decoding its packets anyway does not raise: PyAV dereferences the missing
+    context and the whole process dies (SIGBUS), taking every transcription and
+    synthesis in flight with it. Any holder of an API key could send one. That is
+    why this runs in a child process - a regression is one failed test here, not
+    a dead test run, and in production it is a refusal instead of a dead runtime.
+    """
+    path = tmp_path / "clip"
+    path.write_bytes(audio_samples.webm_with_undecodable_codec())
+
+    child = subprocess.run(
+        [sys.executable, "-c", REFUSAL_PROBE, str(path)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert child.returncode == 0, f"the decoder took its process down (exit {child.returncode})"
+    assert child.stdout.strip() == "AudioDecodeError"
 
 
 def test_opening_is_not_proof_of_audio(tmp_path, monkeypatch):

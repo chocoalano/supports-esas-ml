@@ -82,6 +82,19 @@ def recorder_webm(seconds: float = 2.0) -> bytes:
     return encode("webm", "libopus", seconds=seconds, live=True)
 
 
+def webm_with_undecodable_codec(seconds: float = 1.0) -> bytes:
+    """A WebM whose audio track names a codec FFmpeg has no decoder for.
+
+    Only the codec id is changed, to one of the same length, so every EBML size
+    stays valid: the container opens, the demuxer finds an audio stream, and
+    that stream has no codec context to decode with.
+    """
+    payload = webm_opus(seconds)
+    assert b"A_OPUS" in payload, "the encoder no longer writes the codec id this relies on"
+
+    return payload.replace(b"A_OPUS", b"A_XXXX")
+
+
 @lru_cache
 def mp4_video_only(frames: int = 10) -> bytes:
     """A perfectly valid MP4 with a picture and no sound."""

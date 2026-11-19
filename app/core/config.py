@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from enum import Enum
 from functools import lru_cache
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -42,6 +50,11 @@ PROSODY_PATTERN = re.compile(r"[+-]\d{1,3}%")
 #: future provider has to honour, and "three times faster" is not a feature
 #: anybody asked for.
 PROSODY_RANGE = (-100, 100)
+
+#: Every Speech setting starts with one of these - on purpose, see the Speech
+#: section of `Settings`. It is also how the Face runtime recognises the values
+#: it does not read.
+SPEECH_FIELD_PREFIXES = ("stt_", "tts_")
 
 #: `stt_device` values faster-whisper understands.
 STT_DEVICES = ("cpu", "cuda", "auto")
@@ -395,7 +408,14 @@ class Settings(BaseSettings):
     #: the first label with a comma in it. This list is also the whole of
     #: `/speech/voices` - there is no network discovery, so what callers see is
     #: exactly what was approved here.
-    tts_voice_aliases: list[VoiceAlias] = Field(default_factory=_default_voice_aliases)
+    #:
+    #: `NoDecode` for the reason the list settings above have it: pydantic-settings
+    #: would otherwise decode the JSON inside the source, so a malformed value
+    #: would be a `SettingsError` before any validator - the Face runtime's
+    #: included - could say it does not matter.
+    tts_voice_aliases: Annotated[list[VoiceAlias], NoDecode] = Field(
+        default_factory=_default_voice_aliases
+    )
     tts_default_rate: str = "+0%"
     tts_default_volume: str = "+0%"
     #: ~3 minutes of speech. Bounds the request without guessing a bitrate.
@@ -521,6 +541,46 @@ class Settings(BaseSettings):
 
         return [item.strip() for item in text.split(",") if item.strip()]
 
+    @field_validator("tts_voice_aliases", mode="before")
+    @classmethod
+    def _parse_voice_aliases(cls, value: object) -> object:
+        """JSON only, as `.env.example` documents: an entry has five fields."""
+        if isinstance(value, str):
+            return json.loads(value)
+
+        return value
+
+    # Defined after every `mode="before"` validator above, on purpose: those run
+    # inside this one, so what they raise - a bad JSON list, a bad CSV - is what
+    # it catches. pydantic applies a later wrap validator around the earlier ones.
+    @field_validator("*", mode="wrap")
+    @classmethod
+    def _speech_values_matter_only_where_speech_is_served(
+        cls, value: object, handler, info
+    ) -> object:
+        """A Face runtime does not read a Speech value, so it cannot fail on one.
+
+        `_validate_speech` already skips the *semantic* checks off-role, but a value
+        that does not even parse - a provider that does not exist, a number that
+        is not one, JSON that is not JSON - failed in every role. With Face and
+        Speech sharing an `.env`, one typo in a variable Face never uses stopped
+        attendance from booting.
+
+        What a Face runtime ends up with is the default, which is what it would
+        have used had the line not been there. A Speech runtime keeps the error.
+        """
+        try:
+            return handler(value)
+        except ValidationError:
+            serves_speech_elsewhere = (
+                info.field_name.startswith(SPEECH_FIELD_PREFIXES)
+                and info.data.get("runtime_role") is RuntimeRole.FACE
+            )
+            if not serves_speech_elsewhere:
+                raise
+
+            return cls.model_fields[info.field_name].get_default(call_default_factory=True)
+
 
 def speech_config_problems(settings: Settings) -> list[str]:
     """Every reason the Speech settings cannot be served, named by env var."""
@@ -534,8 +594,12 @@ def speech_config_problems(settings: Settings) -> list[str]:
         "tts_max_output_bytes",
         "tts_timeout_seconds",
     ):
-        if getattr(settings, name) <= 0:
-            problems.append(f"FSA_{name.upper()} must be greater than 0")
+        value = getattr(settings, name)
+        # `value <= 0` alone lets NaN through - every comparison with it is False,
+        # so a length cap set to it never trips - and infinity, which is a cap
+        # that never trips either.
+        if not (math.isfinite(value) and value > 0):
+            problems.append(f"FSA_{name.upper()} must be a finite number greater than 0")
 
     if settings.stt_device not in STT_DEVICES:
         problems.append(f"FSA_STT_DEVICE must be one of {', '.join(STT_DEVICES)}")
