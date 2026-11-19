@@ -87,7 +87,9 @@ app/
     routes/{verify,liveness,health}.py
   core/
     config.py            SEMUA setting (pydantic-settings, prefix FSA_)
-    errors.py            AppError → JSON {error: {code, message, details}}
+    errors.py            AppError → JSON {error: {code, message, details}} (+ headers opsional)
+    concurrency.py       bounded_slot: menunggu slot paling lama N detik, lalu 503 `busy`
+    disconnect.py        until_disconnect + check_abandoned + pembungkus engine/sampler
     logging.py
   schemas/{verification,liveness}.py
   services/
@@ -186,7 +188,8 @@ enrolment rusak disuruh mendekat ke kamera — instruksi yang mustahil dipenuhi.
 
 | Yang diperiksa | Hasil |
 |---|---|
-| `pytest` (branch Speech) | **505 passed** (191 Face/Liveness + 314 Speech), 1 warning |
+| `pytest` (branch Speech) | **532 passed** (206 Face/Liveness + 326 Speech), 1 warning. Termasuk `tests/test_disconnect_live.py` dan `tests/test_speech_disconnect.py`, yang membuka uvicorn dan socket sungguhan |
+| Model STT asli | `Systran/faster-whisper-small` (int8, CPU), `model.bin` sha256 `3e305921…`, dimuat offline 3,55 s; 15 berkas audio sintetis lewat route asli pada 2026-11-19. Bukan bagian suite (bobot 460 MB tidak masuk Git) — lihat catatan di §6 |
 | `ruff check .` | **All checks passed** |
 | `pip check` | bersih; menambah Speech tidak menggeser versi paket Face mana pun |
 | Kontrak Face | OpenAPI role `face` **identik byte-per-byte** dengan `f1f002f`; skor `buffalo_l` nyata identik base vs branch, di kedua urutan import cv2/av |
@@ -239,6 +242,20 @@ Ini semua sudah diketahui, terdokumentasi di `README.md:871`, dan dipilih sadar:
   sungguhan, tempatnya di reverse proxy — contoh nginx ada di README. Hitungannya per
   kunci **dan** `X-Tenant`, dan header itu dikirim pemanggil: batas per-kunci di atas semua
   workspace sengaja tidak ada di aplikasi (lihat komentar `deploy/nginx/fsa-zones.conf`).
+- **Klien yang memutus koneksi menghentikan pekerjaan sejauh yang aman, bukan lebih.**
+  Starlette tidak membatalkan handler saat klien pergi; `app/core/disconnect.py` memeriksanya
+  sendiri. Request yang **mengantre** dibatalkan (hanya tahap ini yang dibatalkan dari luar:
+  belum ada yang berjalan). Request yang **berjalan** dihentikan oleh pemeriksaannya sendiri di
+  titik aman — di antara panggilan model (Face, lewat `CancellableFaceEngine`/`...Sampler` di
+  `deps.py`), di antara chunk (TTS), dan sebelum panggilan model (STT) — karena pembatalan
+  dikirim ke kode mana pun yang sedang menunggu, dan cleanup penyedia (menutup socket) terpotong
+  di `await` pertamanya. Satu panggilan native (ONNX/CTranslate2/decode OpenCV) **tidak bisa
+  diinterupsi**: ia selesai, hasilnya dibuang, slot dilepas sekali setelahnya. Ini bukan hard
+  cancellation. Jangan mengubah `until_disconnect` agar membatalkan request yang sedang berjalan.
+- **Audio tanpa ucapan tidak mengklaim bahasa.** Model mengembalikan bahasa bawaan (`en`, 0,39)
+  untuk hening/derau; kode membuangnya (`language: null`) dan tidak memeriksanya pada allow-list.
+  Keterbatasan model yang terukur dan **tidak** ditutup: klip ±0,5 detik bisa salah dideteksi
+  ("Ya." → Inggris), dan satu klip hanya ditranskripsi dalam satu bahasa.
 - **Body multipart diparse dan di-spool sebelum API key diperiksa.** FastAPI membaca form
   sebelum dependency apa pun jalan, jadi `GuardDep` tidak melindungi disk/CPU dari upload
   tanpa kunci (terbukti: parser berjalan sekali sebelum 401, di Face dan Speech). Batas yang
