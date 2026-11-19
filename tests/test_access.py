@@ -216,6 +216,25 @@ def test_a_key_with_non_ascii_bytes_is_refused_not_a_server_error(
     assert response.json()["error"]["code"] == "unauthorized"
 
 
+def test_a_configured_key_with_non_ascii_characters_can_authenticate(
+    settings, engine, sampler, challenges
+):
+    """The header arrives decoded as latin-1; the bytes the client sent are what count.
+
+    A client sends the key as UTF-8, `FSA_API_KEYS` is read as UTF-8, and the two
+    were compared after the header had been re-encoded as UTF-8 a second time -
+    so the very key that was configured could never get in.
+    """
+    configured = settings.model_copy(update={"api_keys": ["laravel:kunci-café"]})
+
+    with make_client(configured, engine, sampler, challenges) as client:
+        right = client.post(CHALLENGE, json={}, headers={"X-API-Key": "kunci-café".encode()})
+        wrong = client.post(CHALLENGE, json={}, headers={"X-API-Key": "kunci-cafè".encode()})
+
+    assert right.status_code == 200
+    assert wrong.status_code == 401
+
+
 def test_an_entry_with_no_key_is_dropped_and_named(settings):
     """Empty is not a password.
 

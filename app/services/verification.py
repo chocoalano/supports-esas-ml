@@ -599,11 +599,11 @@ class VerificationService:
         warnings: list[str],
     ) -> tuple[VideoReport, float, Decision, float]:
         with_face = [report for report in frame_reports if report.face_detected]
-        similarities = [report.similarity or -1.0 for report in with_face]
+        similarities = [_similarity_of(report) for report in with_face]
         matched = [report for report in with_face if report.matched]
         match_ratio = len(matched) / len(with_face) if with_face else 0.0
 
-        best_frame = max(with_face, key=lambda r: r.similarity or -1.0, default=None)
+        best_frame = max(with_face, key=_similarity_of, default=None)
         score = self._aggregate(similarities)
 
         if len(with_face) < self._settings.min_frames_with_face:
@@ -688,6 +688,15 @@ class VerificationService:
             return 1.0 - probability
         # Inconclusive: certainty collapses to 0 exactly at the threshold.
         return abs(2.0 * probability - 1.0)
+
+
+def _similarity_of(report: FrameReport) -> float:
+    """The frame's similarity, or the worst possible when it has none.
+
+    `is None`, not `or`: 0.0 is a similarity - falsy, and the score of two faces
+    with nothing in common - and treating it as missing made it -1.0.
+    """
+    return -1.0 if report.similarity is None else report.similarity
 
 
 def to_bbox(face: DetectedFace) -> BoundingBox:

@@ -6,10 +6,10 @@ import numpy as np
 import pytest
 
 from app.core.config import Settings
-from app.schemas.verification import Decision
+from app.schemas.verification import Decision, FrameReport
 from app.services.face_engine import cosine_similarity, normalise
 from app.services.verification import VerificationService
-from app.services.video import SampledFrame, evenly_spaced
+from app.services.video import SampledFrame, SampledVideo, evenly_spaced
 
 
 @pytest.fixture
@@ -45,6 +45,37 @@ def test_aggregate_never_uses_fewer_than_the_minimum(service: VerificationServic
     service._settings.top_k_min_frames = 3
 
     assert service._aggregate([1.0, 0.5, 0.0, -1.0]) == pytest.approx(0.5)
+
+
+def frame_report(index: int, similarity: float | None) -> FrameReport:
+    return FrameReport(
+        frame_index=index,
+        timestamp_seconds=None,
+        face_detected=True,
+        detection_score=0.9,
+        similarity=similarity,
+        matched=False,
+        best_reference_index=0,
+    )
+
+
+def test_an_exactly_zero_similarity_is_a_score_not_a_missing_one(service: VerificationService):
+    """`0.0` is falsy. Treated as "no similarity" it became -1.0, the worst possible."""
+    reports = [frame_report(index, 0.0) for index in range(5)]
+    clip = SampledVideo(frames=[], fps=10.0, total_frames=50, duration_seconds=5.0)
+
+    _, score, _, _ = service._decide(clip, reports, [])
+
+    assert score == 0.0
+
+
+def test_the_best_frame_is_chosen_by_similarity_zero_included(service: VerificationService):
+    reports = [frame_report(0, -0.2), frame_report(1, 0.0), frame_report(2, -0.5)]
+    clip = SampledVideo(frames=[], fps=10.0, total_frames=30, duration_seconds=3.0)
+
+    video, _, _, _ = service._decide(clip, reports, [])
+
+    assert video.best_frame.frame_index == 1
 
 
 def test_confidence_follows_the_decision(service: VerificationService):

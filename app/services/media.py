@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import re
 import struct
 import tempfile
 from collections.abc import AsyncIterator
@@ -17,6 +18,10 @@ from app.core.errors import InvalidUploadError, PayloadTooLargeError, Unsupporte
 CHUNK_SIZE = 1024 * 1024
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+#: What `temp_file` keeps of an upload's own name: a dot and a short run of
+#: letters and digits. `fullmatch`, because `$` also matches before a newline.
+_PLAIN_EXTENSION = re.compile(r"\.[A-Za-z0-9]{1,10}")
 
 IMAGE_MAGIC: tuple[tuple[bytes, str], ...] = (
     (b"\xff\xd8\xff", "image/jpeg"),
@@ -53,7 +58,12 @@ async def read_upload(upload: UploadFile, *, max_bytes: int, label: str) -> byte
 @asynccontextmanager
 async def temp_file(upload: UploadFile, *, max_bytes: int, label: str) -> AsyncIterator[Path]:
     """Stream an upload to a temp file that is removed on exit."""
-    suffix = Path(upload.filename or "").suffix or ".bin"
+    suffix = Path(upload.filename or "").suffix
+    if not _PLAIN_EXTENSION.fullmatch(suffix):
+        # The name is the caller's. A suffix that is not a plain extension - 300
+        # characters, a NUL byte, a space - has no business in a path, and the
+        # first two used to raise out of `tempfile` as an unhandled 500.
+        suffix = ".bin"
     # Not a `with` block: the file must outlive the write loop and be handed to
     # OpenCV by path, so cleanup is done in the `finally` below instead.
     handle = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)  # noqa: SIM115
