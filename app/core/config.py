@@ -356,7 +356,15 @@ class Settings(BaseSettings):
     stt_warm_up_on_startup: bool = False
     #: Its own semaphore, never Face's. CPU-bound, so 1 until measured.
     stt_max_concurrent: int = 1
-    #: First bound, enforced while the upload streams to disk.
+    #: How long a request may wait for that slot before it is refused with a 503
+    #: `busy`. One slot and a long clip make a queue: it has to give up before the
+    #: gateway does (nginx 120s, Laravel 130s). 0 waits for as long as it takes.
+    stt_queue_timeout_seconds: float = 60.0
+    #: The largest upload this process will *write to disk and decode*. Not the
+    #: first line of defence: the framework has already parsed - and spooled - the
+    #: whole multipart body before any dependency, this service's API-key check
+    #: included, runs, so what actually bounds an unauthenticated upload is the
+    #: reverse proxy's `client_max_body_size` (deploy/nginx/fsa.conf).
     stt_max_audio_bytes: int = 25 * 1024 * 1024
     #: Second, different bound. Bytes do not bound CPU - 25 MB of Opus is hours
     #: of speech - so length is measured by decoding and the decode stops the
@@ -428,6 +436,10 @@ class Settings(BaseSettings):
     tts_timeout_seconds: float = 30.0
     #: Network-bound, not CPU-bound, hence higher than STT.
     tts_max_concurrent: int = 4
+    #: How long a request may wait for one of those slots before it is refused with a
+    #: 503 `busy`. Separate from `tts_timeout_seconds`, which bounds the provider
+    #: once a slot is held. 0 waits for as long as it takes.
+    tts_queue_timeout_seconds: float = 20.0
 
     @property
     def serves_face(self) -> bool:
@@ -600,6 +612,12 @@ def speech_config_problems(settings: Settings) -> list[str]:
         # that never trips either.
         if not (math.isfinite(value) and value > 0):
             problems.append(f"FSA_{name.upper()} must be a finite number greater than 0")
+
+    for name in ("stt_queue_timeout_seconds", "tts_queue_timeout_seconds"):
+        value = getattr(settings, name)
+        # 0 is allowed - it turns the bound off - unlike the limits above.
+        if not (math.isfinite(value) and value >= 0):
+            problems.append(f"FSA_{name.upper()} must be a finite number of seconds, 0 or more")
 
     if settings.stt_device not in STT_DEVICES:
         problems.append(f"FSA_STT_DEVICE must be one of {', '.join(STT_DEVICES)}")

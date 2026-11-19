@@ -18,8 +18,14 @@ from typing import Protocol
 from anyio import Semaphore, to_thread
 from fastapi import UploadFile
 
+from app.core.concurrency import bounded_slot
 from app.core.config import LANGUAGE_CODE, Settings
-from app.core.errors import AppError, InvalidSpeechRequestError, LanguageNotSupportedError
+from app.core.errors import (
+    AppError,
+    InvalidSpeechRequestError,
+    LanguageNotSupportedError,
+    ServiceBusyError,
+)
 from app.services.media import ensure_content_type
 from app.services.speech.audio import AudioInfo, inspect_audio, receive_audio
 from app.services.speech.telemetry import INTERNAL_ERROR, LogTelemetry, SpeechTelemetry, SttEvent
@@ -151,17 +157,25 @@ class SpeechToTextService:
         # FSA_STT_MAX_CONCURRENT, whichever kind of work it is. An invalid
         # upload queues behind a transcription - the price of CPU use that
         # stays bounded under a burst of uploads.
-        async with self._limiter:
+        try:
+            async with bounded_slot(
+                self._limiter, timeout=self._settings.stt_queue_timeout_seconds
+            ):
+                event.wait_ms = _ms_since(started)
+                step = time.perf_counter()
+                audio = await to_thread.run_sync(
+                    partial(inspect_audio, path, max_seconds=self._settings.stt_max_audio_seconds)
+                )
+                event.validate_ms = _ms_since(step)
+                event.container, event.audio_seconds = audio.container, audio.duration_seconds
+                step = time.perf_counter()
+                transcript = await to_thread.run_sync(self._engine.transcribe, path, options)
+                event.transcribe_ms = _ms_since(step)
+        except ServiceBusyError:
+            # Only waiting for the slot can raise this, and a refusal's whole cost
+            # is that wait: it is the number an operator looks for when the queue is full.
             event.wait_ms = _ms_since(started)
-            step = time.perf_counter()
-            audio = await to_thread.run_sync(
-                partial(inspect_audio, path, max_seconds=self._settings.stt_max_audio_seconds)
-            )
-            event.validate_ms = _ms_since(step)
-            event.container, event.audio_seconds = audio.container, audio.duration_seconds
-            step = time.perf_counter()
-            transcript = await to_thread.run_sync(self._engine.transcribe, path, options)
-            event.transcribe_ms = _ms_since(step)
+            raise
 
         event.language, event.segments = transcript.language, len(transcript.segments)
         if options.language is None:

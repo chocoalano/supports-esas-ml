@@ -121,6 +121,11 @@ def test_the_shipped_example_says_face(tmp_path):
         ("FSA_STT_MAX_AUDIO_SECONDS=inf", "FSA_STT_MAX_AUDIO_SECONDS"),
         ("FSA_TTS_TIMEOUT_SECONDS=nan", "FSA_TTS_TIMEOUT_SECONDS"),
         ("FSA_TTS_TIMEOUT_SECONDS=inf", "FSA_TTS_TIMEOUT_SECONDS"),
+        # 0 is allowed - it turns the bound off - but negative, NaN and infinity are not
+        # a number of seconds anybody can wait.
+        ("FSA_STT_QUEUE_TIMEOUT_SECONDS=-1", "FSA_STT_QUEUE_TIMEOUT_SECONDS"),
+        ("FSA_STT_QUEUE_TIMEOUT_SECONDS=nan", "FSA_STT_QUEUE_TIMEOUT_SECONDS"),
+        ("FSA_TTS_QUEUE_TIMEOUT_SECONDS=inf", "FSA_TTS_QUEUE_TIMEOUT_SECONDS"),
         ("FSA_STT_DEVICE=tpu", "FSA_STT_DEVICE"),
         ("FSA_STT_ALLOWED_LANGUAGES=id,English", "FSA_STT_ALLOWED_LANGUAGES"),
         ("FSA_STT_DEFAULT_LANGUAGE=Indonesian", "FSA_STT_DEFAULT_LANGUAGE"),

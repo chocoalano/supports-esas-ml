@@ -26,11 +26,13 @@ from typing import Protocol
 
 from anyio import Semaphore, fail_after
 
+from app.core.concurrency import bounded_slot
 from app.core.config import PROSODY_RANGE, Settings, VoiceAlias, parse_prosody_percent
 from app.core.errors import (
     AppError,
     InvalidSpeechRequestError,
     PayloadTooLargeError,
+    ServiceBusyError,
     SpeechProviderError,
     SpeechProviderTimeoutError,
     TtsOutputTooLargeError,
@@ -106,19 +108,26 @@ class TextToSpeechService:
             alias, request = self.prepare(text=text, voice=voice, rate=rate, volume=volume)
             event.voice = alias.id
 
-            async with self._limiter:
+            try:
+                async with bounded_slot(
+                    self._limiter, timeout=self._settings.tts_queue_timeout_seconds
+                ):
+                    event.wait_ms = _ms_since(started)
+                    step = time.perf_counter()
+                    try:
+                        with fail_after(self._settings.tts_timeout_seconds):
+                            audio = await self._collect(request)
+                    except TimeoutError as exc:
+                        raise SpeechProviderTimeoutError(
+                            "The speech provider did not answer in time.",
+                            details={"timeout_seconds": self._settings.tts_timeout_seconds},
+                        ) from exc
+                    finally:
+                        event.synthesize_ms = _ms_since(step)
+            except ServiceBusyError:
+                # Only waiting for the slot can raise this; see `SpeechToTextService`.
                 event.wait_ms = _ms_since(started)
-                step = time.perf_counter()
-                try:
-                    with fail_after(self._settings.tts_timeout_seconds):
-                        audio = await self._collect(request)
-                except TimeoutError as exc:
-                    raise SpeechProviderTimeoutError(
-                        "The speech provider did not answer in time.",
-                        details={"timeout_seconds": self._settings.tts_timeout_seconds},
-                    ) from exc
-                finally:
-                    event.synthesize_ms = _ms_since(step)
+                raise
 
             event.output_bytes = len(audio)
             event.outcome, event.status = "ok", 200
