@@ -1,25 +1,35 @@
 #!/usr/bin/env python3
-"""Put the local embedding model on disk before the OCR runtime starts, and prove it ranks.
+"""Put the local embedding model on disk before the OCR runtime starts, and prove what it is.
 
 The OCR runtime never downloads anything: `FSA_OCR_SEMANTIC_ENABLED` with no model on disk is a
 runtime that matches fields on the lexicon alone and says so. This script is the one step in a
-deployment that is allowed to reach the network.
+deployment that is allowed to reach the network, and it only reaches the model's own publisher:
 
     sudo -u fsa /opt/fsa/.venv/bin/python scripts/provision_semantic_model.py \\
         --env-file /etc/fsa/ocr.env
 
-It reads FSA_OCR_SEMANTIC_MODEL_DIR from that file - the file the service reads - then:
+1. downloads two files from the *publisher's* repository, `intfloat/multilingual-e5-small`, at a
+   pinned revision - the publisher's own int8 ONNX export and its tokenizer, not a third party's
+   conversion - writing each atomically and only after its SHA-256 matches the one pinned below
+   (which is also the hash the publisher's repository lists for the file);
+2. writes `model_manifest.json` beside them: repository, revision, upstream path and digest of
+   each file, the licence the publisher declares, and what is *not* settled about using it. The
+   service refuses a model directory without a manifest, and refuses one whose files no longer
+   match it (checked once, at load);
+3. loads the files with the service's own loader and checks that the model ranks a field name
+   nearer the label that names it than one that does not.
 
-1. downloads `model_quantized.onnx` (int8) and `tokenizer.json` from the pinned revision of
-   `Xenova/multilingual-e5-small`, writing each atomically and only after its SHA-256 matches
-   the one pinned below;
-2. loads them with the service's own loader and checks that the model ranks a field name
-   nearer the label that names it than a label that does not.
+Licence and what it does not settle. The publisher's model card declares `license: mit`, which
+permits commercial use of the weights. The same card lists the data the model was trained and
+fine-tuned on, which includes MS MARCO, and MS MARCO's own terms say its datasets are "intended
+for non-commercial research purposes only" (https://microsoft.github.io/msmarco/) and recommend
+an independent legal review of "research outputs in your products or services". Whether those
+terms reach a model trained on the data is a legal question this project has not answered, so the
+model is **not authorised for a commercial release** until someone has: the manifest says so, the
+model is off by default, and every other part of the service works without it
+(`FSA_OCR_SEMANTIC_ENABLED=false`).
 
-The weights are an ONNX int8 conversion of `intfloat/multilingual-e5-small`, which is MIT
-licensed. The conversion repository does not restate a licence in its own metadata, so a
-deployment that redistributes the file should have its provenance reviewed. The model is
-~118 MB and needs about 640 MB of resident memory in this service's process (measured).
+`--verify-only` checks an existing directory against its manifest without touching the network.
 """
 
 from __future__ import annotations
@@ -30,28 +40,44 @@ import json
 import os
 import sys
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-REPOSITORY = "Xenova/multilingual-e5-small"
-REVISION = "761b726dd34fb83930e26aab4e9ac3899aa1fa78"
+REPOSITORY = "intfloat/multilingual-e5-small"
+REVISION = "614241f622f53c4eeff9890bdc4f31cfecc418b3"
 URL = "https://huggingface.co/%s/resolve/%s/%s"
-#: (name on disk, path in the repository, SHA-256 verified when this was written)
+#: (name on disk, path in the publisher's repository, SHA-256, size). The digests are the ones
+#: the publisher's repository lists for these files.
 FILES = (
     (
         "model_quantized.onnx",
-        "onnx/model_quantized.onnx",
-        "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193",
+        "onnx/model_qint8_avx512_vnni.onnx",
+        "dd476dd0c2514e9b9be83aeb3853fac0763e0bdf4a71645407587d77c48a2d88",
+        118346824,
     ),
     (
         "tokenizer.json",
         "tokenizer.json",
         "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",
+        17082730,
     ),
 )
+MODEL_CARD_SHA256 = "0038de97aee16258cecbad7ffda4b4febd6953e747a00e0ddbc8e6ed241e9c1c"
+LICENCE_STATEMENT = {
+    "declared_by_publisher": "mit",
+    "where": f"model card of {REPOSITORY} @ {REVISION} (README.md, sha256 {MODEL_CARD_SHA256})",
+    "commercial_release": "NOT AUTHORISED",
+    "why": (
+        "The card lists MS MARCO among the fine-tuning data; MS MARCO's terms state its "
+        "datasets are 'intended for non-commercial research purposes only'. Whether that "
+        "reaches the weights has not been reviewed. Obtain an independent legal review "
+        "before any commercial release, or run with FSA_OCR_SEMANTIC_ENABLED=false."
+    ),
+}
 
 
 def settings_from(env_file: str | None):
@@ -62,12 +88,22 @@ def settings_from(env_file: str | None):
     return Settings(_env_file=env_file)
 
 
+def sha256_of(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1 << 20):
+            digest.update(chunk)
+
+    return digest.hexdigest()
+
+
 def fetch(name: str, remote: str, digest: str, directory: Path) -> str:
     target = directory / name
-    if target.exists() and hashlib.sha256(target.read_bytes()).hexdigest() == digest:
+    if target.exists() and sha256_of(target) == digest:
         return "already present"
 
-    with urllib.request.urlopen(URL % (REPOSITORY, REVISION, remote), timeout=300) as response:  # noqa: S310
+    url = URL % (REPOSITORY, REVISION, remote)
+    with urllib.request.urlopen(url, timeout=300) as response:  # noqa: S310
         data = response.read()
 
     found = hashlib.sha256(data).hexdigest()
@@ -77,23 +113,57 @@ def fetch(name: str, remote: str, digest: str, directory: Path) -> str:
             f"({found[:12]}... != {digest[:12]}...); nothing was installed."
         )
 
-    descriptor, temporary = tempfile.mkstemp(dir=directory, suffix=".part")
-    with os.fdopen(descriptor, "wb") as handle:
-        handle.write(data)
+    handle, temporary = tempfile.mkstemp(dir=directory, suffix=".part")
+    with os.fdopen(handle, "wb") as out:
+        out.write(data)
     os.replace(temporary, target)
 
     return f"downloaded ({len(data)} bytes)"
 
 
+def write_manifest(directory: Path) -> Path:
+    artifacts = {
+        name: {
+            "upstream_path": remote,
+            "sha256": digest,
+            "size": size,
+        }
+        for name, remote, digest, size in FILES
+    }
+    manifest = {
+        "schema": 1,
+        "source": {
+            "repository": REPOSITORY,
+            "revision": REVISION,
+            "url": f"https://huggingface.co/{REPOSITORY}/tree/{REVISION}",
+            "artifact": "the publisher's own int8 ONNX export and tokenizer, unconverted",
+        },
+        "model": "multilingual-e5-small (int8, ONNX Runtime CPU)",
+        "licence": LICENCE_STATEMENT,
+        "artifacts": artifacts,
+        "provisioned_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "provisioned_by": "scripts/provision_semantic_model.py",
+    }
+    path = directory / "model_manifest.json"
+    path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    return path
+
+
 def check(directory: Path) -> dict:
     """The model is the one pinned, loads here, and ranks as a model should."""
-    from app.services.ocr.fields.semantic import OnnxEmbeddingScorer
+    from app.services.ocr.fields.semantic import OnnxEmbeddingScorer, verify_manifest
+
+    problem = verify_manifest(directory)
+    if problem:
+        raise SystemExit(f"manifest check failed: {problem}")
 
     scorer = OnnxEmbeddingScorer.from_directory(directory, threads=1)
     field, near, far = scorer.embed(["tanggal lahir", "Date of Birth", "Total Pembayaran"])
     near_score, far_score = float(field @ near), float(field @ far)
 
     return {
+        "manifest_matches_files": True,
         "loads": True,
         "near_label_similarity": round(near_score, 3),
         "far_label_similarity": round(far_score, 3),
@@ -107,7 +177,7 @@ def main() -> None:
     )
     parser.add_argument("--env-file", help="The OCR runtime's env file.")
     parser.add_argument("--directory", help="Overrides FSA_OCR_SEMANTIC_MODEL_DIR.")
-    parser.add_argument("--verify-only", action="store_true", help="Do not download.")
+    parser.add_argument("--verify-only", action="store_true", help="Do not download or rewrite.")
     args = parser.parse_args()
 
     configured = settings_from(args.env_file).ocr_semantic_model_dir
@@ -119,13 +189,9 @@ def main() -> None:
     report: dict[str, str] = {}
     if not args.verify_only:
         directory.mkdir(parents=True, exist_ok=True)
-        for name, remote, digest in FILES:
+        for name, remote, digest, _ in FILES:
             report[name] = fetch(name, remote, digest, directory)
-
-    for name, _, digest in FILES:
-        path = directory / name
-        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-            raise SystemExit(f"{name}: missing or not the pinned file in {directory}")
+        report["model_manifest.json"] = f"written ({write_manifest(directory).name})"
 
     result = check(directory)
     print(json.dumps({"directory": str(directory), "files": report, **result}, indent=2))

@@ -45,11 +45,13 @@ def main() -> None:
     parser.add_argument("--tessdata", required=True)
     parser.add_argument("--semantic-dir", required=True)
     parser.add_argument("--repeat", type=int, default=5)
+    parser.add_argument("--with-face", action="store_true", help="Also measure Face beside it.")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
 
     os.environ.update(
-        FSA_RUNTIME_ROLE="ocr",
+        FSA_RUNTIME_ROLE="all" if args.with_face else "ocr",
+        FSA_WARM_UP_ON_STARTUP="true" if args.with_face else "false",
         FSA_OCR_ENABLED="true",
         FSA_OCR_TESSDATA_DIR=args.tessdata,
         FSA_OCR_SEMANTIC_ENABLED="true",
@@ -158,6 +160,45 @@ def main() -> None:
             "refusal_seconds_max": round(max((t for s, t, _ in refused if s == 503), default=0), 2),
             "retry_after": sorted({r for s, _, r in refused if s == 503}),
         }
+
+        if args.with_face:
+            from smoke_face import enrolled_person
+            from smoke_face import png as encode
+
+            _, enrolment, capture = enrolled_person()
+            files = [
+                *[
+                    ("images", (f"r{i}.png", encode(img), "image/png"))
+                    for i, img in enumerate(enrolment)
+                ],
+                ("image", ("c.png", encode(capture), "image/png")),
+            ]
+
+            def face() -> float:
+                started = time.perf_counter()
+                response = client.post("/api/v1/face/verify-image", files=files)
+                assert response.status_code == 200, response.text
+                return time.perf_counter() - started
+
+            face()
+            alone = [face() for _ in range(4)]
+            stop = threading.Event()
+
+            def keep_extracting() -> None:
+                while not stop.is_set():
+                    post(client, two_pdf, two_pages.schema)
+
+            loaders = [threading.Thread(target=keep_extracting) for _ in range(2)]
+            [t.start() for t in loaders]
+            time.sleep(1.0)
+            busy = [face() for _ in range(4)]
+            stop.set()
+            [t.join() for t in loaders]
+            report["scenarios"]["face_verify_image_beside_two_extract_fields_requests"] = {
+                "alone": summarise(alone),
+                "with_extraction_running": summarise(busy),
+                "slowdown_median": round(statistics.median(busy) / statistics.median(alone), 2),
+            }
 
     mine = resource.getrusage(resource.RUSAGE_SELF)
     kids = resource.getrusage(resource.RUSAGE_CHILDREN)

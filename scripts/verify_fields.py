@@ -309,7 +309,7 @@ def main() -> None:
     parser.add_argument(
         "--split",
         default="dev",
-        choices=["dev", "heldout", "heldout2", "heldout3", "all"],
+        choices=["dev", "heldout", "heldout2", "heldout3", "independent", "all"],
         help="`all` is dev and heldout, the original fifty.",
     )
     parser.add_argument("--mode", default="auto", choices=["auto", "off", "alone"])
@@ -337,11 +337,16 @@ def main() -> None:
 
     from app.main import create_app
 
-    cases = [
-        c
-        for c in field_corpus.build_all()
-        if c.split == args.split or (args.split == "all" and c.split in ("dev", "heldout"))
-    ]
+    if args.split == "independent":
+        import field_corpus_independent
+
+        cases = field_corpus_independent.build_all()
+    else:
+        cases = [
+            c
+            for c in field_corpus.build_all()
+            if c.split == args.split or (args.split == "all" and c.split in ("dev", "heldout"))
+        ]
     if args.only:
         cases = [c for c in cases if c.id in args.only]
     semantic_option = "off" if args.mode == "off" or not args.semantic_dir else "auto"

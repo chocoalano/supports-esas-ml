@@ -236,9 +236,9 @@ enrolment rusak disuruh mendekat ke kamera — instruksi yang mustahil dipenuhi.
 
 | Yang diperiksa | Hasil |
 |---|---|
-| `pytest` (branch Speech) | **1276 passed** (206 Face/Liveness + 326 Speech + 744 OCR, 429 di antaranya ekstraksi field), 1 warning, 118 detik. Termasuk `tests/test_disconnect_live.py`, `test_speech_disconnect.py`, `test_ocr_lifecycle.py` dan `test_ocr_fields_lifecycle.py`, yang membuka uvicorn dan socket sungguhan |
+| `pytest` (branch Speech) | **1329 passed** (206 Face/Liveness + 326 Speech + 797 OCR, 439 di antaranya ekstraksi field), 1 warning, 129 detik. Termasuk `tests/test_disconnect_live.py`, `test_speech_disconnect.py`, `test_ocr_lifecycle.py` dan `test_ocr_fields_lifecycle.py`, yang membuka uvicorn dan socket sungguhan |
 | OCR asli | Tesseract 5.5.4 + `tessdata_fast` 4.1.0 (ind, eng, osd; hash disematkan di `scripts/provision_ocr_languages.py`) dan pypdfium2 5.15.2 / PDFium 159, diverifikasi 2026-11-19 lewat route asli terhadap 19 dokumen sintetis (`scripts/verify_ocr.py`): 18 lulus; satu dokumen bersih **gagal** kriteria angka-persis karena "III" terbaca "111" (CER-nya 1,12%). Bukan bagian suite. Linux dan nginx belum dijalankan |
-| Ekstraksi field asli | Tesseract + `multilingual-e5-small` int8 asli, 4 set × 20–30 dokumen sintetis (`scripts/verify_fields.py`, kriteria dan korpus dibekukan lebih dulu). Jalan pertama tiap set: lihat README ("Hasil evaluasi") — **dua set gagal recall, satu gagal presisi**; kode akhir: nilai kritis diterima 100% persis (n=111–114 per set), halusinasi 0, tetapi presisi `dev` 98,65% dan recall `heldout` 94,0% di bawah target. Angka akhir dipandu pengembangan. Bukan bagian suite |
+| Ekstraksi field asli | Tesseract + `multilingual-e5-small` int8 asli, 4 set × 20–30 dokumen sintetis (`scripts/verify_fields.py`, kriteria dan korpus dibekukan lebih dulu). Jalan pertama tiap set: lihat README ("Hasil evaluasi") — **dua set gagal recall, satu gagal presisi**; kode akhir: nilai kritis diterima 100% persis (n=111–114 per set), halusinasi 0, tetapi presisi `dev` 98,65% dan recall `heldout` 94,0% di bawah target. Angka akhir dipandu pengembangan. **Evaluasi independen (40 dokumen baru, ditulis tanpa akses ke engine, dibekukan lalu dijalankan sekali) GAGAL:** presisi 68,3%, recall teks jelas 51,7%, nilai kritis persis 81,2%, 37 field tak terduga, 9 nilai terkarang diterima (skema/tipe 100%); penyebab utama dan angka lengkap di README ("Evaluasi independen"). Bukan bagian suite |
 | Model STT asli | `Systran/faster-whisper-small` (int8, CPU), `model.bin` sha256 `3e305921…`, dimuat offline 3,55 s; 15 berkas audio sintetis lewat route asli pada 2026-11-19. Bukan bagian suite (bobot 460 MB tidak masuk Git) — lihat catatan di §6 |
 | `ruff check .` | **All checks passed** |
 | `pip check` | bersih; menambah Speech tidak menggeser versi paket Face mana pun |
@@ -429,3 +429,23 @@ membaca komentarnya.
   Sebelum menyetel angka (`BAND`, `ACCEPT`, `SEMANTIC_*`), jalankan `scripts/verify_fields.py --split dev`.
 - **Model semantik tidak boleh jadi satu-satunya alasan menerima sebuah nilai.** `ocr_semantic_accept_alone`
   mati; ukurannya kecil di held-out (+0,4 poin recall). Jangan mengubahnya menjadi sumber kebenaran.
+
+## 10. Kebijakan permanen OCR: self-hosted, offline, nol biaya pihak ketiga
+
+Dokumen lengkapnya di `README.md` ("Kebijakan OCR"). Yang harus diingat saat mengubah kode:
+
+- **Tidak ada layanan eksternal pada jalur OCR, ada atau tidak ada kuota gratis.** Jangan menambahkan
+  `requests`/`httpx`/SDK AI/`huggingface_hub` ke `app/services/ocr`, penyedia yang dapat dikonfigurasi
+  lewat URL/kunci, atau fallback "bila lokal gagal". `tests/test_ocr_zero_dependency_guard.py` akan gagal.
+- **Model tidak pernah diunduh oleh request.** Hanya skrip `provision_*` yang boleh menjangkau jaringan, dan
+  hanya ke publisher artefak. Direktori model tanpa `model_manifest.json` atau dengan berkas yang tak cocok
+  ditolak. Jangan menyimpan bobot di Git.
+- **Lisensi kode bukan lisensi bobot.** Model semantik lolos MIT di kartu publisher tetapi memuat MS MARCO
+  (syarat: riset non-komersial) pada data fine-tuning: *tidak diotorisasi untuk rilis komersial* sampai
+  ditinjau. Face (`buffalo_l`) punya bobot non-komersial (blocker lisensi); Speech TTS bergantung layanan
+  online Microsoft Edge (blocker kebijakan). Keduanya dilaporkan, **tidak** diubah dari pekerjaan OCR.
+- **Bukti offline bukan konfigurasi.** `scripts/verify_offline.py` menjalankan runtime di dalam sandbox yang
+  menolak jaringan keluar, dengan kontrol negatif. Perekam yang tidak pernah mencatat apa pun tidak
+  membuktikan apa pun: tiap proses (server dan setiap pekerja PDF) menulis penanda pemasangan hook.
+- **Rotasi halaman diverifikasi dengan membaca.** Deteksi orientasi pada halaman jarang-teks pernah memutar
+  180° dan menghasilkan sampah; `_read_picture` membaca halaman asli bila hasil yang diputar buruk.

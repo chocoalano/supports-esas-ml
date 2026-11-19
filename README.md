@@ -1430,15 +1430,23 @@ ditemukan adalah `null` (`no_table_found`) — dua hal yang berbeda.
 ### Model semantik lokal (opsional) dan pembacaan ulang
 
 - **Model**: `multilingual-e5-small` int8 (ONNX, ±118 MB di disk, ±350 MB tambahan di memori),
-  dipasang dengan `scripts/provision_semantic_model.py` (revisi dan SHA-256 terpasak; **tidak pernah
-  diunduh oleh request**). Bobotnya konversi ONNX dari `intfloat/multilingual-e5-small` (lisensi MIT);
-  repositori konversinya tidak menyatakan lisensi sendiri di metadatanya — tinjau asal-usulnya
-  sebelum didistribusikan ulang. Tanpa model, ekstraksi tetap jalan dengan kamus ID/EN
-  (`meta.semantic.status: "unavailable"` dan alasannya); `semantic: "required"` → 503
-  `ocr_semantic_unavailable`. Model hanya (a) mengurutkan dua kecocokan untuk satu field dan
-  (b) menerima label yang *lebih umum* daripada nama field (`Tanggal` untuk `invoice_date`) bila
-  model memilihnya sebagai juara jelas di antara semua label dokumen. Tidak ada cache antar request.
-- **Dikirim ke model**: frasa pendek dari halaman (label *dan* nilai) dan nama/alias/deskripsi field,
+  **berkas int8 dan tokenizer resmi dari publisher-nya** (`intfloat/multilingual-e5-small`, revisi
+  `614241f6…`), dipasang dengan `scripts/provision_semantic_model.py`: revisi dan SHA-256 terpasak (sama
+  dengan hash yang dicantumkan repositori publisher), manifes provenance `model_manifest.json` ditulis
+  di sebelah berkas, dan service **menolak** direktori tanpa manifes atau yang berkasnya tak lagi cocok
+  (diperiksa sekali saat dimuat). **Tidak pernah diunduh oleh request.** Tanpa model, ekstraksi tetap
+  jalan dengan kamus ID/EN (`meta.semantic.status: "unavailable"` dan alasannya); `semantic:
+  "required"` → 503 `ocr_semantic_unavailable`. Model hanya (a) mengurutkan dua kecocokan untuk satu
+  field dan (b) menerima label yang *lebih umum* daripada nama field (`Tanggal` untuk `invoice_date`)
+  bila model memilihnya sebagai juara jelas di antara semua label dokumen. Tidak ada cache antar request.
+- **Lisensi model — belum terverifikasi untuk rilis komersial.** Kartu model publisher menyatakan
+  `license: mit` (cukup untuk bobotnya), tetapi kartu yang sama mencantumkan MS MARCO di antara data
+  fine-tuning, dan syarat MS MARCO menyatakan datasetnya "intended for non-commercial research purposes
+  only" serta menyarankan tinjauan hukum independen untuk "research outputs in your products or
+  services" (https://microsoft.github.io/msmarco/). Apakah syarat itu menjalar ke bobot adalah
+  pertanyaan hukum yang **belum dijawab**, jadi model ini **tidak diotorisasi untuk rilis komersial**
+  sebelum ditinjau. Ia mati secara default (`FSA_OCR_SEMANTIC_ENABLED=false`) dan seluruh layanan
+  berjalan tanpanya; dampaknya terukur kecil (recall dev −2,7 poin, held-out −0,4 poin tanpa model).- **Dikirim ke model**: frasa pendek dari halaman (label *dan* nilai) dan nama/alias/deskripsi field,
   di memori proses ini saja.
 - **Pembacaan ulang**: nilai kritis (tanggal, angka, identifier) yang kata terlemahnya < 0,85
   dibaca ulang potongan halamannya, sekali per model bahasa (atau dua skala). Semua sepakat →
@@ -1551,6 +1559,43 @@ bukan estimasi tak bias:
 | `heldout3` (seed baru), kode akhir | 100% | 95,3% | 100% | memenuhi semua kriteria |
 | `dev` | 98,65% | 97,8% | 100% | presisi < 99%: 3 salah-baca teks bebas |
 
+#### Evaluasi independen (korpus baru, jalan pertama) — **GAGAL**
+
+`scripts/field_corpus_independent.py`: 40 dokumen, 21 keluarga dokumen yang tidak dipakai set mana pun
+sebelumnya (slip gaji, kuitansi, rekening koran, kartu keluarga, transkrip, hasil lab, manifes kargo,
+tagihan, surat kuasa, dll.; 22 PNG, 12 PDF pindaian, 6 PDF native; 34 bersih, 6 terdegradasi; Indonesia,
+Inggris, campuran). Ditulis oleh instans agen terpisah yang dilarang membaca atau menjalankan engine;
+kriteria (`CRITERIA`, identik dengan HEAD), korpus, ground truth, dan sumber engine **dibekukan (hash)
+sebelum dijalankan**; dijalankan **sekali**, tanpa perubahan engine sesudahnya. Keterbatasan
+independensi: instans agen yang sama keluarga modelnya dengan pengembang engine, dan pemilihan
+fenomena (tabel, sel kosong, karakter mirip) mengikuti spesifikasi yang juga dikenal pengembang.
+
+| Metrik | Hasil | Target | |
+|---|---|---|---|
+| Kepatuhan skema / tipe | 100% / 100% | 100% | lulus |
+| Presisi (benar ÷ semua nilai diterima, termasuk di sel kosong dan field tak terduga) | **68,3%** | ≥ 99% | **gagal** |
+| Recall teks tercetak jelas | **51,7%** (semua: 50,0%) | ≥ 95% | **gagal** |
+| Nilai kritis persis (n = 282 diterima) | **81,2%** | 100% | **gagal** |
+| Field / item tak terduga | **37** | 0 | **gagal** |
+| Nilai terkarang yang diterima (di sel yang seharusnya kosong) | **9** (8 nilai di sel kosong + 1 teks injeksi disalin apa adanya ke field teks; tidak ada instruksi yang dijalankan) | 0 | **gagal** |
+| Deteksi field tidak ada / ambigu | 85,0% / 37,5% | (dilaporkan) | |
+| Asosiasi baris tabel / rekaman penuh persis | 37,9% / 2,5% | (dilaporkan) | |
+| Median waktu | 1,24 dtk/dokumen | | |
+
+Per format: PDF native presisi 92,3% recall 73,2%; PNG presisi 66,2% recall 45,3%; PDF pindaian presisi
+64,3% recall 50,3%. Terdegradasi: presisi 73,9% recall 37,0%.
+
+Penyebab dari 145 nilai salah (klasifikasi heuristik baca-saja; **belum diperbaiki** karena kandidat
+dibekukan dan memperbaiki lalu mengevaluasi ulang pada set ini membuatnya tak lagi independen):
+**49** nilai membawa pemisah label di depannya (`": Oktober 2026"`, `":0029967"`) — tata letak
+`Label : nilai` dengan titik dua sebagai kata tersendiri; **±36** angka/tanggal/saldo di tabel yang
+bergeser ke baris tetangga saat ada sel kosong (asosiasi baris); **7** nilai terpotong pada teks
+beberapa baris; **5** nilai ditambah teks tetangga; **2** karakter mirip (`PTW-IZlG`→`PTW-IZIG`,
+`GKT-I066`→`GKT-1066`) dan `RC-BSO0-109`→`RC-BSOO-109` yang lolos karena tak ada pasangan huruf-digit
+bersebelahan; sisanya pergeseran antar-baris dan potongan tak terklasifikasi. Rincian per dokumen ada di
+`fields_independent_run1.json` (laporan lokal, tidak di Git). Ini hasil resmi pertama; angka set lain di
+atas tidak menggantikannya.
+
 Halusinasi (nilai diterima di tempat dokumen tak punya) = **0** di semua set; kepatuhan skema dan tipe
 100%. Mode `FSA_OCR_VERIFY_SCOPE=all` menaikkan presisi dev ke 100% tetapi menurunkan recall (88%) dan
 melipatgandakan latensi, dan **tidak** memperbaiki salah-baca yang sama-sama diyakini; model semantik
@@ -1580,11 +1625,136 @@ PYTHONPATH=. .venv/bin/python scripts/benchmark_fields.py --tessdata <dir> --sem
   batch dengan bulan romawi, termasuk yang sebenarnya terbaca benar.
 - Nilai yang **tidak dilihat sama sekali** oleh OCR pertama (digit tunggal pada sel) tidak dipulihkan.
 - Sel berisi satu tanda hubung (`-`) tidak dibaca Tesseract sebagai kata: sel kosong.
-- Dokumen sangat jarang-teks bisa nyaris tak terbaca oleh segmentasi halaman Tesseract.
+- Halaman yang teksnya sedikit pernah diputar 180° oleh deteksi orientasi dan terbaca sebagai sampah; kini
+  rotasi yang disarankan dibaca ulang terhadap halaman asli bila hasilnya buruk (cacat OCR mentah, diperbaiki).
 - Item tabel hanya boleh berisi field skalar; objek/array di dalam item dikembalikan `not_found`
   (`unsupported_item_structure`). Rujukan `derive` hanya ke field saudara.
 - Tulisan tangan, bahasa selain `ind`/`eng`, dan tata letak kompleks yang tidak diuji tidak diklaim.
 - Validasi di Linux, nginx, dan integrasi dengan `tenancy-app` belum dijalankan.
+
+## Kebijakan OCR: self-hosted, offline, tanpa ketergantungan berbayar
+
+Kebijakan permanen untuk layanan OCR (`/ocr/*`, termasuk `extract-fields`):
+
+1. **Semua pemrosesan di server sendiri**: dokumen, skema, teks hasil, dan informasi tenant tidak
+   pernah dikirim ke pihak ketiga. Inferensi OCR dan semantik berjalan lokal; model disimpan lokal.
+2. **Tidak ada layanan berbayar sebagai dependensi runtime**: tidak ada API OCR/LLM/embedding eksternal,
+   tidak ada inferensi terhosting, langganan, kredit, token, *free tier*, atau layanan yang bisa menagih
+   saat kuota terlampaui; tidak ada fallback otomatis ke layanan eksternal; tidak ada telemetri eksternal.
+3. **Tidak ada unduhan saat request** (model, data bahasa, atau pembaruan). Provisioning adalah langkah
+   eksplisit yang hanya menjangkau publisher artefak publik yang gratis, dan setelah itu layanan
+   berjalan tanpa internet publik.
+4. **Library open-source** diizinkan bila lisensinya kompatibel dengan penggunaan komersial tanpa
+   kewajiban membayar. **Lisensi kode tidak otomatis berlaku untuk bobot model pralatih**; bobot dinilai
+   sendiri.
+
+**Penjaga otomatis** (`tests/test_ocr_zero_dependency_guard.py`, bagian suite): tidak ada modul OCR yang
+mengimpor pustaka jaringan; tidak ada setelan `ocr_*` tempat penyedia eksternal bisa dikonfigurasi;
+`FSA_OCR_ENGINE` tidak bisa diatur ke mesin terhosting; satu request `extract-fields` penuh dijalankan di
+bawah hook audit yang menolak setiap peristiwa jaringan non-lokal; dan satu-satunya impor yang mampu
+jaringan di seluruh aplikasi adalah `edge_tts` milik Speech (temuan yang dilaporkan di bawah) — impor
+kedua tidak bisa masuk tanpa membuat tes ini gagal.
+
+### Komponen yang disetujui dan lisensinya
+
+Dibangun dari jalur yang **benar-benar termuat** (`scripts/audit_ocr_dependencies.py`: menjalankan runtime
+OCR, mengeksekusi PNG, PDF teks, PDF pindaian, dan ekstraksi field, lalu mendaftar distribusi di balik
+setiap modul pihak ketiga yang termuat, di proses service dan di pekerja PDF):
+
+| Komponen | Versi | Fungsi | Lisensi (yang dinyatakan) | Pakai komersial |
+|---|---|---|---|---|
+| Tesseract (program) | 5.5.4 | mesin OCR, proses anak | Apache-2.0 | ya |
+| `tessdata_fast` (`ind`, `eng`, `osd`) | 4.1.0 | data bahasa | Apache-2.0 (menurut repositorinya) | ya |
+| pypdfium2 / PDFium | 5.15.2 / 159 | baca PDF, di proses anak | BSD-3-Clause, Apache-2.0 | ya |
+| OpenCV (headless) | 4.14.0.94 | deskew, render, potongan | Apache-2.0 | ya* |
+| Pillow | 12.3.0 | decode PNG | MIT-CMU | ya |
+| NumPy | 2.2.6 | array | BSD | ya* |
+| ONNX Runtime | 1.29.0 | inferensi model semantik (opsional) | MIT | ya |
+| `tokenizers` | 0.23.2 | tokenizer model semantik (opsional) | Apache-2.0 | ya |
+| FastAPI / Starlette / Pydantic / uvicorn / anyio / python-multipart | 0.141.1 / 1.6.0 / 2.13.5 / 0.52.4 / 4.14.2 / 0.0.32 | HTTP | MIT / BSD-3 / MIT / BSD-3 / MIT / Apache-2.0 | ya |
+| `multilingual-e5-small` int8 (opsional) | rev. `614241f6…` | peranking label | MIT (dinyatakan publisher) | **belum terverifikasi** — lihat di atas |
+
+\* Wheel OpenCV dan NumPy membawa pustaka bawaan (mis. FFmpeg LGPL, OpenBLAS) dengan pemberitahuan
+lisensinya sendiri; memberi atribusi dan menyertakan pemberitahuan itu adalah kewajiban redistribusi,
+bukan biaya. Pernyataan lisensi di atas adalah klaim paket itu sendiri, bukan nasihat hukum.
+
+Pada jalur OCR **tidak termuat**: `huggingface_hub`, `requests`, `aiohttp`, `websockets`, `edge_tts`,
+`faster_whisper`, `ctranslate2`, `insightface`, `av`. `httpx` hanya dimuat oleh `TestClient` pada tes.
+Tesseract tertaut `libcurl` sistem (untuk membaca gambar dari URL bila argumen berupa URL); layanan ini
+selalu memberinya berkas lokal bernama tetap dan tak ada URL tertanam di binary-nya.
+
+### Menyiapkan dan memverifikasi (offline setelah provisioning)
+
+```bash
+# 1. Sekali, dari jaringan yang boleh menjangkau publisher artefak publik (bukan dari server produksi)
+PYTHONPATH=. .venv/bin/python scripts/provision_ocr_languages.py   --env-file ocr.env   # data bahasa
+PYTHONPATH=. .venv/bin/python scripts/provision_semantic_model.py  --env-file ocr.env   # opsional
+# 2. Kapan saja, tanpa jaringan: berkas cocok dengan manifes, model termuat, peringkat masuk akal
+PYTHONPATH=. .venv/bin/python scripts/provision_semantic_model.py  --env-file ocr.env --verify-only
+# 3. Bukti egress (macOS): runtime OCR di dalam sandbox yang menolak semua koneksi keluar
+PYTHONPATH=. .venv/bin/python scripts/verify_offline.py --tessdata <dir> --semantic-dir <dir>
+```
+
+`verify_offline.py` menjalankan 17 skenario wajib (start dingin, kesiapan, PNG, PDF teks/pindaian/multi-halaman,
+skema dinamis, semantik, objek/array/tabel, baca-ulang selektif, model hilang, data bahasa hilang,
+shutdown dan start ulang, PDF dengan rujukan URI/GoToR/Launch/gambar jarak jauh, skema dengan `$ref`
+atau URL, dokumen injeksi prompt) **di dalam** `sandbox-exec` yang menolak semua `network-outbound`
+kecuali localhost, dengan hook audit Python di server dan di setiap pekerja PDF. Ia dimulai dengan
+**kontrol negatif**: upaya yang sama tanpa sandbox *berhasil* (host online) dan di dalam sandbox
+*terblokir dan tercatat*, sehingga sandbox dan pencatat terbukti bekerja. Batas bukti: kode native
+(ONNX Runtime, OpenCV, PDFium, Tesseract) ditolak sandbox tetapi tidak tercatat oleh hook Python;
+sandbox bukan aturan firewall pada host produksi; ekuivalen Linux (`unshare -rn`, atau
+`IPAddressDeny=any` pada unit systemd) belum dijalankan.
+
+**Pembatasan jaringan di produksi.** Unit OCR tidak perlu jaringan keluar sama sekali; contoh
+`IPAddressDeny=any` + `IPAddressAllow=localhost` ada di `deploy/systemd/fsa-ocr.service.d/limits.conf.example`
+(belum diverifikasi di Linux).
+
+### Bila sesuatu tidak ada
+
+| Hilang | Perilaku | Yang tetap berjalan |
+|---|---|---|
+| model semantik, manifesnya, atau berkasnya rusak | `meta.semantic.status: "unavailable"` + alasan (`model_files_missing`, `model_manifest_missing`, `model_integrity_failed`, …); `semantic: "required"` → 503 | OCR mentah, ekstraksi dengan kamus |
+| data bahasa | 503 `ocr_language_data_missing` yang menyebut bahasanya | bahasa lain |
+| Tesseract atau pypdfium2 | 503 dengan alasan; `/ocr/ready` melaporkannya | PNG tanpa PDF, atau sebaliknya |
+| internet publik | tidak ada pengaruh | semuanya |
+
+Tidak ada fallback ke layanan eksternal pada kasus mana pun, dan tidak ada nilai yang dikarang bila
+semantik tidak tersedia: lapangan itu `null` dengan status.
+
+### Temuan pada layanan lain (audit baca-saja; Face dan Speech tidak diubah)
+
+- **Face — `COMMERCIAL_MODEL_LICENSE_BLOCKER`.** `FaceAnalysis` memakai `buffalo_l`. README InsightFace
+  menyatakan: "The pretrained models provided with this library are for non-commercial research only,
+  whether downloaded automatically or manually", "Model licenses apply separately from the library's MIT
+  license", dan untuk paket `buffalo_l` "please contact recognition-oss-pack@insightface.ai for licensing".
+  Pustakanya (MIT) boleh dipakai komersial; **bobotnya tidak**, tanpa lisensi dari InsightFace.
+  Selain itu `FaceAnalysis` mengunduh model saat pemakaian pertama bila belum ada di `~/.insightface`
+  — itu pengunduhan runtime yang harus dihindari dengan provisioning di muka (`FSA_MODEL_ROOT`).
+  Alternatif belum dievaluasi: (a) lisensi komersial resmi dari InsightFace; (b) model pengenalan wajah
+  dengan lisensi komersial eksplisit — sebagian besar bobot yang tersedia dilatih pada dataset riset yang
+  juga membatasi penggunaan, jadi setiap kandidat butuh tinjauan hukum sendiri.
+- **Speech — `EXTERNAL_RUNTIME_DEPENDENCY`.** Satu-satunya penyedia TTS (`FSA_TTS_PROVIDER=edge`) adalah
+  `edge-tts` (pustaka LGPL-3.0), yang memanggil layanan suara **online** Microsoft Edge: tanpa API key
+  atau tagihan yang terlihat, tetapi tetap layanan pihak ketiga di luar server, tanpa kontrak atau SLA, dan
+  teks yang disintesis dikirim ke sana. TTS mati secara default; selama menyala, Speech tidak memenuhi
+  kebijakan di atas. Alternatif lokal belum dievaluasi dan lisensinya harus diperiksa per suara: mis.
+  Piper — lisensi pustaka dan tiap model suara harus diverifikasi sendiri, begitu pula ketersediaan suara
+  Indonesia; hindari mesin yang bobotnya non-komersial. **STT** memakai `Systran/faster-whisper-small` (MIT;
+  Whisper asli dari OpenAI) yang berjalan offline (`HF_HUB_OFFLINE=1`) setelah provisioning — tidak ada
+  temuan.
+
+### Model bahasa generatif lokal: `RESOURCE_BLOCKED` (tidak dievaluasi)
+
+Menjalankan LLM lokal (mis. lewat llama.cpp) untuk nilai tanpa label dan teks naratif tidak diukur dan
+tidak dipasang. Penilaian sumber daya pada host pengembangan: 8 GB RAM total, ±1,3–1,7 GB bebas+inaktif
+dengan pekerjaan lain berjalan, tidak ada GPU yang dipakai. Satu model instruksi 7–8B terkuantisasi
+butuh ±5–6 GB hanya untuk bobot dan cache konteks, di atas memori yang sudah dipakai Face (±0,8 GB terukur),
+Speech, dan OCR (±0,5 GB terukur dengan model semantik).
+Rekomendasi untuk mengevaluasinya: host terpisah dengan ≥ 24 GB RAM (atau GPU ≥ 12 GB VRAM), model
+dengan lisensi komersial tanpa biaya yang diverifikasi **sebelum** diunduh, dan evaluasi pada korpus
+independen yang sama dengan kriteria yang sama. LLM hanya boleh menyarankan kandidat; nilai tetap harus
+lolos `verify.py`.
 
 ## Testing
 
@@ -1592,7 +1762,7 @@ Suite memakai engine palsu, jadi tidak perlu mengunduh model:
 
 ```bash
 make install-test    # atau: pip install -r requirements-test.txt
-make test            # 1276 test: 206 Face/Liveness, 326 Speech, 744 OCR (429 di antaranya ekstraksi field)
+make test            # 1329 test: 206 Face/Liveness, 326 Speech, 797 OCR (439 di antaranya ekstraksi field)
 make lint
 ```
 

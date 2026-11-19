@@ -37,3 +37,9 @@
 #ReadWritePaths=/var/lib/fsa/tmp
 #RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 #SystemCallFilter=@system-service
+
+# The OCR runtime needs no outbound network at all: it reads local files and answers on localhost.
+# Refusing the rest in the unit turns "it never calls out" from a promise into a property. Not yet
+# verified on Linux; scripts/verify_offline.py proves the same on macOS with sandbox-exec.
+#IPAddressDeny=any
+#IPAddressAllow=localhost

@@ -67,6 +67,11 @@ HYBRID_IMAGE_COVERAGE = 0.15
 #: A word read out of a picture on a page that already has text must be this sure to be kept.
 HYBRID_MIN_CONFIDENCE = 0.60
 MAX_LANGUAGES = 4
+#: A turned page that reads at least this well is not second-guessed...
+TURN_TRUSTED = 0.80
+#: ...and one that reads worse is only given up for the page as it was if that reads this
+#: much better.
+TURN_MARGIN = 0.03
 
 
 @dataclass(frozen=True)
@@ -450,13 +455,28 @@ class OcrService:
         warnings: list[str] | None = None,
     ) -> Page:
         gray = imaging.prepare(gray)
-        rotation = 0
+        degrees = 0
         if self._settings.ocr_auto_rotate:
             estimate = self._engine.detect_rotation(gray, deadline)
             if estimate is not None and estimate.degrees:
-                gray = imaging.rotate_clockwise(gray, estimate.degrees)
-                rotation = estimate.degrees
+                degrees = estimate.degrees
 
+        turned = imaging.rotate_clockwise(gray, degrees) if degrees else gray
+        lines = self._read_upright(turned, params, deadline)
+        rotation = degrees
+
+        # The orientation guess is weakest where the page has least to show it - a few lines on an
+        # otherwise empty page - and a wrong turn is read as nonsense with full diligence. So a
+        # turn whose reading is not good is checked against the page as it was: whichever reads
+        # better wins, and with no difference the guess stands.
+        if degrees and reading_quality(lines) < TURN_TRUSTED:
+            as_uploaded = self._read_upright(gray, params, deadline)
+            if reading_quality(as_uploaded) >= reading_quality(lines) + TURN_MARGIN:
+                lines, rotation = as_uploaded, 0
+
+        return _page(number, "ocr", lines, warnings or [], rotation)
+
+    def _read_upright(self, gray, params: ExtractionParams, deadline: Deadline) -> list[Line]:  # noqa: ANN001
         deadline.checkpoint()
         height, width = gray.shape
         level, inverse = imaging.deskew(gray)
@@ -464,9 +484,8 @@ class OcrService:
         if inverse is not None:
             # Read on the straightened page; answered in the page as it was turned upright.
             raw = imaging.map_back(raw, inverse, width, height)
-        lines = lines_from_raw(raw, width, height, with_words=True)
 
-        return _page(number, "ocr", lines, warnings or [], rotation)
+        return lines_from_raw(raw, width, height, with_words=True)
 
     def _render_pixels(self, info: PageInfo) -> int:
         scale = self._settings.ocr_render_dpi / 72.0
@@ -539,6 +558,23 @@ class DocumentSession:
         self._upright[number] = gray
 
         return gray
+
+
+def reading_quality(lines: list[Line]) -> float:
+    """How well a page read: the engine's own confidence over its words, weighted by their length.
+
+    Words of fewer than two letters or digits are punctuation and specks and weigh nothing. A page
+    with nothing in it scores 0.0, so it never beats a page that read.
+    """
+    weight = total = 0.0
+    for line in lines:
+        for word in line.words:
+            size = sum(ch.isalnum() for ch in word.text)
+            if size >= 2 and word.confidence is not None:
+                weight += size
+                total += size * word.confidence
+
+    return total / weight if weight else 0.0
 
 
 def _page(

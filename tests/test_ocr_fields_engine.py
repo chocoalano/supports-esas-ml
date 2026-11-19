@@ -500,7 +500,7 @@ def test_a_proposed_citation_that_does_not_exist_never_becomes_an_answer(monkeyp
     assert only(outcome, "name").reason == "evidence_not_found"
 
 
-# --- a label more general than the field name ---------------------------------------------------
+# --- a label more general than the field name -------------------------------------------------
 
 
 class Vectors:
@@ -612,7 +612,7 @@ def test_only_what_labels_something_can_stand_in_the_way_of_a_general_label():
     assert outcome.data == {"nomor_surat": "942/SK/IV/2026"}
 
 
-# --- found on the held-out split ------------------------------------------------------------------
+# --- found on the held-out split --------------------------------------------------------------
 
 
 def test_a_label_is_never_taken_for_the_value_under_another_label():
@@ -651,7 +651,7 @@ def test_the_model_may_order_two_matches_but_never_lifts_a_partial_one_to_an_exa
     assert outcome.data == {"packing_list_number": "PL-6736"}
 
 
-# --- characters that look alike ----------------------------------------------------------------
+# --- characters that look alike ---------------------------------------------------------------
 
 
 def test_a_document_number_that_may_have_a_roman_numeral_misread_as_the_digit_one_is_held_back():
@@ -701,3 +701,68 @@ def test_the_same_characters_in_ordinary_text_or_a_typed_number_are_left_alone()
     outcome = read({"alamat": "string", "jumlah": "int"}, page, options=Options(number_style="id"))
 
     assert outcome.data == {"alamat": "Jl. Mawar X1 No. 5", "jumlah": 1100}
+
+
+# --- a value the pattern alone identifies -----------------------------------------------------
+
+EMAIL = {"type": "string", "pattern": r"[\w.]+@[\w.]+"}
+
+
+def test_a_pattern_only_one_thing_fits_finds_a_value_whatever_it_is_labelled():
+    # "Email Address" says more than the field name does; the pattern is what makes this certain
+    page = page_of(form(("Nama", "ANDI"), ("Email Address", "andi.pratama@example.test")))
+    outcome = read({"email": EMAIL}, page)
+    result = outcome.results["email"]
+
+    assert outcome.data == {"email": "andi.pratama@example.test"}
+    assert (result.status, result.basis, result.source_text) == (
+        "extracted",
+        "pattern",
+        "andi.pratama@example.test",
+    )
+
+
+def test_a_pattern_that_two_different_things_fit_is_ambiguous_not_a_coin_toss():
+    page = page_of(form(("Kontak", "a@example.test"), ("Cadangan", "b@example.test")))
+    outcome = read({"email": EMAIL}, page)
+
+    assert outcome.data == {"email": None}
+    assert outcome.results["email"].status == "ambiguous"
+
+
+def test_the_same_value_written_twice_is_still_one_answer():
+    page = page_of(form(("Kontak", "a@example.test"), ("Ulang", "a@example.test")))
+
+    assert read({"email": EMAIL}, page).data == {"email": "a@example.test"}
+
+
+def test_a_pattern_too_loose_to_identify_anything_is_never_searched_for():
+    page = page_of(form(("Nama", "ANDI"), ("Tahun", "2026")))
+    outcome = read({"kode": {"type": "string", "pattern": r"\d{4}"}}, page)
+
+    assert outcome.data == {"kode": None}
+    assert outcome.results["kode"].status == "not_found"
+
+
+def test_a_label_that_names_the_field_still_decides_before_the_pattern_is_searched():
+    page = page_of(form(("Email", "satu@example.test"), ("Cadangan", "dua@example.test")))
+    outcome = read({"email": EMAIL}, page)
+
+    assert outcome.data == {"email": "satu@example.test"}
+    assert outcome.results["email"].basis != "pattern"
+
+
+def test_an_identifier_found_by_its_pattern_is_cited_and_checked_like_any_other_value():
+    nik = {"type": "string", "pattern": r"\d{16}"}
+    page = page_of(form(("Nomor KTP", "9999123412341234"), ("Telepon", "081234567890")))
+    outcome = read({"nik": nik}, page)
+
+    assert outcome.data == {"nik": "9999123412341234"}
+    assert outcome.results["nik"].page == 1 and outcome.results["nik"].box is not None
+
+
+def test_punctuation_that_follows_a_word_in_a_sentence_is_not_part_of_the_value():
+    page = page_of([[(0.08, "Silakan hubungi kami di andi@example.test.")]])
+    outcome = read({"email": EMAIL}, page)
+
+    assert outcome.data == {"email": "andi@example.test"}

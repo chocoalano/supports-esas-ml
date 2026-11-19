@@ -17,7 +17,9 @@ that does not use it, or has not provisioned it, never pays for them or fails wi
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import json
 import logging
 from collections.abc import Sequence
 from pathlib import Path
@@ -31,6 +33,13 @@ logger = logging.getLogger(__name__)
 
 MODEL_FILE = "model_quantized.onnx"
 TOKENIZER_FILE = "tokenizer.json"
+#: Written by `scripts/provision_semantic_model.py`: where each file came from and its SHA-256.
+#: A model directory without it is not used - a file nobody can account for is not a model this
+#: service will run, however it got there.
+MANIFEST_FILE = "model_manifest.json"
+#: Directories whose files did not match their manifest, remembered so the reason outlives the
+#: attempt to build (the service then reports it instead of a generic failure).
+_INTEGRITY_FAILED: set[str] = set()
 #: e5 models are trained with this prefix on both sides of a symmetric comparison.
 PREFIX = "query: "
 
@@ -114,6 +123,42 @@ class OnnxEmbeddingScorer:
         return pooled / np.maximum(norms, 1e-12)
 
 
+def _manifest(directory: Path) -> dict | str:
+    """The manifest's digests by file name, or the reason it cannot be used."""
+    path = directory / MANIFEST_FILE
+    if not path.is_file():
+        return "model_manifest_missing"
+    try:
+        artifacts = json.loads(path.read_text(encoding="utf-8"))["artifacts"]
+        return {
+            name: (str(artifacts[name]["sha256"]), artifacts[name].get("size"))
+            for name in (MODEL_FILE, TOKENIZER_FILE)
+        }
+    except (ValueError, KeyError, TypeError, AttributeError, OSError):
+        return "model_manifest_invalid"
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1 << 20):
+            digest.update(chunk)
+
+    return digest.hexdigest()
+
+
+def verify_manifest(directory: Path) -> str | None:
+    """None if both files are exactly the ones that were provisioned, else why not."""
+    manifest = _manifest(directory)
+    if isinstance(manifest, str):
+        return manifest
+    for name, (digest, _) in manifest.items():
+        if _sha256(directory / name) != digest:
+            return "model_integrity_failed"
+
+    return None
+
+
 def semantic_problem(settings: Settings) -> str | None:
     """Why the model cannot be used right now, or None when it can be tried."""
     if not settings.ocr_semantic_enabled:
@@ -124,6 +169,17 @@ def semantic_problem(settings: Settings) -> str | None:
     directory = Path(settings.ocr_semantic_model_dir)
     if not (directory / MODEL_FILE).is_file() or not (directory / TOKENIZER_FILE).is_file():
         return "model_files_missing"
+
+    manifest = _manifest(directory)
+    if isinstance(manifest, str):
+        return manifest
+    if any(
+        size is not None and (directory / name).stat().st_size != size
+        for name, (_, size) in manifest.items()
+    ):
+        return "model_integrity_failed"  # cheap, every call; the digest is checked once, on build
+    if str(directory) in _INTEGRITY_FAILED:
+        return "model_integrity_failed"
 
     if any(importlib.util.find_spec(name) is None for name in ("onnxruntime", "tokenizers")):
         return "library_missing"
@@ -136,9 +192,14 @@ def build_scorer(settings: Settings) -> OnnxEmbeddingScorer | None:
     if semantic_problem(settings) is not None:
         return None
 
+    directory = Path(settings.ocr_semantic_model_dir)
+    if (reason := verify_manifest(directory)) is not None:
+        logger.warning("ocr.semantic refused the model directory: %s", reason)
+        if reason == "model_integrity_failed":
+            _INTEGRITY_FAILED.add(str(directory))
+        return None
+
     try:
-        return OnnxEmbeddingScorer.from_directory(
-            Path(settings.ocr_semantic_model_dir), threads=settings.ocr_semantic_threads
-        )
+        return OnnxEmbeddingScorer.from_directory(directory, threads=settings.ocr_semantic_threads)
     except SemanticUnavailable:
         return None

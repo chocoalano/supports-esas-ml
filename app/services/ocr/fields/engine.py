@@ -66,6 +66,12 @@ LOW_MIN_CRITICAL = 0.55
 VERIFY_BELOW = 0.85
 MAX_REREADS = 12
 NARRATIVE_WINDOW_WORDS = 8
+#: A value found only because the field's pattern fits it, with no label: ranked like a sentence.
+PATTERN_SCORE = 0.78
+#: A pattern whose shortest match is this long is specific enough to search the page for.
+MIN_IDENTIFYING_WIDTH = 8
+#: What may cling to a word without being part of it when the pattern is tried on it.
+_WORD_EDGES = ".,;:()<>[]{}\"'"
 _SEPARATORS = " \t,;/|:-–—"
 _NUMBER_TOKEN = re.compile(r"(?<![\w.,])[-+]?\d[\d.,]*")
 _NUMBER_STYLE_TOKEN = re.compile(r"\d{1,3}(?:[.,]\d{3})+(?:[.,]\d+)?|\d+[.,]\d+")
@@ -254,6 +260,8 @@ class FieldEngine:
 
     def _scalar(self, spec: FieldSpec, st: _Run) -> FieldResult:
         cands = self._candidates(spec, st)
+        if not cands and spec.type == "string" and spec.pattern and _identifies(spec.pattern):
+            cands = self._by_pattern(spec, st)
         if not cands:
             return FieldResult(
                 path=spec.path, status=NOT_FOUND, reason="no_matching_label", required=spec.required
@@ -576,6 +584,29 @@ class FieldEngine:
 
         return [(first, relation)]
 
+    def _by_pattern(self, spec: FieldSpec, st: _Run) -> list[Cand]:
+        """Every word of the document that the field's own pattern fits, when no label named it.
+
+        Only for a pattern specific enough to identify something (see `_identifies`). One distinct
+        match is the value; several different ones are several readings, and `decide` reports
+        them as ambiguous rather than choosing.
+        """
+        score = Score(1.0, None, PATTERN_SCORE, "pattern")
+        found: list[Cand] = []
+        for line in st.doc.lines:
+            position = 0
+            for word in line.text.split(" "):
+                start = position
+                position += len(word) + 1
+                bare = word.strip(_WORD_EDGES)
+                if not bare or not re.fullmatch(spec.pattern, bare):
+                    continue
+                begin = start + word.index(bare)
+                ref = Ref(line.page, line.index, begin, begin + len(bare))
+                found.append(Cand(None, [ref], bare, "pattern", score, PATTERN_SCORE))
+
+        return found
+
     def _narrative(self, spec: FieldSpec, st: _Run, existing: list[Cand]) -> list[Cand]:
         """A date or a number written inside a sentence, with the field's words just before it."""
         found: list[Cand] = []
@@ -723,6 +754,21 @@ def _look_alike_characters(spec: FieldSpec, value: Any) -> str | None:
                 return f"{letters[0]}{digit}"
 
     return None
+
+
+def _identifies(pattern: str) -> bool:
+    """Is the pattern specific enough that a match is evidence of what the field is?
+
+    `[\\w.]+@[\\w.]+` is (an address has an @); `\\d{16}` is (sixteen digits is rare); `\\d{4}` is
+    not - a year, a quantity, a postcode all fit it, and searching a page for one would find
+    whichever came first.
+    """
+    try:
+        from re import _parser as parser
+    except ImportError:  # pragma: no cover - python 3.10
+        import sre_parse as parser  # type: ignore[no-redef]
+
+    return "@" in pattern or parser.parse(pattern).getwidth()[0] >= MIN_IDENTIFYING_WIDTH
 
 
 def _hashable(value: Any) -> Any:

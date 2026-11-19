@@ -865,3 +865,71 @@ def test_sweeping_an_unreadable_or_missing_directory_does_nothing_and_does_not_f
     from app.services.ocr.service import sweep_stale_workdirs
 
     assert sweep_stale_workdirs(str(tmp_path / "does-not-exist"), older_than_seconds=1) == 0
+
+
+# -- turning is checked by reading, not taken on trust -------------------------------------------
+
+
+def orientation_reader(confident_when_marker_at: str):
+    """Reads well only when the page's one black block sits where the page's top-left would be -
+    the stand-in for text that is upright - and reads sorry nonsense otherwise."""
+
+    def read(image):
+        top_left = image[:8, :8].mean() < 128
+        bottom_right = image[-8:, -8:].mean() < 128
+        upright = top_left if confident_when_marker_at == "top_left" else bottom_right
+        good = [
+            RawWord("Nama", 0.95, 40, 40, 60, 20, (1, 1, 1)),
+            RawWord("ANDI", 0.95, 110, 40, 60, 20, (1, 1, 1)),
+        ]
+        junk = [
+            RawWord("INIVYDONYV", 0.45, 40, 40, 60, 20, (1, 1, 1)),
+            RawWord("Idd", 0.40, 110, 40, 60, 20, (1, 1, 1)),
+        ]
+        return good if upright else junk
+
+    return read
+
+
+def page_with_block(corner: str) -> bytes:
+    import numpy as np
+
+    page = np.full((300, 400), 255, dtype=np.uint8)
+    if corner == "top_left":
+        page[:20, :20] = 0
+    else:
+        page[-20:, -20:] = 0
+
+    return samples.png(page)
+
+
+def test_a_turn_the_engine_suggests_for_a_page_that_was_already_upright_is_not_made(ocr_settings):
+    # a sparse page: the orientation guess says 180 degrees, but turned, the text reads as nonsense
+    engine = FakeOcrEngine(orientation_reader("top_left"), rotation=RotationEstimate(180, 3.0))
+
+    with make_ocr_client(ocr_settings, engine) as client:
+        (page,) = post_document(client, page_with_block("top_left")).json()["data"]
+
+    assert page["rotation_applied"] == 0
+    assert page["text"] == "Nama ANDI"  # the page as it was, read well
+    assert len(engine.reads) == 2  # the turned page, found poor; then the page as it was
+
+
+def test_a_page_that_really_is_upside_down_is_turned_and_read_once(ocr_settings):
+    engine = FakeOcrEngine(orientation_reader("top_left"), rotation=RotationEstimate(180, 3.0))
+
+    with make_ocr_client(ocr_settings, engine) as client:
+        (page,) = post_document(client, page_with_block("bottom_right")).json()["data"]
+
+    assert page["rotation_applied"] == 180 and page["text"] == "Nama ANDI"
+    assert len(engine.reads) == 1  # turned, read well: nothing to check
+
+
+def test_when_neither_orientation_reads_well_the_suggestion_stands(ocr_settings):
+    engine = FakeOcrEngine(orientation_reader("nowhere"), rotation=RotationEstimate(90, 3.0))
+
+    with make_ocr_client(ocr_settings, engine) as client:
+        (page,) = post_document(client, page_with_block("top_left")).json()["data"]
+
+    assert page["rotation_applied"] == 90  # no evidence against it, so the engine's guess is kept
+    assert len(engine.reads) == 2

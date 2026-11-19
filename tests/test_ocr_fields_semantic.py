@@ -6,6 +6,7 @@ session so the suite needs no weights; the real model is exercised by `scripts/v
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import textwrap
@@ -20,6 +21,7 @@ from app.services.ocr.fields.semantic import (
     SemanticUnavailable,
     build_scorer,
     semantic_problem,
+    verify_manifest,
 )
 
 
@@ -121,6 +123,25 @@ def test_semantic_is_off_unless_asked_for():
     assert build_scorer(settings()) is None
 
 
+def provisioned(tmp_path: Path, *, onnx: bytes = b"not an onnx file", **overrides) -> Path:
+    """A model directory as the provisioning script leaves it: two files and a manifest of them."""
+    import hashlib
+
+    files = {"model_quantized.onnx": onnx, "tokenizer.json": b"{}"}
+    for name, data in files.items():
+        (tmp_path / name).write_bytes(data)
+    artifacts = {
+        name: {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+        for name, data in files.items()
+    }
+    source = {"repository": "example/model", "revision": "abc"}
+    manifest = {"source": source, "artifacts": artifacts}
+    manifest.update(overrides)
+    (tmp_path / "model_manifest.json").write_text(json.dumps(manifest))
+
+    return tmp_path
+
+
 def test_asked_for_but_not_provisioned_says_why_and_never_raises_at_build_time(tmp_path: Path):
     assert semantic_problem(settings(ocr_semantic_enabled=True)) == "model_dir_not_set"
     assert (
@@ -130,13 +151,40 @@ def test_asked_for_but_not_provisioned_says_why_and_never_raises_at_build_time(t
     assert build_scorer(settings(ocr_semantic_enabled=True)) is None
 
 
-def test_a_model_directory_that_is_not_a_model_is_reported_not_trusted(tmp_path: Path):
-    (tmp_path / "model_quantized.onnx").write_bytes(b"not an onnx file")
+def test_files_without_a_manifest_of_where_they_came_from_are_not_used(tmp_path: Path):
+    (tmp_path / "model_quantized.onnx").write_bytes(b"x")
     (tmp_path / "tokenizer.json").write_text("{}")
     config = settings(ocr_semantic_enabled=True, ocr_semantic_model_dir=str(tmp_path))
 
+    assert semantic_problem(config) == "model_manifest_missing"
+    assert build_scorer(config) is None
+
+
+def test_a_manifest_that_does_not_describe_both_files_is_refused(tmp_path: Path):
+    directory = provisioned(tmp_path, artifacts={"model_quantized.onnx": {"sha256": "0" * 64}})
+    config = settings(ocr_semantic_enabled=True, ocr_semantic_model_dir=str(directory))
+
+    assert semantic_problem(config) == "model_manifest_invalid"
+
+
+def test_a_file_that_is_not_the_one_provisioned_is_refused_and_remembered(tmp_path: Path):
+    directory = provisioned(tmp_path)
+    (directory / "model_quantized.onnx").write_bytes(b"swapped after provisioning")  # same size
+    config = settings(ocr_semantic_enabled=True, ocr_semantic_model_dir=str(directory))
+
+    assert verify_manifest(directory) == "model_integrity_failed"
+    assert build_scorer(config) is None
+    assert semantic_problem(config) == "model_integrity_failed"  # the reason survives the build
+
+
+def test_an_intact_directory_whose_model_does_not_load_is_reported_as_such(tmp_path: Path):
+    directory = provisioned(tmp_path)  # hashes match; the "model" is not an ONNX file
+    config = settings(ocr_semantic_enabled=True, ocr_semantic_model_dir=str(directory))
+
+    assert verify_manifest(directory) is None
+    assert semantic_problem(config) is None
     with pytest.raises(SemanticUnavailable) as caught:
-        OnnxEmbeddingScorer.from_directory(tmp_path, threads=1)
+        OnnxEmbeddingScorer.from_directory(directory, threads=1)
 
     assert caught.value.reason == "model_failed_to_load"
     assert build_scorer(config) is None
