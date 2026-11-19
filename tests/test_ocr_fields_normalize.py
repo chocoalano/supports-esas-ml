@@ -207,7 +207,7 @@ def test_integers_accept_a_unit_after_the_number(text, expected):
         ("dua puluh", "not_a_number"),
         ("12 x 85.000", "multiple_numbers"),
         ("", "empty_value"),
-        ("-", "not_a_number"),
+        ("-", "placeholder"),  # a lone dash is "none", not a number that failed to parse
     ],
 )
 def test_integers_that_are_not_whole_numbers_are_refused(text, reason):

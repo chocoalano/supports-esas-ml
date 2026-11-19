@@ -49,6 +49,16 @@ SLICE_SECONDS = 0.1
 CLOSE_GRACE_SECONDS = 1.0
 DEFAULT_COMMAND = [sys.executable, "-m", "app.services.ocr.pdf_worker"]
 
+#: Every variable a library of the worker reads to decide how many threads to start.
+THREAD_LIMIT_VARIABLES = (
+    "OMP_NUM_THREADS",
+    "OMP_THREAD_LIMIT",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+)
+
 
 class IsolatedPdfFile:
     def __init__(self, path: Path, *, settings: Settings, deadline: Deadline) -> None:
@@ -85,6 +95,10 @@ class IsolatedPdfFile:
             "LC_ALL": "C",
             "PYTHONPATH": root,
             "PYTHONDONTWRITEBYTECODE": "1",
+            # A child with an environment of its own gets none of this process's settings, so the
+            # thread limit has to be handed over: numpy's BLAS and friends would otherwise start
+            # one thread per core in a process that should be using one.
+            **dict.fromkeys(THREAD_LIMIT_VARIABLES, str(settings.ocr_engine_threads)),
         }
         command = [
             *(settings.ocr_pdf_worker_command or DEFAULT_COMMAND),

@@ -57,6 +57,8 @@ CLASH_OVERLAP = 0.5
 ROUND_TIE = 0.02
 #: A segment that covers this much of two titles is two cells, not one.
 FULL_TITLE_COVER = 0.9
+#: `(IDR)`, `(Rp)`, `(%)`, `[kg]`: a unit or a note in brackets, which is not a title of its own.
+_UNIT = re.compile(r"[(\[][^()\[\]\s]{1,12}[)\]]")
 _BULLET = re.compile(r"^\s*(?:[-•*·–]|\d+[.)])\s+")
 _PIECE = re.compile(r"[^,;]+")
 TABLE_SCORE = Score(1.0, None, 1.0, "table")
@@ -267,6 +269,16 @@ def _header_of(row: Row, fields: list[FieldSpec], st: Any) -> Table | None:
     while index < len(words):
         if index in by_first:
             spec, last = by_first[index]
+            # `Amount (IDR)`: a unit in brackets straight after a title is part of the title. Left
+            # as a column of its own, it would take the cells of a short number right-aligned
+            # under it - which cover it entirely and the title only in part - and lose them.
+            while (
+                last + 1 < len(words)
+                and last + 1 not in by_first
+                and words[last + 1][0] is words[last][0]
+                and _UNIT.fullmatch(words[last + 1][1].text)
+            ):
+                last += 1
             boxes = [w.box for _, w in words[index : last + 1]]
             columns.append(Column(spec, min(b.x for b in boxes), max(b.x + b.width for b in boxes)))
             index = last + 1
@@ -353,7 +365,7 @@ def _same_table(a: Table, b: Table) -> bool:
 
 def _find_table(engine: Any, spec: FieldSpec, st: Any) -> Table | str | None:
     """The table (its first header, the fullest header's columns), `several_tables`, or None."""
-    fields = [c for c in spec.item.children if c.is_scalar]
+    fields = _leaves(spec.item)
     found: list[Table] = []
     for page in st.doc.page_numbers():
         for row in st.doc.rows(page):
@@ -394,6 +406,8 @@ def _cells_of(row: Row, table: Table) -> dict[str, list[Ref]]:
         runs: list[tuple[Column | None, list[DocWord]]] = []
         for word in seg.words:
             column = _column_for(word.box, table.columns) if word.box else None
+            if _continues_the_cell(word, runs, table):
+                column = runs[-1][0]
             if runs and runs[-1][0] is column:
                 runs[-1][1].append(word)
             else:
@@ -404,9 +418,31 @@ def _cells_of(row: Row, table: Table) -> dict[str, list[Ref]]:
     return cells
 
 
+#: The widest gap between two words of one cell, in page widths. A column gap is wider.
+WORD_GAP = 0.02
+
+
+def _continues_the_cell(
+    word: DocWord, runs: list[tuple[Column | None, list[DocWord]]], table: Table
+) -> bool:
+    """A word that no column title lies over, one ordinary space after the last word of a cell,
+    is more of that cell - however close it is to the next column's title.
+
+    The end of a long description is nearer to the title of the column on its right than to its
+    own, because the title is short and the text is not. Nearest-title would hand the last words
+    to the neighbour; the gap says they belong where the words before them do.
+    """
+    if not runs or word.box is None or any(_coverage(word.box, c) > 0 for c in table.columns):
+        return False
+    last = runs[-1][1][-1]
+
+    return last.box is not None and word.box.x - (last.box.x + last.box.width) <= WORD_GAP
+
+
 def _table_rows(spec: FieldSpec, table: Table, st: Any) -> list[dict[str, list[Ref]]]:
-    fields = [c for c in spec.item.children if c.is_scalar]
+    fields = _leaves(spec.item)
     string_fields = {f.name for f in fields if f.type == "string"}
+    typed = _carries_non_text(spec.item)
     records: list[dict[str, list[Ref]]] = []
     last_center: dict[int, float] = {}
     closed = False
@@ -447,17 +483,11 @@ def _table_rows(spec: FieldSpec, table: Table, st: Any) -> list[dict[str, list[R
             if not cells:
                 continue
 
-            wrapped = (
-                records
-                and len(cells) == 1
-                and set(cells) <= string_fields
-                and (st.doc.text_of(next(iter(cells.values()))[0]) or " ")[:1].islower()
-                and seen is not None
-                and row.center - seen <= WRAP_GAP_PITCHES * pitch
-            )
-            if wrapped:
-                name = next(iter(cells))
-                records[-1].setdefault(name, []).extend(cells[name])
+            near = seen is not None and row.center - seen <= WRAP_GAP_PITCHES * pitch
+            only_text = set(cells) <= string_fields
+            if records and near and only_text and _continues(cells, records[-1], typed, st):
+                for name, refs in cells.items():
+                    records[-1].setdefault(name, []).extend(refs)
             else:
                 records.append(cells)
             last_center[page] = row.center
@@ -466,6 +496,60 @@ def _table_rows(spec: FieldSpec, table: Table, st: Any) -> list[dict[str, list[R
             break
 
     return records
+
+
+def _carries_non_text(spec: FieldSpec | None) -> bool:
+    """Does a record of this item hold anything but text - a date, a number - anywhere in it?
+
+    Counted through nested objects: a family card whose records are `nama`, `pendidikan` and a
+    `lahir` object holding the date has a date in every record all the same.
+    """
+    if spec is None:
+        return False
+    if spec.type == "object":
+        return any(_carries_non_text(child) for child in spec.children)
+    if spec.type == "array":
+        return _carries_non_text(spec.item)
+
+    return spec.type != "string"
+
+
+#: A wrapped line begins where the text it continues begins, give or take this much of the page.
+WRAP_ALIGNMENT = 0.02
+
+
+def _continues(
+    cells: dict[str, list[Ref]], record: dict[str, list[Ref]], typed: bool, st: Any
+) -> bool:
+    """Is this line of text the wrapped end of the record above it?
+
+    It is when it only has text in columns the record above also has text in, and stands under
+    the start of that text. Nothing about the *letters*: a statement is printed in capitals, and a
+    sentence in English begins with one. A one-cell line starting in lowercase has always been
+    taken for a wrap - there the page itself says the sentence goes on.
+
+    The structural rule needs a table whose records carry something that is not text (a date, a
+    number): there, a line of nothing but text is not a record. In a table of text alone every row
+    is text alone, and standing under the row above proves nothing.
+    """
+    if len(cells) == 1:
+        first = next(iter(cells.values()))[0]
+        if (st.doc.text_of(first) or " ")[:1].islower():
+            return True
+    if not typed or not set(cells) < set(record):
+        # A wrapped line fills *fewer* columns than the record it ends. A line that fills the
+        # same ones is a record of its own, however much like the one above it it looks.
+        return False
+
+    for name, refs in cells.items():
+        above = record.get(name)
+        if not above:
+            return False
+        here, there = st.doc.box_of(refs[0]), st.doc.box_of(above[0])
+        if here is None or there is None or abs(here.x - there.x) > WRAP_ALIGNMENT:
+            return False
+
+    return True
 
 
 def _lines_up(row: Row, table: Table) -> bool:
@@ -478,15 +562,41 @@ def _lines_up(row: Row, table: Table) -> bool:
     return hits >= 2
 
 
-def _row_spec(spec: FieldSpec, index: int) -> FieldSpec:
-    item = spec.item
-    base = f"{spec.path}[{index}]"
+def _leaves(item: FieldSpec) -> list[FieldSpec]:
+    """The scalar fields of an item - those of its nested objects too, flattened.
 
+    `lahir.tanggal` becomes a field named `lahir_tanggal`: a name no sibling has, so its cell is
+    keyed uniquely, and one the title on the page (`Tanggal Lahir`) can be matched to like any
+    other. If a flattened name would collide with a field of the item, the nested object is left
+    out - as an array inside an item always was.
+    """
+
+    def walk(parent: FieldSpec, prefix: str) -> list[FieldSpec]:
+        found: list[FieldSpec] = []
+        for child in parent.children:
+            if child.is_scalar:
+                found.append(replace(child, name=prefix + child.name) if prefix else child)
+            elif child.type == "object":
+                found.extend(walk(child, f"{prefix}{child.name}_"))
+
+        return found
+
+    leaves = walk(item, "")
+    names = [leaf.name for leaf in leaves]
+
+    return leaves if len(names) == len(set(names)) else [c for c in item.children if c.is_scalar]
+
+
+def _repath(spec: FieldSpec, path: str) -> FieldSpec:
     return replace(
-        item,
-        path=base,
-        children=tuple(replace(c, path=f"{base}.{c.name}") for c in item.children),
+        spec,
+        path=path,
+        children=tuple(_repath(c, f"{path}.{c.name}") for c in spec.children),
     )
+
+
+def _row_spec(spec: FieldSpec, index: int) -> FieldSpec:
+    return _repath(spec.item, f"{spec.path}[{index}]")
 
 
 def _fill_row(
@@ -498,19 +608,41 @@ def _fill_row(
     titled: set[str] | None = None,
 ) -> dict[str, Any]:
     """One record: every field of the item resolved from its cell (or its absence)."""
-    from app.services.ocr.fields.normalize import to_json
+    return _fill_fields(engine, _row_spec(spec, index), "", cells, st, titled)
 
-    row_spec = _row_spec(spec, index)
+
+def _fill_fields(
+    engine: Any,
+    parent: FieldSpec,
+    prefix: str,
+    cells: dict[str, list[Ref]],
+    st: Any,
+    titled: set[str] | None,
+) -> dict[str, Any]:
+    """The fields of one object of a record. A nested object is filled from the same cells, its
+    fields keyed under its name (`lahir_tanggal`) as `_leaves` named their columns."""
+    from app.services.ocr.fields.normalize import is_placeholder, to_json
+
     scalars: dict[str, FieldResult] = {}
+    nested: dict[str, Any] = {}
+    flattened = {name for name in (titled or ())} | set(cells)
 
-    for child in row_spec.children:
+    for child in parent.children:
+        key = prefix + child.name
+        if child.type == "object" and any(
+            name.startswith(f"{key}_") for name in (flattened | _wanted(child, key))
+        ):
+            nested[child.name] = _fill_fields(engine, child, f"{key}_", cells, st, titled)
+            continue
         if not child.is_scalar:
-            result = FieldResult(
+            st.results[child.path] = FieldResult(
                 path=child.path, status=NOT_FOUND, reason="unsupported_item_structure"
             )
-        elif child.name not in cells:
+            nested[child.name] = None
+            continue
+        if key not in cells:
             reason = "empty_cell"
-            if titled is not None and child.name not in titled:
+            if titled is not None and key not in titled:
                 reason = "column_not_found"  # no title for this field: not that its cell is blank
             result = FieldResult(
                 path=child.path,
@@ -519,19 +651,37 @@ def _fill_row(
                 required=child.required,
             )
         else:
-            refs = cells[child.name]
+            refs = cells[key]
             text = " ".join(st.doc.text_of(r) or "" for r in refs).strip()
-            cand = Cand(None, refs, text, "cell", TABLE_SCORE, 1.0)
-            result = engine.decide(child, [cand], st)
+            if is_placeholder(text):
+                # A dash in a cell is the form saying "none": not found, and not an error.
+                result = FieldResult(
+                    path=child.path,
+                    status=NOT_FOUND,
+                    reason="placeholder",
+                    required=child.required,
+                )
+            else:
+                cand = Cand(None, refs, text, "cell", TABLE_SCORE, 1.0)
+                result = engine.decide(child, [cand], st)
         scalars[child.name] = result
         st.results[child.path] = result
 
-    engine._derive(row_spec, scalars, st)
+    engine._derive(parent, scalars, st)
 
     return {
-        c.name: to_json(c, scalars[c.name].value) if c.is_scalar else None
-        for c in row_spec.children
+        c.name: nested[c.name]
+        if c.name in nested
+        else to_json(c, scalars[c.name].value)
+        if c.name in scalars
+        else None
+        for c in parent.children
     }
+
+
+def _wanted(spec: FieldSpec, prefix: str) -> set[str]:
+    """The column names a nested object's fields would have, whether or not the page has them."""
+    return {f"{prefix}_{leaf.name}" for leaf in _leaves(spec)}
 
 
 def _finish(spec: FieldSpec, st: Any, records: list[dict[str, Any]], reason: str | None) -> Any:

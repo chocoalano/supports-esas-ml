@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse
 
+from app.api.admission import OcrAdmission
 from app.api.deps import (
     get_challenge_service,
     get_face_engine,
@@ -19,7 +20,7 @@ from app.api.deps import (
     get_stt_engine,
 )
 from app.api.routes import health, liveness, ocr, ocr_fields, speech, verify
-from app.core.config import RuntimeRole, Settings, get_settings
+from app.core.config import RuntimeRole, Settings, get_settings, ocr_profile_overrides
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging
 from app.services.ocr.factory import library_problem
@@ -142,6 +143,15 @@ def _start_ocr(settings: Settings) -> None:
         )
         return
 
+    if overridden := ocr_profile_overrides(settings):
+        logger.warning(
+            "FSA_OCR_PROFILE=low_resource is on, but %d of its settings were given explicitly and "
+            "differ from it, so this server is not sized as the profile says: %s. A .env copied "
+            "from .env.example does this; start from deploy/env/ocr-low-resource.env.example.",
+            len(overridden),
+            ", ".join(f"{k}={now} (profile: {want})" for k, (now, want) in overridden.items()),
+        )
+
     # Documents a killed process left on disk: removed before anything new is read.
     if swept := sweep_stale_workdirs(settings.ocr_temp_dir):
         logger.warning(
@@ -238,6 +248,12 @@ def create_app() -> FastAPI:
         debug=settings.debug,
         lifespan=lifespan,
     )
+
+    if settings.serves_ocr:
+        # Added before CORS, so CORS wraps it and an early refusal still carries its headers.
+        # An oversized upload or a full queue is answered from the request's head, before the
+        # framework has taken the body in. Only an OCR runtime has it.
+        app.add_middleware(OcrAdmission, prefix=settings.api_prefix)
 
     app.add_middleware(
         CORSMiddleware,

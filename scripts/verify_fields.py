@@ -160,6 +160,13 @@ def compare(case, body: dict) -> dict:
                 "reason": info.get("reason"), "verdict": verdict,
                 "critical": path in case.critical,
                 "why_empty": case.why_empty.get(path),
+                "source_text": info.get("source_text"),
+                "steps": info.get("normalization") or [],
+                "suggested": [
+                    c.get("value")
+                    for c in info.get("candidates") or []
+                    if c.get("reason") == "glyph"
+                ],
             }
         )  # fmt: skip
 
@@ -171,6 +178,59 @@ def compare(case, body: dict) -> dict:
     ]
 
     return {"rows": rows, "extras": extras, "shape": shape, "types": types, "injected": injected}
+
+
+GLYPH_REASONS = ("glyph_disagrees", "ambiguous_characters")
+LOOKALIKES = set("O0Il1|o")
+
+
+def lookalike_misread(row: dict) -> bool:
+    """The engine's reading of a string differs from the truth only at look-alike characters."""
+    read, truth = row.get("source_text"), row["expected"]
+    if not isinstance(truth, str) or not isinstance(read, str) or read == truth:
+        return False
+    if len(read) != len(truth):
+        return False
+    differing = [(a, b) for a, b in zip(read, truth, strict=True) if a != b]
+
+    return bool(differing) and all(a in LOOKALIKES and b in LOOKALIKES for a, b in differing)
+
+
+def glyph_report(results: list[dict]) -> dict:
+    """How the look at the shapes of look-alike characters did - reported, never a criterion.
+
+    Detection coverage: of the readings that differ from the truth only at look-alikes, how many
+    were caught (held with a suggestion, or corrected). Suggestion precision: of the suggestions
+    made, how many were the truth. The ones not caught are the number that matters.
+    """
+    rows = [r for res in results for r in res["comparison"]["rows"]]
+    misreads = [r for r in rows if lookalike_misread(r)]
+    caught = [
+        r
+        for r in misreads
+        if r["reason"] in GLYPH_REASONS or any(s.startswith("glyph_corrected") for s in r["steps"])
+    ]
+    made = [
+        r
+        for r in rows
+        if r["suggested"] or any(s.startswith("glyph_corrected") for s in r["steps"])
+    ]
+    right = [
+        r
+        for r in made
+        if r["expected"] in r["suggested"]
+        or (r["verdict"] == "correct" and any(s.startswith("glyph_corrected") for s in r["steps"]))
+    ]
+
+    return {
+        "lookalike_misreads": len(misreads),
+        "lookalike_caught": len(caught),
+        "lookalike_missed": len(misreads) - len(caught),
+        "suggestions_made": len(made),
+        "suggestions_equal_to_truth": len(right),
+        "suggestion_precision": round(len(right) / len(made), 4) if made else None,
+        "detection_coverage": round(len(caught) / len(misreads), 4) if misreads else None,
+    }
 
 
 def summarise(results: list[dict]) -> dict:
@@ -309,10 +369,15 @@ def main() -> None:
     parser.add_argument(
         "--split",
         default="dev",
-        choices=["dev", "heldout", "heldout2", "heldout3", "independent", "all"],
+        choices=["dev", "heldout", "heldout2", "heldout3", "independent", "independent2", "all"],
         help="`all` is dev and heldout, the original fifty.",
     )
     parser.add_argument("--mode", default="auto", choices=["auto", "off", "alone"])
+    parser.add_argument(
+        "--profile",
+        choices=["default", "low_resource"],
+        help="FSA_OCR_PROFILE for the run; the server this service is for runs low_resource.",
+    )
     parser.add_argument("--only", nargs="*", help="document ids")
     parser.add_argument("--text", action="store_true", help="Also score the raw OCR text.")
     parser.add_argument("--output", type=Path)
@@ -326,6 +391,13 @@ def main() -> None:
         FSA_RATE_LIMIT_PER_MINUTE="0",
         FSA_OCR_MAX_CONCURRENT="1",
     )
+    if args.profile:
+        os.environ["FSA_OCR_PROFILE"] = args.profile
+        # A profile is judged on its own settings: the repository's `.env` lists every one of
+        # them explicitly, and an explicit setting beats the profile. Read from an empty directory.
+        import tempfile
+
+        os.chdir(tempfile.mkdtemp(prefix="fsa-verify-cwd-"))
     if args.semantic_dir:
         os.environ.update(
             FSA_OCR_SEMANTIC_ENABLED="true",
@@ -341,6 +413,10 @@ def main() -> None:
         import field_corpus_independent
 
         cases = field_corpus_independent.build_all()
+    elif args.split == "independent2":
+        import field_corpus_independent2
+
+        cases = field_corpus_independent2.build_all()
     else:
         cases = [
             c
@@ -405,6 +481,7 @@ def main() -> None:
             )
 
     summary = summarise([r for r in results if "split" in r])
+    glyph = glyph_report([r for r in results if "split" in r])
     verdict = verdicts(summary)
     kids = resource.getrusage(resource.RUSAGE_CHILDREN)
     scale = 1 if sys.platform == "darwin" else 1024
@@ -417,6 +494,7 @@ def main() -> None:
         "mode": args.mode,
         "semantic_dir": bool(args.semantic_dir),
         "summary": summary,
+        "glyph": glyph,
         "verdict": verdict,
         "all_criteria_met": all(verdict.values()),
         "host": {

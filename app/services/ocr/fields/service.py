@@ -4,6 +4,8 @@ Two stages with two gates. Reading the document is `OcrService.extract`, unchang
 gate, the deadline, the temporary directory, the cancellation rules. Matching it to the schema
 is CPU work of its own - and the embedding model's - so it has its own small gate: a burst of
 schemas cannot take a slot Face, Speech or plain OCR was waiting for, and the other way round.
+With `ocr_single_slot` (the low resource profile) there is one gate and one slot instead,
+held for both stages: matching includes looking at the page again, which is OCR work.
 Neither stage keeps anything: the document, the schema and the values live as long as the
 request.
 """
@@ -12,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
 
@@ -84,7 +87,10 @@ class FieldExtractionService:
             languages=languages, detail="word", mode="auto", page_from=page_from, page_to=page_to
         )
 
-        async with self._ocr.session(upload, params) as session:
+        # One slot for the whole request, or - by default - one for reading and one for matching.
+        single = settings.ocr_single_slot
+
+        async with self._ocr.session(upload, params, hold_slot=single) as session:
             extraction = session.extraction
             doc = DocumentModel.from_extraction(extraction)
             characters = doc.character_count()
@@ -95,7 +101,8 @@ class FieldExtractionService:
                     details={"limit": "extract_chars", "max": settings.ocr_extract_max_chars},
                 )
 
-            async with self._gate.slot():
+            # Under one slot the request already holds it: asking again could wait for itself.
+            async with nullcontext() if single else self._gate.slot():
                 matched = time.perf_counter()
                 outcome = await to_thread.run_sync(
                     partial(self._match, doc, schema, options, session, params.languages)
@@ -148,6 +155,7 @@ class FieldExtractionService:
             verify_below=settings.ocr_verify_confidence,
             verify_scope=settings.ocr_verify_scope,
             glyph_mode=settings.ocr_glyph_check,
+            max_verify_scale=settings.ocr_verify_max_scale,
         )
 
         return engine.run(

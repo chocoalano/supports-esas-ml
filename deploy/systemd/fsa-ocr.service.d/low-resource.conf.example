@@ -1,0 +1,60 @@
+# OCR on a server of ONE vCPU and 1 GB of RAM: the whole host, not one unit among several.
+#
+#   /etc/systemd/system/fsa-ocr.service.d/low-resource.conf
+#
+# Pair it with deploy/env/ocr-low-resource.env.example (FSA_OCR_PROFILE=low_resource), which sets
+# the application's own limits. This file is what the *kernel* enforces on the whole process tree -
+# uvicorn, Tesseract and the PDF worker together - because a limit on the parent's RSS alone says
+# nothing about memory that is mostly in children.
+#
+# STARTING NUMBERS, NOT MEASURED ON LINUX. They come from a macOS run of scripts/profile_ocr.py
+# (a scanned page peaked near 300 MiB of footprint, the worst document near 350 MiB), and macOS
+# is not the target. Before relying on them, run `scripts/profile_ocr.py run --profile low_resource`
+# on the real host, read memory.peak and memory.events (it prints them), and set these from that.
+#
+# Why these and not larger: the host has about 1 GB; the operating system, sshd and nginx take a
+# few hundred MB. 512 MiB for OCR leaves headroom for them. If `oom_kill` in memory.events is ever
+# above 0, the budget was wrong or a limit in the env file is too generous - fix that, do not raise
+# MemoryMax until the box has nothing left.
+[Unit]
+# Controlled restarts: three tries in five minutes, then stop and be looked at. A service that
+# restarts forever on a host this small is a host that is thrashing.
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+# One core, all processes of the unit together. Tesseract is a child and is counted here, which
+# FSA_OCR_ENGINE_THREADS cannot do across requests.
+CPUQuota=100%
+CPUWeight=100
+
+# Memory of the whole tree. MemoryHigh throttles and reclaims first, MemoryMax is the wall.
+MemoryAccounting=true
+MemoryHigh=384M
+MemoryMax=512M
+# Swap is for emergencies, not capacity: a document read from swap is a document read at disk
+# speed, and the deadline will not wait for it. Zero makes the OOM killer, not the disk, decide.
+MemorySwapMax=0
+
+# Processes and threads of the unit: uvicorn, one request's worker thread, Tesseract, one PDF
+# worker, and their helpers. Bounded, so a fork bomb in a parser is not a host problem.
+TasksMax=64
+LimitNOFILE=1024
+
+# Backoff between restarts (systemd 254 and later; older versions ignore the two lines below
+# and use RestartSec alone).
+Restart=on-failure
+RestartSec=5
+#RestartSteps=4
+#RestartMaxDelaySec=60
+
+# The kernel's OOM killer prefers this unit over sshd and the shell you would fix it from.
+OOMScoreAdjust=300
+
+# One worker, always. The application also refuses to boot with WEB_CONCURRENCY above 1.
+Environment=WEB_CONCURRENCY=1
+
+# The OCR runtime needs no network but localhost (README, "Kebijakan OCR"). Not yet verified on
+# Linux; scripts/verify_offline.py proves it on macOS.
+#IPAddressDeny=any
+#IPAddressAllow=localhost

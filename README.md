@@ -1596,6 +1596,46 @@ bersebelahan; sisanya pergeseran antar-baris dan potongan tak terklasifikasi. Ri
 `fields_independent_run1.json` (laporan lokal, tidak di Git). Ini hasil resmi pertama; angka set lain di
 atas tidak menggantikannya.
 
+#### Evaluasi independen kedua (korpus baru; profil `low_resource`, semantik mati) — **GAGAL**
+
+`scripts/field_corpus_independent2.py`: 40 dokumen dari ±38 keluarga yang belum dipakai set mana pun (hotel,
+restoran, tiket, daftar peserta, klaim, surat jalan, pernyataan pajak, kartu perpustakaan, resep, dll.; 18 PNG,
+11 PDF pindaian, 11 PDF native; 34 bersih, 6 terdegradasi; 931 nilai berisi, 102 nilai yang seharusnya `null`).
+Ditulis oleh instans agen terpisah yang dilarang membaca atau menjalankan engine; ia menyatakan satu kontak:
+mengimpor `parse_schema` untuk memeriksa bahwa skemanya terbaca, dan bahwa renderer bersama tak bisa menggambar
+titik dua lebar/em-dash (diemulasi). Kandidat, korpus, kebenaran, dan kriteria **dibekukan (hash)** sebelum
+dijalankan; dijalankan **sekali** dengan `FSA_OCR_PROFILE=low_resource`, tanpa model semantik, dari direktori
+tanpa `.env` — konfigurasi server yang dituju, bukan yang paling menguntungkan.
+
+| Metrik | Jalan pertama (resmi) | Target | |
+|---|---|---|---|
+| Kepatuhan skema / tipe | 100% / 100% | 100% | lulus |
+| Presisi | **77,6%** | ≥ 99% | **gagal** |
+| Recall teks tercetak jelas | **53,3%** (semua 50,6%) | ≥ 95% | **gagal** |
+| Nilai kritis persis (n = 338 diterima) | **93,2%** | 100% | **gagal** |
+| Item/field tak terduga | **22** | 0 | **gagal** |
+| Nilai terkarang/tak terdukung diterima | **25** (21 di sel kosong + 4 teks injeksi) | 0 | **gagal** |
+| Cakupan / abstain | 60,6% / 39,4% | (dilaporkan) | |
+| Asosiasi baris tabel / rekaman penuh persis | 16,4% / 0% | (dilaporkan) | |
+| Deteksi field tidak ada / ambigu | 57,9% / 60,0% | (dilaporkan) | |
+| Glyph: cakupan deteksi / saran sama dengan kebenaran | **20%** (2 dari 10 salah-baca mirip-karakter) / 0 saran | (dilaporkan) | |
+| Median waktu; galat HTTP di profil rendah | 1,15 dtk/dok; 0 | | |
+
+Yang gagal, dari analisis hanya-baca: **tabel** (189 dari 367 abstain; 42 sel di baris/kolom yang salah; 29 nilai
+terpotong di kata pertama, mis. `BIMA` untuk `BIMA NASUTION`) dan **label** (127 `no_matching_label`: label tanpa
+pemisah, judul sebagai nilai, kalimat naratif). Dari 25 nilai terkarang, **10 adalah tanda hubung pengganti
+(`-`) yang diterima sebagai nilai** — butir yang saya lewatkan dan baru diperbaiki setelah hasil ini (kini sebuah
+sel yang hanya berisi tanda hubung adalah `null`, alasan `placeholder`; `0,00` tetap nol, `-5` tetap negatif).
+**Putaran kedua setelah perbaikan itu bukan lagi independen** (cacatnya ditemukan dari hasil ini): terkarang 25 → 14,
+presisi 77,6% → 79,2%, selebihnya sama. Angka resmi adalah jalan pertama di atas.
+
+Pada korpus regresi lama (`independent`, yang kini data pengembangan, bukan bukti): presisi 68,3% → 93,4%, recall
+51,8% → 75,3%, nilai kritis 81,6% → 97,2%, item tak terduga 37 → 9 — dan **tidak menggeneralisasi**: korpus baru
+tetap 77,6%. Set dev/held-out tidak berubah dari baseline HEAD (dengan model semantik mati; biaya mematikannya
+ada di bagian `low_resource`). Target presisi ≥ 99% dan recall ≥ 95% **tidak tercapai** dengan arsitektur ringan
+ini pada dokumen yang beragam; yang tercapai hanya kepatuhan skema/tipe dan perilaku "null ketimbang tebakan"
+pada sebagian besar nilai.
+
 Halusinasi (nilai diterima di tempat dokumen tak punya) = **0** di semua set; kepatuhan skema dan tipe
 100%. Mode `FSA_OCR_VERIFY_SCOPE=all` menaikkan presisi dev ke 100% tetapi menurunkan recall (88%) dan
 melipatgandakan latensi, dan **tidak** memperbaiki salah-baca yang sama-sama diyakini; model semantik
@@ -1631,10 +1671,13 @@ Sans tanpa bendera), sehingga dibuang. Yang dipakai kini hanya dua sumber bukti:
 `I` besar dan `l` kecil dijadikan **satu kelas** ("batang huruf"): di Arial/Helvetica keduanya gambar yang
 sama, dan blur menghapus bedanya di font lain. Yang diklaim hanya digit-vs-huruf (`1` vs `I/l`, `0` vs `O`).
 
-Keputusan engine: karakter yang dibantah gambar dengan **satu** jawaban dikoreksi (mode `correct`; koreksi
-tetap harus lolos `pattern`/`enum`/`format` skema pemanggil — bila tidak, nilai ditahan `glyph_disagrees`);
-bantahan yang jawabannya lebih dari satu ditahan `ambiguous_characters` dengan kandidat; mode `suggest`
-selalu menahan dengan koreksi sebagai saran; `off` memakai bacaan mesin apa adanya. Bukti yang **mengonfirmasi**
+Keputusan engine, menurut mode: **`suggest` (default)** selalu menahan nilai yang dibantah gambar
+(`glyph_disagrees`, nilainya `null` di `data`) dan menawarkan koreksinya di `candidates` (`reason: "glyph"`),
+tanpa pernah menulis ulang; **`correct`** mengoreksi karakter yang dibantah gambar dengan **satu** jawaban
+(koreksi tetap harus lolos `pattern`/`enum`/`format` skema pemanggil — bila tidak, nilai ditahan
+`glyph_disagrees`); di kedua mode, bantahan yang jawabannya lebih dari satu ditahan `ambiguous_characters`
+dengan kandidat; `off` memakai bacaan mesin apa adanya. Default `suggest` karena koreksi menulis ulang apa
+yang dibaca mesin dan pengukuran di atas belum memakai pindaian nyata. Bukti yang **mengonfirmasi**
 juga melepas penahanan lama "huruf bersebelahan dengan digit mirip" (`X1`/`XI` pada nomor surat) untuk
 pasangan yang karakter ambigunya sudah dipastikan gambar. `source_text` tetap bacaan mesin; koreksi tercatat
 di `normalization` sebagai `glyph_corrected:<indeks>:<dibaca>><jadi>`.
@@ -1696,10 +1739,153 @@ PYTHONPATH=. .venv/bin/python scripts/verify_glyphs.py --tessdata <dir> --set bl
 - Sel berisi satu tanda hubung (`-`) tidak dibaca Tesseract sebagai kata: sel kosong.
 - Halaman yang teksnya sedikit pernah diputar 180° oleh deteksi orientasi dan terbaca sebagai sampah; kini
   rotasi yang disarankan dibaca ulang terhadap halaman asli bila hasilnya buruk (cacat OCR mentah, diperbaiki).
-- Item tabel hanya boleh berisi field skalar; objek/array di dalam item dikembalikan `not_found`
-  (`unsupported_item_structure`). Rujukan `derive` hanya ke field saudara.
+- Item tabel boleh berisi field skalar dan **objek bersarang** (`anggota[].lahir.{tempat,tanggal,umur}`:
+  tiap field-nya adalah kolom, derivasi di dalam objek berjalan); **larik** di dalam item tetap dikembalikan
+  `not_found` (`unsupported_item_structure`). Rujukan `derive` hanya ke field saudara.
+- Baris yang hanya berisi teks deskripsi tepat di bawah rekaman lain dibaca sebagai **lanjutan** (baris yang
+  membungkus) dari deskripsi itu bila tabelnya punya kolom tanggal/angka dan baris itu mengisi kolom yang
+  lebih sedikit. Rekaman nyata yang hanya terisi deskripsinya (`Overtime` dengan jumlah kosong, tepat di
+  bawah baris lain) secara geometris identik dengan lanjutan sungguhan dan ikut tergabung; pembungkusan
+  jauh lebih umum, jadi itulah yang dipilih (ada tesnya agar tidak berubah diam-diam).
 - Tulisan tangan, bahasa selain `ind`/`eng`, dan tata letak kompleks yang tidak diuji tidak diklaim.
 - Validasi di Linux, nginx, dan integrasi dengan `tenancy-app` belum dijalankan.
+
+## Perfil `low_resource`: OCR di server 1 vCPU, 1 GB RAM, tanpa GPU
+
+Target produksi untuk OCR adalah **satu server Linux: 1 vCPU, 1 GB RAM, tanpa GPU, dikelola manual, tanpa API
+eksternal berbayar**. Itu batas arsitektur, bukan saran: laptop pengembangan (8 core, 8 GB) bukan ukurannya.
+`FSA_OCR_PROFILE=low_resource` mengisi *default* setelan OCR untuk server itu — **hanya default**: apa pun yang
+Anda isi eksplisit mengalahkan profil.
+
+> **Jangan menyalin `.env.example` ke server kecil.** Berkas itu menuliskan `FSA_OCR_MAX_CONCURRENT=2`,
+> `FSA_OCR_MAX_UPLOAD_BYTES=20971520`, dst. secara eksplisit, dan setiap barisnya mengalahkan profil. Mulailah dari
+> `deploy/env/ocr-low-resource.env.example`, yang hanya berisi yang esensial. Bila ada nilai eksplisit yang beda
+> dari profil, log boot menyebut satu per satu (`FSA_OCR_PROFILE=low_resource is on, but N of its settings were
+> given explicitly …`). Ini bukan teori: benchmark pertama untuk bagian ini diukur dari direktori repositori,
+> `.env`-nya diam-diam menimpa profil, dan angkanya harus dibuang.
+
+| Setelan | `low_resource` | Default lama |
+|---|---|---|
+| Dokumen diproses bersamaan / antre / tunggu antre | **1 / 2 / 15 dtk** | 2 / 4 / 15 dtk |
+| Batas waktu pemrosesan | 120 dtk | 90 dtk |
+| Slot | **satu**, dipakai bersama teks mentah dan ekstraksi field, dipegang sampai pembacaan ulang selesai | satu per jalur |
+| Ukuran unggahan | 8 MiB | 20 MiB |
+| Halaman PDF / halaman yang butuh mesin OCR | 20 / **5** | 30 / 30 |
+| Piksel gambar / halaman render / kumulatif | 12 MP / 9 MP / 30 MP | 40 / 20 / 200 MP |
+| DPI render (turun adaptif ke minimum) | **200** (minimum 150) | 300 (tanpa penurunan) |
+| Pembesaran verifikasi (DPI efektif ≤ 300) | 1,5× | 3× |
+| Respons maks. | 2 MiB | 8 MiB |
+| Skema: field / kedalaman / byte / item array | 100 / 5 / 64 KiB / 100 | 200 / 4 / 32 KiB / 200 |
+| Thread OCR | 1 | 1 |
+| Model semantik | **mati** | mati |
+| `FSA_OCR_GLYPH_CHECK` | suggest | suggest |
+| Batas memori pekerja PDF / bingkai | 1024 MB / 32 MB | 2048 MB / 128 MB |
+| Role | **harus `ocr`** (`all` ditolak saat boot) | — |
+| Worker uvicorn | **satu** (`WEB_CONCURRENCY` > 1 ditolak saat boot) | — |
+
+Yang dilakukan profil dan kodenya, terpisah dari angka:
+
+- **Satu pekerjaan berat sekaligus.** Sebelumnya slot gerbang dilepas *sebelum* pembacaan ulang nilai kritis
+  (Tesseract dan render ulang halaman), dan ada gerbang kedua untuk ekstraksi field: teks mentah dan ekstraksi
+  field bisa membaca dua dokumen bersamaan. `FSA_OCR_SINGLE_SLOT` memegang satu slot untuk seluruh permintaan
+  (`tests/test_ocr_single_slot.py`, termasuk klien yang pergi saat verifikasi — slot kembali).
+- **Penolakan dari kepala permintaan** (`app/api/admission.py`, hanya di runtime OCR): `Content-Length` di atas batas
+  → 413 tanpa membaca body; body chunked yang melewati batas dipotong; antrean penuh → 503 + `Retry-After` tanpa
+  membaca body. Tanpa ini, Starlette mem-parse seluruh multipart (dan menampungnya ke disk) sebelum rute menolak.
+- **DPI adaptif** (`FSA_OCR_RENDER_DPI` → `FSA_OCR_MIN_RENDER_DPI`): halaman yang terlalu besar dirender lebih rendah
+  — dan responsnya **mengatakannya** di `warnings` halaman; di bawah minimum permintaan ditolak (413), karena halaman
+  yang dibaca terlalu kasar dibaca salah. Render pertama, render ulang sesi, dan gambar pada halaman bertext layer
+  semuanya memakai satu fungsi, jadi tak pernah beda resolusi. `FSA_OCR_MIN_RENDER_DPI` tidak diisi = DPI render itu
+  sendiri (tanpa penurunan), supaya deployment lama yang menurunkan DPI tetap bisa boot.
+- **Halaman yang butuh mesin OCR dibatasi terpisah dari jumlah halaman** (`FSA_OCR_MAX_OCR_PAGES`): teks digital
+  hampir gratis, gambar butuh detik. Pada `mode=ocr` ditolak di muka dari jumlah halaman.
+- **Thread**: Tesseract menerima `OMP_THREAD_LIMIT`/`OMP_NUM_THREADS`; pekerja PDF menerima enam variabel batas thread
+  (sebelumnya tidak satu pun, padahal lingkungannya sengaja kecil); OpenCV dibatasi satu thread dan OpenCL
+  dimatikan. **Di macOS `cv2.setNumThreads` tidak berefek** (backend GCD; terukur: `getNumThreads()` tetap 8), jadi
+  batas itu baru permintaan di sana; di Linux (backend pthreads) seharusnya berlaku — **belum diverifikasi**.
+- **Semantik mati, tokenizer/ONNX tidak dimuat** saat `FSA_OCR_SEMANTIC_ENABLED=false`. Terukur di host ini
+  (`phys_footprint`): idle **50,7 MiB tanpa model, 484 MiB dengan model** (+433 MiB); puncak per permintaan 594–759 MiB
+  dengan model dan 178–346 MiB tanpa — model **tidak muat** di anggaran 512 MiB. Impor `onnxruntime` + `tokenizers`
+  saja ≈ 12 MiB. Tanpa model, ekstraksi memakai leksikon, jarak, dan tipe; biayanya terukur: recall set
+  pengembangan turun 2,8 poin (97,7% → 94,9%) dan ketiga set held-out 0,9 poin.
+
+### Hasil terukur (macOS, bukan target; angka memori = `phys_footprint` seluruh pohon proses)
+
+`scripts/profile_ocr.py run` memulai `uvicorn app.main:app` dari **direktori kosong**, memantau pohon prosesnya
+(uvicorn + Tesseract + pekerja PDF), dan membandingkan `default` dengan `low_resource` **berselang-seling**
+(default, low, default, low) karena host ini dipakai aplikasi lain (beban 6–9 dari 8 core), yang menggeser
+waktu dan CPU antar-larian. Yang dapat dibandingkan hanya pasangan yang bersebelahan:
+
+| Skenario | puncak default | puncak `low_resource` |
+|---|---|---|
+| PNG 1 halaman / PNG 11 MP | 175 / 241 MiB | 174 / 240 MiB |
+| PDF native | 103–123 MiB | 119–139 MiB |
+| PDF pindaian 1 halaman | 297–312 MiB | **249–250 MiB** |
+| PDF pindaian 5 halaman | 302–318 MiB | **258–261 MiB** |
+| Ekstraksi field: sederhana / bersarang / tabel besar / glyph | 197–206 / 184–194 / 314–324 / 211–214 | 187–188 / 185–193 / 255–262 / 182–191 |
+| **Tiga permintaan bersamaan** | **509–516 MiB (5 proses)** | **252–262 MiB (3 proses)**, ketiganya 200 |
+| **10 bersamaan (antrean penuh)** | 6 × 200, 4 × 503; 509–523 MiB | **3 × 200, 7 × 503** semua dengan `Retry-After`; 253–264 MiB |
+| Idle / dingin-mulai | 50,5–50,9 MiB / 0,6–1,6 dtk | 50,8 MiB / 0,7–0,8 dtk |
+| Pertumbuhan memori 10 permintaan berturut-turut | −6 MiB | −12 s/d +2 MiB (tanpa tren) |
+| Proses yatim / sisa direktori kerja / anak setelah klien memutus | 0 / 0 / 0 | 0 / 0 / 0 |
+
+Waktu CPU (detik, penjumlahan semua proses pohon) adalah proxy kasar untuk latensi pada 1 vCPU: PDF pindaian 1
+halaman 4–6 dtk, 5 halaman 13–16 dtk, tabel besar 10–12 dtk, PNG 2,5–3 dtk. Semua jauh di bawah batas 120 dtk.
+Latensi dinding di sini (8 core) tidak mewakili 1 vCPU.
+
+**Yang TIDAK terbukti** (dan tidak boleh diklaim): bahwa angka itu berlaku di Linux 1 vCPU/1 GB (tidak ada Linux,
+Docker, atau VM di host pengembangan; `CONSTRAINED_LINUX_RUNTIME_NOT_VERIFIED`); bahwa `cv2.setNumThreads(1)`
+berlaku (di macOS tidak berefek); `MemoryHigh/Max`, `CPUQuota`, `RLIMIT_AS` pekerja PDF, dan `IPAddressDeny`
+(tidak ditegakkan di macOS); crash dan hang pekerja PDF terhadap batas Linux (diuji dengan pekerja tiruan di
+`tests/test_ocr_pdf_isolation.py`, tidak dengan benchmark). Satu kemacetan slot tak terjelaskan teramati sekali
+pada putaran benchmark yang **tidak valid** (profil ditimpa `.env`, dan stderr server berupa pipa yang tak
+dibaca); tidak terulang pada 4 putaran valid, 150 permintaan berurutan, dan tes pelepasan slot yang bisa gagal
+(mutasi). Penyebabnya tidak terbukti.
+
+### Face dan Speech di server yang sama
+
+`scripts/profile_models.py` (read-only; mesin milik aplikasi, di proses terpisah):
+
+| Model | Termuat | Puncak | Muat | Beban |
+|---|---|---|---|---|
+| Face `buffalo_l` (bobot 325 MiB) | **±834 MiB** | 852 MiB | 7 dtk | deteksi 0,38 dtk (0,98 dtk CPU) per gambar 640×480 |
+| STT `faster-whisper-small` int8 | **±822 MiB** | 903 MiB | 3,4 dtk | satu klip: 21,7 dtk CPU |
+| TTS Edge | tidak ada bobot lokal | — | — | layanan online Microsoft |
+| OCR `low_resource` (referensi) | 51 MiB idle | ≈ 260 MiB | — | — |
+
+Masing-masing model Face atau STT sendirian sudah hampir seluruh RAM 1 GB; OCR + Face + Speech ≈ 2 GB. **Ketiganya
+tidak realistis di satu server 1 vCPU/1 GB**; semaphore terpisah tidak menjamin isolasi sumber daya host. Jalankan
+mereka di host sendiri-sendiri (atau Face dan Speech di host lebih besar, dengan CPUQuota); OCR cukup server kecil
+ini. Lisensi: bobot Face `buffalo_l` non-komersial (blocker komersial); TTS Edge bergantung pada layanan online
+(blocker kebijakan "tanpa layanan eksternal"); bobot STT dinyatakan MIT di kartu modelnya (tidak diverifikasi
+mandiri dari sini). Face dan Speech tidak diubah oleh pekerjaan ini.
+
+### Server Linux: pemasangan manual dan batas sumber daya
+
+```bash
+# 1. paket sistem, tanpa root untuk layanannya
+apt install tesseract-ocr nginx           # Tesseract 5.x; PDFium datang bersama pypdfium2
+python3 -m venv /opt/face-api/venv && /opt/face-api/venv/bin/pip install -r requirements.txt
+# 2. data bahasa, diverifikasi hash-nya, tidak diunduh saat request
+/opt/face-api/venv/bin/python scripts/provision_ocr_languages.py --env-file /opt/face-api/ocr.env
+# 3. env: mulai dari berkas profil, bukan .env.example
+cp deploy/env/ocr-low-resource.env.example /opt/face-api/ocr.env && chmod 600 /opt/face-api/ocr.env
+# 4. unit systemd + batas kernel untuk seluruh pohon proses (uvicorn, Tesseract, pekerja PDF)
+cp deploy/systemd/fsa-ocr.service /etc/systemd/system/
+mkdir -p /etc/systemd/system/fsa-ocr.service.d
+cp deploy/systemd/fsa-ocr.service.d/low-resource.conf.example /etc/systemd/system/fsa-ocr.service.d/low-resource.conf
+systemctl daemon-reload && systemctl enable --now fsa-ocr
+# 5. nginx: ganti blok `location /api/v1/ocr/` dengan deploy/nginx/fsa-ocr-low-resource.conf.example
+```
+
+`low-resource.conf.example`: `CPUQuota=100%`, `MemoryHigh=384M`, `MemoryMax=512M`, `MemorySwapMax=0` (swap bukan
+kapasitas), `TasksMax=64`, `WEB_CONCURRENCY=1`, `StartLimitBurst=3` dengan jeda mulai-ulang. **Angka ini angka awal
+dari pengukuran macOS, bukan Linux**; sesuaikan dengan `memory.peak` dan `memory.events` dari
+`scripts/profile_ocr.py run --profile low_resource` di host sebenarnya.
+
+Timeout harus saling bersesuaian: `proxy_read_timeout 150 s` > antre 15 dtk + pemrosesan 120 dtk; timeout klien
+(Laravel) ≥ 160 dtk; pada 503 klien menunggu `Retry-After` dan mencoba lagi paling banyak dua kali; 413 dan 422
+tidak pernah diulang.
 
 ## Kebijakan OCR: self-hosted, offline, tanpa ketergantungan berbayar
 
@@ -1831,7 +2017,7 @@ Suite memakai engine palsu, jadi tidak perlu mengunduh model:
 
 ```bash
 make install-test    # atau: pip install -r requirements-test.txt
-make test            # 1399 test: 206 Face/Liveness, 326 Speech, 867 OCR (466 di antaranya ekstraksi field)
+make test            # 1526 test: 206 Face/Liveness, 326 Speech, 994 OCR (532 di antaranya ekstraksi field)
 make lint
 ```
 

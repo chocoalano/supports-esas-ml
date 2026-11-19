@@ -93,7 +93,7 @@ def field(response):
 
 
 def test_a_zero_the_engine_read_as_a_letter_is_corrected_from_the_picture(ocr_settings):
-    client, png = make_client(ocr_settings)
+    client, png = make_client(ocr_settings, ocr_glyph_check="correct")
     value, detail = field(post(client, png))
 
     assert value == "RC-BSO0-109"
@@ -103,7 +103,7 @@ def test_a_zero_the_engine_read_as_a_letter_is_corrected_from_the_picture(ocr_se
 
 
 def test_a_reading_that_matches_the_picture_is_not_touched(ocr_settings):
-    client, png = make_client(ocr_settings, read_as=CODE_DRAWN)
+    client, png = make_client(ocr_settings, read_as=CODE_DRAWN, ocr_glyph_check="correct")
     value, detail = field(post(client, png))
 
     assert value == "RC-BSO0-109" and detail["status"] == "extracted"
@@ -126,7 +126,9 @@ def test_in_suggest_mode_the_correction_is_offered_to_a_person(ocr_settings):
 
 
 def test_a_page_with_no_plain_examples_to_compare_with_decides_nothing(ocr_settings):
-    client, png = make_client(ocr_settings, examples=[["tanggal", "mulai"]])
+    client, png = make_client(
+        ocr_settings, examples=[["tanggal", "mulai"]], ocr_glyph_check="correct"
+    )
     value, detail = field(post(client, png))
 
     assert value == CODE_READ and detail["status"] == "extracted"  # as read, as before
@@ -142,5 +144,7 @@ def test_any_other_word_is_refused_at_start_up():
         Settings(_env_file=None, ocr_glyph_check="guess")
 
 
-def test_the_default_is_to_correct():
-    assert Settings(_env_file=None).ocr_glyph_check == "correct"
+def test_the_default_is_to_suggest_and_not_to_rewrite_a_value_unasked():
+    # a correction is rewriting what the engine read: held for a person, with the correction
+    # offered, until the operator has seen it work on their own documents and says `correct`
+    assert Settings(_env_file=None).ocr_glyph_check == "suggest"

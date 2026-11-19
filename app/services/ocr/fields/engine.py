@@ -152,6 +152,7 @@ class _Run:
     #: look-alike characters say. None when the check is off or the document has no pictures.
     look: Any = None
     glyph_mode: str = "off"
+    max_verify_scale: float = 3.0
     stats: dict[str, int] = field(default_factory=dict)
     results: dict[str, FieldResult] = field(default_factory=dict)
     ranks: dict[tuple[str, int], tuple[Score, float]] = field(default_factory=dict)
@@ -170,6 +171,7 @@ class FieldEngine:
         verify_below: float = VERIFY_BELOW,
         verify_scope: str = "critical",
         glyph_mode: str = "correct",
+        max_verify_scale: float = 3.0,
     ) -> None:
         self._scorer = scorer
         self._max_texts = max_texts
@@ -179,6 +181,7 @@ class FieldEngine:
         self._verify_below = verify_below
         self._verify_scope = verify_scope
         self._glyph_mode = glyph_mode
+        self._max_verify_scale = max_verify_scale
 
     # -- the request ---------------------------------------------------------------------------
 
@@ -222,6 +225,7 @@ class FieldEngine:
         state.max_rereads, state.verify_below = self._max_rereads, self._verify_below
         state.verify_all = self._verify_scope == "all"
         state.glyph_mode = self._glyph_mode
+        state.max_verify_scale = self._max_verify_scale
         state.look = glyphs if self._glyph_mode != "off" else None
         data = self._object(schema.root, state)
 
@@ -486,10 +490,13 @@ class FieldEngine:
         if not (hard or suspicious or st.verify_all):
             return "skipped", []
 
+        # The enlargement is capped (low resource: the second look is allowed 300 dpi at most), and
+        # two readings at the same scale of the same place would be one reading twice.
+        first, second = min(2.0, st.max_verify_scale), min(3.0, st.max_verify_scale)
         if len(st.languages) > 1:
-            plan = [((language,), 2.0) for language in st.languages]
+            plan = [((language,), first) for language in st.languages]
         else:
-            plan = [(st.languages, 2.0), (st.languages, 3.0)]
+            plan = [(st.languages, first)] + ([(st.languages, second)] if second > first else [])
 
         readings: list[tuple[str, Any]] = []
         asked = 0

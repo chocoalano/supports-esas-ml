@@ -293,8 +293,8 @@ class DocumentModel:
                 label = _label_of(segment)
                 if label is not None:
                     found.append(label)
-                elif include_bare and _plausible_label(segment.text):
-                    found.append(Label(segment.text.strip(), segment, None, "bare"))
+                elif include_bare and _plausible_label(_clean_label(segment.text)):
+                    found.append(Label(_clean_label(segment.text), segment, None, "bare"))
 
         return found
 
@@ -401,11 +401,10 @@ class DocumentModel:
         for other in row.segments:
             if other.box.x <= segment.box.x or other is segment:
                 continue
-            if re.fullmatch(r"\s*[:：=]\s*", other.text):
-                continue
             if _label_of(other) is not None:
                 break  # the next label starts its own value
-            out.append(other.ref)
+            if (value := _value_ref(other)) is not None:  # a lone `:` is not one
+                out.append(value)
 
         return out
 
@@ -426,8 +425,10 @@ class DocumentModel:
             o0, o1 = other.box.x, other.box.x + other.box.width
             overlap = min(x1, o1) - max(x0, o0)
             narrower = min(x1 - x0, o1 - o0)
-            if overlap >= 0.3 * narrower or abs(o0 - x0) <= 0.03:
-                out.append(other.ref)
+            if (overlap >= 0.3 * narrower or abs(o0 - x0) <= 0.03) and (
+                value := _value_ref(other)
+            ) is not None:
+                out.append(value)
 
         return out
 
@@ -477,6 +478,40 @@ def _segment(line: DocLine, position: int, words: list[DocWord]) -> Segment:
     )
 
 
+#: What stands between a label and its value, at the start of the value's text: dot leaders, then
+#: marks (`:` `：` `=`, any number, then perhaps a dash - `:-`), or a dash set apart by a space.
+#: A dash glued to what follows is the value's own (`-5`), and so is anything else: `+62`, `(021)`,
+#: `#A-12`, and a `:` inside the value (`08:30`) - only the *leading* run is the separator.
+_LEADING_SEPARATOR = re.compile(
+    r"""\s*
+        (?:[.\u00b7\u2026]{3,}\s*)?
+        (?:[:\uff1a=]+(?:\s*[-\u2013\u2014]+(?=\s|$))?
+          |[-\u2013\u2014]{1,2}(?=\s))?
+        \s*""",
+    re.VERBOSE,
+)
+#: Dot leaders after a label: `Nama ..........`. Three or more, so `No.` and `Jl.` keep their stop.
+_TRAILING_LEADERS = re.compile(r"\s*[.\u00b7\u2026]{3,}\s*$")
+
+
+def _value_offset(text: str) -> int:
+    """Where the value starts in `text`: after the separator that came with it, if one did."""
+    return _LEADING_SEPARATOR.match(text).end()
+
+
+def _clean_label(text: str) -> str:
+    return _TRAILING_LEADERS.sub("", text.strip()).strip()
+
+
+def _value_ref(segment: Segment) -> Ref | None:
+    """The segment as a value: from after its leading separator. None if nothing is left."""
+    offset = _value_offset(segment.text)
+    if not segment.text[offset:].strip():
+        return None
+
+    return Ref(segment.page, segment.line, segment.start + offset, segment.end)
+
+
 def _plausible_label(text: str) -> bool:
     text = text.strip()
     words = text.split()
@@ -496,16 +531,17 @@ def _label_of(segment: Segment) -> Label | None:
         if 0 < at < len(text) - 1 and text[at - 1].isdigit() and text[at + 1].isdigit():
             continue
 
-        left = text[:at].strip()
+        left = _clean_label(text[:at])
         if not _plausible_label(left):
             return None
 
         rest = text[at + 1 :]
-        value = rest.strip()
+        skip = _value_offset(rest)  # `Nama :- Wahyu`, `Nama := Wahyu`: more of the separator
+        value = rest[skip:].strip()
         if not value:
             return Label(left, segment, None, "colon_only")
 
-        offset = at + 1 + (len(rest) - len(rest.lstrip()))
+        offset = at + 1 + skip
         inline = Ref(
             segment.page,
             segment.line,

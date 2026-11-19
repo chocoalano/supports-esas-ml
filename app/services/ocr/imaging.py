@@ -266,6 +266,27 @@ REREAD_PAD_Y = 0.5
 REREAD_BORDER = 12
 
 
+def configure_vision(threads: int) -> None:
+    """OpenCV on `threads` threads and without OpenCL, for this process.
+
+    Its default is a thread per core and whatever accelerator it finds. On a host of one vCPU the
+    first buys nothing and costs context switches, and the second would load a GPU runtime the
+    service has no use for - so both are decided here, once, rather than left to the machine.
+
+    Platform note, measured: on macOS the OpenCV wheel does its parallel work through Apple's GCD
+    and ignores `setNumThreads` (`getNumThreads()` stays at the core count) and the
+    `OPENCV_FOR_THREADS_NUM` variable alike, so the thread cap is a request there, not a fact.
+    The wheel for Linux uses its own pthreads backend, which honours it; that has not been
+    verified on a Linux host. Turning OpenCL off takes effect on both.
+    """
+    import cv2
+
+    if cv2.getNumThreads() != threads:
+        cv2.setNumThreads(threads)
+    if cv2.ocl.useOpenCL():
+        cv2.ocl.setUseOpenCL(False)
+
+
 def crop_word(gray: np.ndarray, box, margin: int = 4) -> np.ndarray | None:  # noqa: ANN001
     """A word's own pixels with a few pixels of paper around them; None when the box is empty."""
     height, width = gray.shape

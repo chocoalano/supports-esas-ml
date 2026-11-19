@@ -34,9 +34,14 @@ class OcrGate:
     def free(self) -> int:
         return self._limiter.value
 
+    @property
+    def is_full(self) -> bool:
+        """No slot free and no room left in the queue: the next request is refused."""
+        return self._limiter.value == 0 and self.waiting >= self._max_queued
+
     @asynccontextmanager
     async def slot(self) -> AsyncIterator[None]:
-        if self._limiter.value == 0 and self.waiting >= self._max_queued:
+        if self.is_full:
             raise ServiceBusyError(
                 "The OCR queue is full; try again shortly.",
                 retry_after_seconds=max(1, math.ceil(self._timeout)),

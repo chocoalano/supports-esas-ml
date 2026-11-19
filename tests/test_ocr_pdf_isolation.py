@@ -69,6 +69,9 @@ STAND_IN = textwrap.dedent(
                     "nofile": resource.getrlimit(resource.RLIMIT_NOFILE)[0],
                     "pgid_is_own": os.getpgrp() == os.getpid(),
                     "argv": sys.argv[1:], "pid": os.getpid(),
+                    "limits": {k: os.environ.get(k) for k in (
+                        "OMP_NUM_THREADS", "OMP_THREAD_LIMIT", "OPENBLAS_NUM_THREADS",
+                        "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS")},
                 })
                 continue
             if mode == "flood":
@@ -78,6 +81,16 @@ STAND_IN = textwrap.dedent(
         elif op == "close":
             break
     """
+)
+
+
+THREAD_LIMITS = (
+    "OMP_NUM_THREADS",
+    "OMP_THREAD_LIMIT",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
 )
 
 
@@ -147,9 +160,31 @@ def test_the_worker_has_its_own_small_environment_its_own_directory_and_its_own_
 
     assert not [name for name in report["env"] if name.startswith(("FSA_", "AWS_"))]
     assert set(report["env"]) <= {"PATH", "LC_ALL", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE",
-                                  "__CF_USER_TEXT_ENCODING"}  # fmt: skip
+                                  "__CF_USER_TEXT_ENCODING", *THREAD_LIMITS}  # fmt: skip
     assert report["pgid_is_own"] is True  # the whole group can be stopped, and nothing else is
     assert Path(report["cwd"]).resolve() != Path.cwd().resolve()  # not where the service runs
+
+
+def test_the_worker_is_told_to_use_one_thread_by_every_library_that_would_use_more(
+    stand_in, tmp_path
+):
+    # What is set in this process does not reach a child that is given an environment of its own:
+    # the limit has to be handed over, and this is the child saying what it received.
+    stand_in.mode("report")
+
+    with open_pdf(stand_in, tmp_path, ocr_engine_threads=1) as pdf:
+        report = pdf._call("info", index=0)
+
+    assert report["limits"] == {name: "1" for name in THREAD_LIMITS}
+
+
+def test_the_thread_limit_follows_the_setting(stand_in, tmp_path):
+    stand_in.mode("report")
+
+    with open_pdf(stand_in, tmp_path, ocr_engine_threads=3) as pdf:
+        report = pdf._call("info", index=0)
+
+    assert set(report["limits"].values()) == {"3"}
 
 
 def test_the_worker_is_started_with_limits_on_cpu_files_and_core_dumps(stand_in, tmp_path):

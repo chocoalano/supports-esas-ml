@@ -414,10 +414,23 @@ def _string(spec: FieldSpec, text: str) -> str:
     return value
 
 
+#: A cell of nothing but dashes: what a form prints where it has nothing to say.
+_PLACEHOLDER = re.compile(r"[-\u2013\u2014]{1,3}")
+
+
+def is_placeholder(text: str | None) -> bool:
+    """A dash (or two, or three) and nothing else. `-5`, `A-12` and `Batam - Tanjung Pinang` are
+    not: the dash there is part of what is written, and only a whole cell of it means "none"."""
+    return bool(text) and _PLACEHOLDER.fullmatch(text.strip()) is not None
+
+
 def normalize(spec: FieldSpec, text: str, ctx: Context) -> Normalized:
     """`text` as a value of `spec`'s type, with the steps taken to get there."""
     if not text or not text.strip():
         raise ValueRejected("empty_value")
+    if is_placeholder(text):
+        # Not a value of any type - and not a zero: a dash is "none", and `0,00` is zero.
+        raise ValueRejected("placeholder")
 
     kind = spec.type
     if kind == "string":

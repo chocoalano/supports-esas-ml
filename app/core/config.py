@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 from enum import Enum
 from functools import lru_cache
@@ -62,6 +63,40 @@ WORKLOAD_FIELD_PREFIXES: dict[str, frozenset[RuntimeRole]] = {
     "stt_": frozenset({RuntimeRole.SPEECH, RuntimeRole.ALL}),
     "tts_": frozenset({RuntimeRole.SPEECH, RuntimeRole.ALL}),
     "ocr_": frozenset({RuntimeRole.OCR, RuntimeRole.ALL}),
+}
+
+#: What `FSA_OCR_PROFILE=low_resource` fills in: a server of 1 vCPU, 1 GB of RAM and no GPU, the
+#: OCR service in a budget of 512 MiB. Starting limits, to be moved only with a measurement:
+#: README, "Perfil low_resource". Only settings the operator did not give are filled.
+OCR_LOW_RESOURCE: dict[str, object] = {
+    "ocr_max_concurrent": 1,
+    "ocr_max_queued": 2,
+    "ocr_extract_max_concurrent": 1,
+    "ocr_extract_max_queued": 2,
+    "ocr_single_slot": True,
+    "ocr_queue_timeout_seconds": 15.0,
+    "ocr_processing_deadline_seconds": 120.0,
+    "ocr_extract_deadline_seconds": 60.0,
+    "ocr_engine_threads": 1,
+    "ocr_semantic_threads": 1,
+    "ocr_max_upload_bytes": 8 * 1024 * 1024,
+    "ocr_max_pdf_pages": 20,
+    "ocr_max_ocr_pages": 5,
+    "ocr_max_image_pixels": 12_000_000,
+    "ocr_max_rendered_page_pixels": 9_000_000,
+    "ocr_max_cumulative_rendered_pixels": 30_000_000,
+    "ocr_max_response_bytes": 2 * 1024 * 1024,
+    "ocr_render_dpi": 200,
+    "ocr_min_render_dpi": 150,
+    "ocr_verify_max_scale": 1.5,
+    "ocr_schema_max_fields": 100,
+    "ocr_schema_max_depth": 5,
+    "ocr_schema_max_bytes": 64 * 1024,
+    "ocr_schema_max_array_items": 100,
+    "ocr_semantic_enabled": False,
+    "ocr_glyph_check": "suggest",
+    "ocr_pdf_worker_memory_mb": 1024,
+    "ocr_pdf_max_frame_mb": 32,
 }
 
 #: `stt_device` values faster-whisper understands.
@@ -594,11 +629,41 @@ class Settings(BaseSettings):
     #: confidence - at the price of two more reads per field, so raise ocr_verify_max_rereads.
     ocr_verify_scope: Literal["critical", "all"] = "critical"
     #: Look at the shapes of an identifier's look-alike characters (O/0, 1/I) against the zeros,
-    #: ones and letters the same page prints plainly. `correct` replaces a character the picture
-    #: contradicts - the correction must still satisfy the caller's schema; `suggest` holds the
-    #: value for review with the correction offered; `off` leaves the engine's reading alone.
+    #: ones and letters the same page prints plainly. `suggest` (the default) holds a value the
+    #: picture contradicts for review, with the correction offered in its candidates, and never
+    #: rewrites it; `correct` replaces the character - the correction must still satisfy the
+    #: caller's schema; `off` leaves the engine's reading alone.
     #: Measured on drawn text only (`scripts/verify_glyphs.py`), never on real scans - see README.
-    ocr_glyph_check: Literal["off", "suggest", "correct"] = "correct"
+    ocr_glyph_check: Literal["off", "suggest", "correct"] = "suggest"
+    # --- OCR: sizing for the host -----------------------------------------------------------------
+    #
+    # `low_resource` is a server of one vCPU and 1 GB: see `OCR_LOW_RESOURCE`. It fills in the
+    # defaults of the settings it lists - never one the operator set - and refuses a few
+    # configurations that cannot work on such a host. `default` changes nothing.
+    ocr_profile: Literal["default", "low_resource"] = "default"
+    #: Raw OCR and field extraction share ONE admission slot, held for the whole request including
+    #: the second look at critical values. Without it they have a slot each, so two documents can
+    #: be read at once - which a small host cannot afford.
+    ocr_single_slot: bool = False
+    #: Pages of one request that need the OCR engine (a text layer needs none). The default is
+    #: the page limit itself, so it only bites where it is set lower.
+    ocr_max_ocr_pages: int = 30
+    #: A page whose render at `ocr_render_dpi` would exceed the pixel limit is rendered at a lower
+    #: resolution, down to this, and says so in its warnings; below it the request is refused. Not
+    #: set (the default): the render DPI itself, so there is no reduction - as before - however
+    #: low an existing deployment has set the DPI.
+    ocr_min_render_dpi: int | None = None
+    #: A critical value is read again from an enlargement of its place; the enlargement is capped
+    #: so that `ocr_render_dpi * scale` does not exceed the DPI the verification is allowed.
+    ocr_verify_max_scale: float = 3.0
+
+    @property
+    def ocr_effective_min_render_dpi(self) -> int:
+        """The lowest resolution a page may be rendered at: what was set, else the render DPI."""
+        if self.ocr_min_render_dpi is not None:
+            return self.ocr_min_render_dpi
+
+        return self.ocr_render_dpi
 
     @property
     def serves_face(self) -> bool:
@@ -615,6 +680,20 @@ class Settings(BaseSettings):
     @property
     def voice_alias_map(self) -> dict[str, VoiceAlias]:
         return {alias.id: alias for alias in self.tts_voice_aliases}
+
+    @model_validator(mode="before")
+    @classmethod
+    def _apply_ocr_profile(cls, data: object) -> object:
+        """Fill in the profile's defaults for every OCR setting the operator did not give.
+
+        `data` holds exactly what the sources produced - init arguments, environment, env file -
+        and no defaults, so a key that is missing here is a key nobody set.
+        """
+        if isinstance(data, dict) and data.get("ocr_profile") == "low_resource":
+            for name, value in OCR_LOW_RESOURCE.items():
+                data.setdefault(name, value)
+
+        return data
 
     @field_validator("stt_default_language", "stt_model_root", mode="before")
     @classmethod
@@ -857,6 +936,24 @@ def speech_config_problems(settings: Settings) -> list[str]:
 _OCR_LANGUAGE = re.compile(r"[a-z]{3}(?:_[a-z]{2,8})?")
 
 
+def ocr_profile_overrides(settings: Settings) -> dict[str, tuple[object, object]]:
+    """The profile's settings that something else has set to another value: name -> (in force,
+    what the profile gives).
+
+    An explicit setting beats the profile, on purpose; what that makes dangerous is the explicit
+    setting nobody meant. A `.env` copied from `.env.example` lists FSA_OCR_MAX_CONCURRENT=2 and the
+    rest, and every one of them beats `low_resource`. Empty for any other profile.
+    """
+    if settings.ocr_profile != "low_resource":
+        return {}
+
+    return {
+        name: (getattr(settings, name), value)
+        for name, value in OCR_LOW_RESOURCE.items()
+        if getattr(settings, name) != value
+    }
+
+
 def ocr_config_problems(settings: Settings) -> list[str]:
     """Every reason the OCR settings cannot be served, named by env var."""
     problems: list[str] = []
@@ -868,6 +965,8 @@ def ocr_config_problems(settings: Settings) -> list[str]:
         "ocr_max_rendered_page_pixels",
         "ocr_max_cumulative_rendered_pixels",
         "ocr_render_dpi",
+        "ocr_max_ocr_pages",
+        "ocr_verify_max_scale",
         "ocr_max_response_bytes",
         "ocr_max_concurrent",
         "ocr_max_queued",
@@ -899,6 +998,29 @@ def ocr_config_problems(settings: Settings) -> list[str]:
         # work done for a document from outside, so there is no off switch.
         if not (math.isfinite(value) and value > 0):
             problems.append(f"FSA_{name.upper()} must be a finite number greater than 0")
+
+    floor = settings.ocr_min_render_dpi
+    if floor is not None:
+        if not (math.isfinite(floor) and floor > 0):
+            problems.append("FSA_OCR_MIN_RENDER_DPI must be a finite number greater than 0")
+        elif floor > settings.ocr_render_dpi:
+            problems.append(
+                "FSA_OCR_MIN_RENDER_DPI must not exceed FSA_OCR_RENDER_DPI "
+                f"({floor} > {settings.ocr_render_dpi})"
+            )
+
+    if settings.ocr_profile == "low_resource":
+        # A server this small cannot hold what these would start.
+        if settings.runtime_role is RuntimeRole.ALL:
+            problems.append(
+                "FSA_OCR_PROFILE=low_resource needs FSA_RUNTIME_ROLE=ocr: the all role loads Face "
+                "and Speech beside OCR"
+            )
+        workers = os.environ.get("WEB_CONCURRENCY", "").strip()
+        if workers.isdigit() and int(workers) > 1:
+            problems.append(
+                f"WEB_CONCURRENCY={workers}: FSA_OCR_PROFILE=low_resource runs one uvicorn worker"
+            )
 
     if settings.ocr_native_min_chars < 0:
         problems.append("FSA_OCR_NATIVE_MIN_CHARS must be 0 or more")

@@ -24,7 +24,7 @@ import shutil
 import tempfile
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -106,6 +106,9 @@ class _Budget:
 
     pixels: int
     used: int = 0
+    #: Pages of this request that may go to the OCR engine, and how many have.
+    ocr_pages: int = 10**9
+    ocr_used: int = 0
 
     def allows(self, pixels: int) -> bool:
         return self.used + pixels <= self.pixels
@@ -113,12 +116,19 @@ class _Budget:
     def spend(self, pixels: int) -> None:
         self.used += pixels
 
+    def allows_ocr_page(self) -> bool:
+        return self.ocr_used < self.ocr_pages
+
+    def spend_ocr_page(self) -> None:
+        self.ocr_used += 1
+
 
 class OcrService:
     def __init__(self, *, engine: OcrEngine, settings: Settings, gate: OcrGate) -> None:
         self._engine = engine
         self._settings = settings
         self._gate = gate
+        imaging.configure_vision(settings.ocr_engine_threads)
 
     # -- the request -------------------------------------------------------------------------
 
@@ -172,13 +182,18 @@ class OcrService:
 
     @asynccontextmanager
     async def session(
-        self, upload: UploadFile, params: ExtractionParams
+        self, upload: UploadFile, params: ExtractionParams, *, hold_slot: bool = False
     ) -> AsyncIterator[DocumentSession]:
         """The document, read - and kept, in its private directory, until the block ends.
 
         Reading is `extract`; keeping the file is for whoever has to look at the page again
         (`DocumentSession.reread`). The directory is removed when the block exits, however it
         exits, and nothing here outlives it.
+
+        The slot of the gate is given back when the reading is done - unless `hold_slot`: the
+        caller is about to look at the page again (Tesseract, a second render), and a host sized
+        for one document must not read another meanwhile. The slot is then given back when the
+        block ends, however it ends.
         """
         started = time.perf_counter()
         settings = self._settings
@@ -207,15 +222,18 @@ class OcrService:
             size, kind = await self._receive(upload, path)
             self._check_scope(kind, params)
 
-            async with self._gate.slot():
+            async with AsyncExitStack() as held:
+                await held.enter_async_context(self._gate.slot())
                 waited = time.perf_counter()
                 result = await to_thread.run_sync(partial(self._process, path, kind, params))
+                if not hold_slot:
+                    await held.aclose()
 
-            result.upload_bytes = size
-            result.queue_wait_ms = int((waited - started) * 1000)
-            result.processing_ms = int((time.perf_counter() - started) * 1000)
+                result.upload_bytes = size
+                result.queue_wait_ms = int((waited - started) * 1000)
+                result.processing_ms = int((time.perf_counter() - started) * 1000)
 
-            yield DocumentSession(self, path, kind, result)
+                yield DocumentSession(self, path, kind, result)
         finally:
             # A directory of one file this service wrote. `rmtree` unlinks; it does not claim
             # the bytes are gone from the disk, and nothing here says they are.
@@ -280,7 +298,10 @@ class OcrService:
                 pages=[page], file_type="png", total_pages=1, page_from=1, page_to=1, **base
             )
 
-        budget = _Budget(self._settings.ocr_max_cumulative_rendered_pixels)
+        budget = _Budget(
+            self._settings.ocr_max_cumulative_rendered_pixels,
+            ocr_pages=self._settings.ocr_max_ocr_pages,
+        )
         with self._open_pdf(path, deadline) as pdf:
             total = pdf.page_count
             first = params.page_from or 1
@@ -296,6 +317,11 @@ class OcrService:
                     f"{self._settings.ocr_max_pdf_pages}; use page_from and page_to.",
                     details={"limit": "pdf_pages", "max": self._settings.ocr_max_pdf_pages},
                 )
+
+            if params.mode == "ocr" and last - first + 1 > budget.ocr_pages:
+                # Every page goes to the engine, so this is known from the count: refused before
+                # a second of Tesseract has been spent on a request that cannot be served.
+                raise _too_many_for_the_engine(budget.ocr_pages)
 
             pages: list[Page] = []
             for number in range(first, last + 1):
@@ -366,7 +392,8 @@ class OcrService:
             )
             if extra is None:
                 warnings.append(
-                    "Pictures on this page were not read: rendering it would exceed a size limit."
+                    "Pictures on this page were not read: rendering it would exceed a size limit, "
+                    "or this request has already used its pages for the OCR engine."
                 )
             elif extra:
                 lines = renumber([*native.lines, *extra])
@@ -386,17 +413,28 @@ class OcrService:
         *,
         warnings: list[str] | None = None,
     ) -> Page:
-        pixels = self._render_pixels(info)
-        if pixels > self._settings.ocr_max_rendered_page_pixels:
+        dpi = self._render_dpi(info)
+        if dpi is None:
             raise PayloadTooLargeError(
-                f"Page {number} would render at {pixels} pixels at {self._settings.ocr_render_dpi} "
-                f"dpi; the maximum is {self._settings.ocr_max_rendered_page_pixels}.",
+                f"Page {number} would render at {self._render_pixels(info)} pixels at "
+                f"{self._settings.ocr_render_dpi} dpi, and at "
+                f"{self._settings.ocr_effective_min_render_dpi} "
+                f"dpi, the lowest it is read at, still more than "
+                f"{self._settings.ocr_max_rendered_page_pixels}.",
                 details={
                     "limit": "rendered_pixels",
                     "page": number,
                     "max": self._settings.ocr_max_rendered_page_pixels,
                 },
             )
+        pixels = self._render_pixels(info, dpi)
+        if dpi < self._settings.ocr_render_dpi:
+            warnings = [
+                *(warnings or []),
+                f"Page {number} was rendered at {dpi} dpi instead of "
+                f"{self._settings.ocr_render_dpi}: at the full resolution it would exceed "
+                f"{self._settings.ocr_max_rendered_page_pixels} pixels.",
+            ]
         if not budget.allows(pixels):
             raise PayloadTooLargeError(
                 "The pages of this request would render more pixels than one request may.",
@@ -406,9 +444,13 @@ class OcrService:
                 },
             )
 
+        if not budget.allows_ocr_page():
+            raise _too_many_for_the_engine(budget.ocr_pages)
+
         deadline.checkpoint()
         budget.spend(pixels)
-        gray = pdf.render_gray(index, self._settings.ocr_render_dpi)
+        budget.spend_ocr_page()
+        gray = pdf.render_gray(index, dpi)
 
         return self._read_picture(number, gray, params, deadline, warnings=warnings)
 
@@ -423,8 +465,9 @@ class OcrService:
         budget: _Budget,
     ) -> list[Line] | None:
         """Lines found in what the text layer does not cover. None: could not be attempted."""
-        pixels = self._render_pixels(info)
-        if pixels > self._settings.ocr_max_rendered_page_pixels or not budget.allows(pixels):
+        dpi = self._render_dpi(info)
+        pixels = self._render_pixels(info, dpi) if dpi else 0
+        if dpi is None or not budget.allows(pixels) or not budget.allows_ocr_page():
             return None
 
         boxes: list[Box] = [
@@ -432,9 +475,8 @@ class OcrService:
         ]
         deadline.checkpoint()
         budget.spend(pixels)
-        gray = imaging.prepare(
-            pdf.render_gray(index, self._settings.ocr_render_dpi, white_out=boxes)
-        )
+        budget.spend_ocr_page()
+        gray = imaging.prepare(pdf.render_gray(index, dpi, white_out=boxes))
         raw = self._engine.recognize(gray, params.languages, deadline)
         kept = [
             word
@@ -488,10 +530,34 @@ class OcrService:
 
         return lines_from_raw(raw, width, height, with_words=True)
 
-    def _render_pixels(self, info: PageInfo) -> int:
-        scale = self._settings.ocr_render_dpi / 72.0
+    def _render_pixels(self, info: PageInfo, dpi: int | None = None) -> int:
+        scale = (dpi or self._settings.ocr_render_dpi) / 72.0
 
         return math.ceil(info.width_pt * scale) * math.ceil(info.height_pt * scale)
+
+    def _render_dpi(self, info: PageInfo) -> int | None:
+        """The resolution this page is rendered at: the configured one, or the highest lower one
+        that keeps it under the pixel limit - and None when that is below the floor.
+
+        Every render of a page (the first reading, the second look, the pictures on a text page)
+        asks here, so they are always at the same resolution. A page is never read coarser than
+        `ocr_min_render_dpi`: a page read too coarsely is read wrong, and the caller is better
+        served by a refusal than by a wrong identifier.
+        """
+        settings = self._settings
+        wanted = settings.ocr_render_dpi
+        limit = settings.ocr_max_rendered_page_pixels
+        if self._render_pixels(info, wanted) <= limit:
+            return wanted
+
+        area = max(info.width_pt * info.height_pt, 1.0)
+        dpi = min(wanted - 1, math.floor(math.sqrt(limit / area) * 72.0))
+        while (
+            dpi >= settings.ocr_effective_min_render_dpi and self._render_pixels(info, dpi) > limit
+        ):
+            dpi -= 1
+
+        return dpi if dpi >= settings.ocr_effective_min_render_dpi else None
 
 
 #: One re-read may take this long; the request's own deadline is the larger bound.
@@ -583,11 +649,15 @@ class DocumentSession:
             )
         else:
             with service._open_pdf(self._path, Deadline(REREAD_SECONDS)) as pdf:
-                pixels = service._render_pixels(pdf.info(number - 1))
+                info = pdf.info(number - 1)
+                dpi = service._render_dpi(info)
+                if dpi is None:
+                    return None
+                pixels = service._render_pixels(info, dpi)
                 if self._rendered + pixels > settings.ocr_max_cumulative_rendered_pixels:
                     return None
                 self._rendered += pixels
-                gray = pdf.render_gray(number - 1, settings.ocr_render_dpi)
+                gray = pdf.render_gray(number - 1, dpi)
 
         gray = imaging.rotate_clockwise(imaging.prepare(gray), page.rotation_applied)
         if len(self._upright) >= REREAD_PAGES_KEPT:
@@ -595,6 +665,14 @@ class DocumentSession:
         self._upright[number] = gray
 
         return gray
+
+
+def _too_many_for_the_engine(limit: int) -> PayloadTooLargeError:
+    return PayloadTooLargeError(
+        f"More than {limit} pages of this document would need the OCR engine; read fewer pages "
+        "at a time with page_from and page_to.",
+        details={"limit": "ocr_pages", "max": limit},
+    )
 
 
 def reading_quality(lines: list[Line]) -> float:
