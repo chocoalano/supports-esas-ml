@@ -621,6 +621,16 @@ curl -s -X POST https://face-api.example.com/api/v1/speech/transcribe \
 `language_probability` hanya terisi bila bahasanya dideteksi, bukan diminta.
 `duration_seconds` diukur dengan men-decode audionya, bukan dibaca dari metadata.
 
+**Audio tanpa ucapan** (hening, derau, suara terlalu pelan) dijawab `200` dengan `text: ""`,
+`language: null` dan `language_probability: null`. Model tetap mengembalikan sebuah bahasa untuk
+input seperti itu — terukur pada `faster-whisper small`: `en` dengan probabilitas 0,39, sama
+persis setiap kali — tetapi itu nilai bawaan, bukan deteksi, jadi tidak diteruskan (dan tidak
+diperiksa terhadap `FSA_STT_ALLOWED_LANGUAGES`). Bahasa yang **diminta** pemanggil tidak
+diubah. Keterbatasan model yang terukur dan tidak ditutupi kode: klip sangat pendek (±0,5
+detik) bisa salah dideteksi bahasanya — set `language` atau `FSA_STT_DEFAULT_LANGUAGE`
+bila bahasanya sudah diketahui — dan satu klip hanya ditranskripsi dalam satu bahasa
+(bagian berbahasa lain dalam klip yang sama dilewati).
+
 #### `POST /api/v1/speech/synthesize`
 
 ```bash

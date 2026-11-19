@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Protocol
@@ -180,6 +180,15 @@ class SpeechToTextService:
             # is that wait: it is the number an operator looks for when the queue is full.
             event.wait_ms = _ms_since(started)
             raise
+
+        if options.language is None and not transcript.text.strip():
+            # Nothing was said, so there is no language to report. With nothing to listen
+            # to - silence, noise, speech too quiet to hear - the model still returns one:
+            # measured, `en` at 0.39 every time, which is its default and not a detection.
+            # Passed on, it is a false statement about the audio, and with an allow-list it
+            # refused a recording that has no language in it. A language the *caller* chose
+            # is not touched: that is not a detection to retract.
+            transcript = replace(transcript, language=None, language_probability=None)
 
         event.language, event.segments = transcript.language, len(transcript.segments)
         if options.language is None:
