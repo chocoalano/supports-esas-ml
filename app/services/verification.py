@@ -32,7 +32,7 @@ from app.services.challenge import Challenge
 from app.services.face_engine import DetectedFace, FaceEngine
 from app.services.liveness import FaceMetrics, LivenessAnalyzer, metrics_from_face
 from app.services.media import decode_image, encode_jpeg
-from app.services.video import FrameSampler, SampledFrame
+from app.services.video import FrameSampler, SampledFrame, truncation_warning
 
 logger = logging.getLogger(__name__)
 
@@ -208,6 +208,9 @@ class VerificationService:
         frame_reports, similarity_rows, multi_face_frames, metrics = self._score_frames(
             sampled.frames, reference_matrix
         )
+
+        if sampled.truncated:
+            warnings.append(truncation_warning(sampled, self._settings.max_decoded_frames))
 
         if multi_face_frames:
             warnings.append(

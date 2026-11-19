@@ -186,7 +186,7 @@ enrolment rusak disuruh mendekat ke kamera — instruksi yang mustahil dipenuhi.
 
 | Yang diperiksa | Hasil |
 |---|---|
-| `pytest` (branch Speech) | **495 passed** (181 Face/Liveness + 314 Speech), 1 warning |
+| `pytest` (branch Speech) | **505 passed** (191 Face/Liveness + 314 Speech), 1 warning |
 | `ruff check .` | **All checks passed** |
 | `pip check` | bersih; menambah Speech tidak menggeser versi paket Face mana pun |
 | Kontrak Face | OpenAPI role `face` **identik byte-per-byte** dengan `f1f002f`; skor `buffalo_l` nyata identik base vs branch, di kedua urutan import cv2/av |

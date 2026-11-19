@@ -76,6 +76,78 @@ def test_unreadable_file_raises(tmp_path: Path, settings: Settings):
         OpenCVFrameSampler(settings).sample(path)
 
 
+# -- the decode cap ------------------------------------------------------------------------
+#
+# `max_video_seconds` and `max_decoded_frames` are two limits on one clip, and they only
+# agree at 30 fps: 60 s x 30 fps is the 1800-frame default. A 60 fps clip of 40 s passes the
+# first and is cut off by the second after half of it. Small numbers here, same shape.
+
+
+def test_a_clip_longer_than_the_decode_cap_is_sampled_across_what_was_decoded(
+    tmp_path: Path, settings: Settings
+):
+    """The stride came from the whole clip, so decoding stopped before it was used up.
+
+    400 frames with a cap of 200 and a target of 10 gave a stride of 40: five frames,
+    the last at index 160, not the ten that were asked for. The stride now comes from
+    the part that will actually be decoded.
+    """
+    settings.max_decoded_frames = 200
+    settings.max_sampled_frames = 10
+    path = write_video(tmp_path / "fast.mp4", frames=400, fps=60, size=(64, 48))
+
+    result = OpenCVFrameSampler(settings).sample(path)
+
+    assert len(result.frames) == 10
+    assert 180 <= result.frames[-1].index < 200  # spread to the cap, never past it
+    assert result.total_frames == 400  # what the clip is, not what was read
+
+
+def test_a_clip_cut_off_by_the_decode_cap_is_reported_as_truncated(
+    tmp_path: Path, settings: Settings
+):
+    settings.max_decoded_frames = 200
+    path = write_video(tmp_path / "fast.mp4", frames=400, fps=60, size=(64, 48))
+
+    assert OpenCVFrameSampler(settings).sample(path).truncated is True
+
+
+@pytest.mark.parametrize(
+    ("frames", "truncated"),
+    [(100, False), (199, False), (200, False), (201, True)],
+    ids=["well-inside", "one-under", "exactly-the-cap", "one-over"],
+)
+def test_truncated_means_there_was_more_to_read_and_not_that_the_cap_was_reached(
+    tmp_path: Path, settings: Settings, frames: int, truncated: bool
+):
+    """A clip of exactly `max_decoded_frames` was read whole; one frame more was not."""
+    settings.max_decoded_frames = 200
+    path = write_video(tmp_path / "edge.mp4", frames=frames, size=(64, 48))
+
+    assert OpenCVFrameSampler(settings).sample(path).truncated is truncated
+
+
+def test_an_unmarked_clip_cut_off_by_the_cap_is_reported_too(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+):
+    """No frame count in the container - a browser's WebM - and a clip longer than the cap."""
+    settings.max_decoded_frames = 200
+    path = write_video(tmp_path / "unmarked.mp4", frames=400, fps=60, size=(64, 48))
+    real_get = cv2.VideoCapture.get
+
+    def blind(self, prop):  # noqa: ANN001 - patching an OpenCV method
+        if prop == cv2.CAP_PROP_FRAME_COUNT:
+            return 0.0
+        return real_get(self, prop)
+
+    monkeypatch.setattr(cv2.VideoCapture, "get", blind)
+
+    result = OpenCVFrameSampler(settings).sample(path)
+
+    assert result.truncated is True
+    assert len(result.frames) > 0
+
+
 def test_a_clip_whose_container_reports_no_length_is_still_measured(
     tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
 ):

@@ -235,6 +235,14 @@ class Settings(BaseSettings):
     #: Number of frames actually fed to the face engine.
     max_sampled_frames: int = 24
     #: Hard cap on frames decoded from the container (protects against long clips).
+    #:
+    #: This and `max_video_seconds` bound the same clip and only agree at 30 fps -
+    #: 60 s x 30 fps is the 1800 here. A 60 fps clip of 40 s passes the length check
+    #: and is read only as far as this, so what is actually examined is the first
+    #: `max_decoded_frames / fps` seconds. The sample is spread over that part, and a
+    #: clip cut off this way says so in `warnings` instead of being scored as if it
+    #: had been read to the end. Raise this to read more of faster clips, at a
+    #: decode cost that grows with it.
     max_decoded_frames: int = 1800
     #: Reject clips longer than this (0 disables the check).
     max_video_seconds: float = 60.0
