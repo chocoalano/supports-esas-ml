@@ -883,6 +883,17 @@ membuat permintaan tanpa kunci dilayani.
   frame disebar di bagian yang dibaca, dan responsnya memuat peringatan di `warnings`
   (menyebut `FSA_MAX_DECODED_FRAMES`) — gerakan liveness yang terjadi setelah titik itu tidak
   pernah dilihat. Naikkan batas itu bila kameranya memang fps tinggi.
+- **Klien yang memutus koneksi menghentikan pekerjaan sejauh yang aman — bukan lebih.**
+  Starlette tidak membatalkan handler saat klien pergi, jadi service memeriksanya sendiri
+  (setiap 0,25 detik). Request yang masih **mengantre** dibuang tanpa pernah mengambil slot;
+  request yang sedang berjalan **berhenti sebelum panggilan model berikutnya** (kerja
+  kooperatif, di antara dua panggilan native). Satu panggilan native yang sedang berjalan —
+  deteksi satu foto, atau decode satu klip — **tidak bisa diinterupsi** (ONNX Runtime/OpenCV),
+  jadi ia diselesaikan dan hasilnya dibuang; slot-nya dilepas tepat sekali setelah panggilan
+  itu selesai, tidak lebih awal. Ini **bukan** hard cancellation. Jawabannya `499
+  client_disconnected` (tak ada yang membacanya) dan satu baris log menyebut route, tahap
+  (`queued`/`running`), dan lamanya — tanpa payload. Saat shutdown, uvicorn menyelesaikan
+  request yang sedang berjalan sebelum berhenti.
 - **Liveness ini bukan anti-spoofing lengkap.** Challenge-response menghadang serangan paling
   umum (foto diangkat, video lama diputar ulang), tapi tidak menghadang deepfake real-time
   atau orang yang benar-benar mengikuti instruksi sambil menyamar. Untuk risiko tinggi,

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, File, Form, UploadFile
+from fastapi import APIRouter, File, Form, Request, UploadFile
 
 from app.api.deps import ChallengeServiceDep, GuardDep, SettingsDep, VerificationServiceDep
+from app.core.disconnect import until_disconnect
 from app.core.errors import InvalidUploadError
 from app.schemas.verification import (
     ErrorResponse,
@@ -36,6 +37,7 @@ router = APIRouter(prefix="/face", tags=["face"])
     },
 )
 async def verify_face(
+    request: Request,
     caller: GuardDep,
     settings: SettingsDep,
     service: VerificationServiceDep,
@@ -90,7 +92,11 @@ async def verify_face(
 
     ensure_content_type(video, settings.allowed_video_types, label="Video")
     async with temp_file(video, max_bytes=settings.max_video_bytes, label="Video") as path:
-        result = await service.verify(references, path, challenge, include_best_frame)
+        result = await until_disconnect(
+            request,
+            lambda: service.verify(references, path, challenge, include_best_frame),
+            what="face.verify",
+        )
 
     logger.info(
         "verify caller=%s decision=%s passed=%s score=%.4f frames=%d/%d in %dms",
@@ -119,6 +125,7 @@ async def verify_face(
     },
 )
 async def verify_face_image(
+    request: Request,
     caller: GuardDep,
     settings: SettingsDep,
     service: VerificationServiceDep,
@@ -168,7 +175,11 @@ async def verify_face_image(
     ensure_content_type(image, settings.allowed_image_types, label="Capture")
     capture = await read_upload(image, max_bytes=settings.max_image_bytes, label="Capture")
 
-    result = await service.verify_image(references, capture, include_capture)
+    result = await until_disconnect(
+        request,
+        lambda: service.verify_image(references, capture, include_capture),
+        what="face.verify-image",
+    )
 
     # The per-reference similarities, not only the aggregate. A deployment tuning
     # `match_threshold` for its own cameras has to see the spread the number came
