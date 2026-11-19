@@ -568,7 +568,10 @@ disimpan, tidak ada URL, tidak ada sesi.
 | `all` | semuanya dalam satu proses | **Development dan test saja** |
 
 Nilai lain membuat aplikasi gagal start. `/api/v1/health` ada di semua role dengan kontrak
-yang sama.
+yang sama. Di role `speech` itu berarti ia melaporkan field Face (`model`, `model_loaded`)
+yang di sana tidak dimuat — jadi `model_loaded: false` di runtime Speech adalah hal biasa,
+**bukan** tanda STT/TTS belum siap. Kesiapan Speech terlihat di log boot dan di
+`/api/v1/speech/capabilities` (butuh key), dan nginx tidak mengarahkan `/health` ke Speech.
 
 Speech berjalan sebagai proses tersendiri **bukan karena ukuran server**, tapi karena:
 kegagalan yang terisolasi (OOM atau crash di Speech tidak menjatuhkan absensi), scaling dan
@@ -718,6 +721,7 @@ setting lain seperti kunci API).
 | `FSA_STT_BEAM_SIZE` / `FSA_STT_VAD_FILTER` | `1` / `true` | Parameter decoding, tidak diekspos ke pemanggil |
 | **Kapasitas STT per worker** | | |
 | `FSA_STT_MAX_CONCURRENT` | `1` | Transkripsi yang berjalan paralel; mesin dibuat dengan jumlah worker yang sama |
+| `FSA_STT_QUEUE_TIMEOUT_SECONDS` | `60` | Lama maksimum menunggu slot itu; lewat itu `503 busy`. Harus di bawah gateway (nginx 120 detik, Laravel 130 detik). `0` = tanpa batas |
 | `FSA_STT_CPU_THREADS` | `0` | Thread per transkripsi (`0` = default library) |
 | `FSA_STT_WARM_UP_ON_STARTUP` | `false` | Muat model saat start, bukan saat transkripsi pertama |
 | **Kebijakan API STT** | | |
@@ -734,6 +738,7 @@ setting lain seperti kunci API).
 | `FSA_TTS_MAX_OUTPUT_BYTES` | `10485760` | Output penyedia di atas ini → `502 tts_output_too_large` |
 | `FSA_TTS_TIMEOUT_SECONDS` | `30` | Batas waktu satu sintesis → `504` |
 | `FSA_TTS_MAX_CONCURRENT` | `4` | Sintesis paralel per worker |
+| `FSA_TTS_QUEUE_TIMEOUT_SECONDS` | `20` | Lama maksimum menunggu slot itu; lewat itu `503 busy`. Terpisah dari `FSA_TTS_TIMEOUT_SECONDS`, yang membatasi penyedia setelah slot didapat. `0` = tanpa batas |
 
 Semaphore Face, STT, dan TTS adalah tiga objek terpisah; `FSA_MAX_CONCURRENT_INFERENCES`
 tetap hanya milik Face.
@@ -918,6 +923,7 @@ Yang perlu dibedakan pemanggil: `502 speech_provider_failed`, `504 speech_provid
 | 502 | `speech_provider_failed` | Penyedia TTS gagal, mengirim 0 byte, atau bukan MP3 |
 | 502 | `tts_output_too_large` | Output penyedia di atas `FSA_TTS_MAX_OUTPUT_BYTES` |
 | 503 | `stt_disabled` / `tts_disabled` | Fitur dimatikan |
+| 503 | `busy` | Tidak ada slot STT/TTS yang kosong dalam `FSA_STT_QUEUE_TIMEOUT_SECONDS` / `FSA_TTS_QUEUE_TIMEOUT_SECONDS`; ada `Retry-After` dan `details.retry_after_seconds`. Aman diulang nanti |
 | 503 | `speech_engine_unavailable` | `details.reason`: `model_not_provisioned`, `engine_not_installed`, `engine_failed_to_load`, `decoder_not_installed` |
 | 504 | `speech_provider_timeout` | Penyedia TTS melewati `FSA_TTS_TIMEOUT_SECONDS` |
 
@@ -944,7 +950,7 @@ Suite memakai engine palsu, jadi tidak perlu mengunduh model:
 
 ```bash
 make install-test    # atau: pip install -r requirements-test.txt
-make test            # 385 test: 116 Face/Liveness, 269 Speech
+make test            # 436 test: 122 Face/Liveness, 314 Speech
 make lint
 ```
 

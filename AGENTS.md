@@ -186,13 +186,13 @@ enrolment rusak disuruh mendekat ke kamera — instruksi yang mustahil dipenuhi.
 
 | Yang diperiksa | Hasil |
 |---|---|
-| `pytest` (branch Speech) | **385 passed** (116 Face/Liveness tanpa perubahan + 269 Speech), 1 warning |
+| `pytest` (branch Speech) | **436 passed** (122 Face/Liveness + 314 Speech), 1 warning |
 | `ruff check .` | **All checks passed** |
 | `pip check` | bersih; menambah Speech tidak menggeser versi paket Face mana pun |
 | Kontrak Face | OpenAPI role `face` **identik byte-per-byte** dengan `f1f002f`; skor `buffalo_l` nyata identik base vs branch, di kedua urutan import cv2/av |
 | Python venv | 3.12.13 (rentang didukung: 3.10–3.12, batasan wheel onnxruntime+insightface) |
 | Validasi Linux | **belum dijalankan** — `scripts/linux_validation.sh matrix` di Ubuntu 24.04 x86_64 |
-| `.env` vs `.env.example` | Set key **identik**, tidak ada yang tertinggal |
+| `.env` vs `.env.example` | Set key **identik** (dicek 2026-11-19; `.env` lokal, di-gitignore). Sempat tertinggal 26 key Speech — `FSA_RUNTIME_ROLE`, `FSA_STT_*`, `FSA_TTS_*` — karena `.env` dibuat sebelum modul Speech ada; kini diisi dengan nilai bawaan `.env.example`, jadi role tetap `face` dan STT/TTS mati |
 | `.env` terisi | `FSA_API_KEYS` dan `FSA_CHALLENGE_SECRET` keduanya terisi |
 
 Versi terpasang, semuanya di dalam rentang `requirements.txt`: fastapi 0.141.1, uvicorn 0.52.4,
@@ -209,6 +209,23 @@ insightface 0.7.3; Speech: av 17.1.0, faster-whisper 1.2.1, ctranslate2 4.8.2, e
    `GuardDep`, yang benar karena itu menyertakan rate limit. Alias yang tersisa.
 4. **Tidak ada CI**, dan repo ini tidak memakai GitHub Actions. `requirements-test.txt`
    (tanpa faster-whisper/edge-tts, dengan PyAV) adalah set ringan untuk suite.
+5. **Cacat Face yang ditemukan di review sengaja tidak diperbaiki di branch ini.**
+   `SPEECH_MODULE_PLAN.md` §B.3 melarang menyentuh `verification.py`, `media.py`,
+   `security.py`, `throttle.py` dan kawan-kawannya di sini. Perbaikannya ada di branch
+   `fix/face-hardening` (dari `main`): batas piksel gambar, band `inconclusive` simetris,
+   batas tunggu slot inference, nama file jahat, key non-ASCII, similarity `0.0`, memori
+   rate limiter. Di branch ini yang dibagi dengan Face hanya `app/core/concurrency.py`,
+   `ServiceBusyError`, dan dukungan header di `AppError` — identik di kedua branch supaya
+   penggabungannya tidak bentrok.
+6. **`/health` di runtime `speech` melaporkan kontrak Face** (`model: buffalo_l`,
+   `model_loaded: false`) — sengaja, `SPEECH_MODULE_PLAN.md` §R.2 butir 9 dan test
+   `test_health_keeps_its_contract_on_the_speech_role`. Itu **bukan** sinyal kesiapan
+   STT/TTS: untuk itu lihat log boot (`stt_provisioning_problem`) dan `/speech/capabilities`.
+   nginx tidak mengarahkan `/api/v1/health` ke runtime Speech.
+7. **Aplikasi sendiri menjawab `/docs`, `/redoc`, `/openapi.json`, `/` dan `/demo` tanpa
+   key** — jadi kalimat "semua kecuali `/health` menuntut key" berlaku untuk API, bukan
+   untuk halaman-halaman itu. Yang menutupnya adalah nginx (`location / { return 404; }`,
+   `deploy/nginx/fsa.conf`); checklist go-live di README memeriksanya.
 
 ---
 
@@ -218,7 +235,15 @@ Ini semua sudah diketahui, terdokumentasi di `README.md:871`, dan dipilih sadar:
 
 - **Rate limit dihitung per proses, di memori.** Jalan dua worker uvicorn → limit efektif
   berlipat dua. Dinyatakan terbuka di docstring `app/api/throttle.py`. Untuk pembatasan yang
-  sungguhan, tempatnya di reverse proxy — contoh nginx ada di README.
+  sungguhan, tempatnya di reverse proxy — contoh nginx ada di README. Hitungannya per
+  kunci **dan** `X-Tenant`, dan header itu dikirim pemanggil: batas per-kunci di atas semua
+  workspace sengaja tidak ada di aplikasi (lihat komentar `deploy/nginx/fsa-zones.conf`).
+- **Body multipart diparse dan di-spool sebelum API key diperiksa.** FastAPI membaca form
+  sebelum dependency apa pun jalan, jadi `GuardDep` tidak melindungi disk/CPU dari upload
+  tanpa kunci (terbukti: parser berjalan sekali sebelum 401, di Face dan Speech). Batas yang
+  sebenarnya adalah `client_max_body_size` di nginx (128m Face, 32m Speech) dan `limit_req` —
+  jangan menjalankan aplikasi ini langsung ke jaringan tanpa reverse proxy. Menambah batas
+  ukuran body di aplikasi ditimbang dan **tidak** dipilih.
 - **Token challenge bisa dipakai ulang selama masih berlaku.** Tanda tangan HMAC membuktikan
   token itu asli, bukan bahwa belum pernah dipakai, dan service stateless tidak bisa tahu.
   Sekali-pakai adalah tanggung jawab pemanggil: klaim `challenge_id` **dari payload token**
