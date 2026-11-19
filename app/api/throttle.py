@@ -35,6 +35,8 @@ class FixedWindowLimiter:
         self._lock = Lock()
         #: caller -> (window start, count so far)
         self._hits: dict[str, tuple[float, int]] = defaultdict(lambda: (0.0, 0))
+        #: When buckets past their window are next forgotten. See `_forget_expired`.
+        self._next_sweep = 0.0
 
     def hit(self, caller: str) -> None:
         """Record one request, or refuse it.
@@ -48,6 +50,7 @@ class FixedWindowLimiter:
         now = time.monotonic()
 
         with self._lock:
+            self._forget_expired(now)
             started, count = self._hits[caller]
 
             if now - started >= self._window:
@@ -62,6 +65,25 @@ class FixedWindowLimiter:
                 )
 
             self._hits[caller] = (started, count + 1)
+
+    def _forget_expired(self, now: float) -> None:
+        """Drop buckets whose window is over, at most once per window. Hold the lock.
+
+        A bucket past its window says nothing - the next hit starts a fresh one -
+        yet without this every caller and workspace ever seen stayed in the dict
+        until restart. What is held is now whoever asked within the last one or
+        two windows, which is what the limiter needs to know anyway.
+        """
+        if now < self._next_sweep:
+            return
+
+        expired = [
+            caller for caller, (started, _) in self._hits.items() if now - started >= self._window
+        ]
+        for caller in expired:
+            del self._hits[caller]
+
+        self._next_sweep = now + self._window
 
     def reset(self) -> None:
         """Forget every count. For tests, and for a key that was just rotated."""

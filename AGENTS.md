@@ -186,7 +186,7 @@ enrolment rusak disuruh mendekat ke kamera — instruksi yang mustahil dipenuhi.
 
 | Yang diperiksa | Hasil |
 |---|---|
-| `pytest` (branch Speech) | **436 passed** (122 Face/Liveness + 314 Speech), 1 warning |
+| `pytest` (branch Speech) | **495 passed** (181 Face/Liveness + 314 Speech), 1 warning |
 | `ruff check .` | **All checks passed** |
 | `pip check` | bersih; menambah Speech tidak menggeser versi paket Face mana pun |
 | Kontrak Face | OpenAPI role `face` **identik byte-per-byte** dengan `f1f002f`; skor `buffalo_l` nyata identik base vs branch, di kedua urutan import cv2/av |
@@ -209,14 +209,15 @@ insightface 0.7.3; Speech: av 17.1.0, faster-whisper 1.2.1, ctranslate2 4.8.2, e
    `GuardDep`, yang benar karena itu menyertakan rate limit. Alias yang tersisa.
 4. **Tidak ada CI**, dan repo ini tidak memakai GitHub Actions. `requirements-test.txt`
    (tanpa faster-whisper/edge-tts, dengan PyAV) adalah set ringan untuk suite.
-5. **Cacat Face yang ditemukan di review sengaja tidak diperbaiki di branch ini.**
+5. **Cacat Face yang ditemukan di review diperbaiki di `main`, bukan di branch Speech.**
    `SPEECH_MODULE_PLAN.md` §B.3 melarang menyentuh `verification.py`, `media.py`,
-   `security.py`, `throttle.py` dan kawan-kawannya di sini. Perbaikannya ada di branch
-   `fix/face-hardening` (dari `main`): batas piksel gambar, band `inconclusive` simetris,
-   batas tunggu slot inference, nama file jahat, key non-ASCII, similarity `0.0`, memori
-   rate limiter. Di branch ini yang dibagi dengan Face hanya `app/core/concurrency.py`,
-   `ServiceBusyError`, dan dukungan header di `AppError` — identik di kedua branch supaya
-   penggabungannya tidak bentrok.
+   `security.py`, `throttle.py` dan kawan-kawannya dari pekerjaan Speech. Perbaikannya
+   dikerjakan di branch `fix/face-hardening` (dari `main`) dan masuk ke sini lewat
+   `git merge main`, bukan lewat commit di branch ini: batas piksel gambar, band
+   `inconclusive` simetris, batas tunggu slot inference, nama file jahat, key non-ASCII,
+   similarity `0.0`, memori rate limiter. Perbaikan Face berikutnya mengikuti jalur yang
+   sama. `app/core/concurrency.py`, `ServiceBusyError`, dan dukungan header di `AppError`
+   dipakai Face dan Speech; isinya identik di kedua sisi.
 6. **`/health` di runtime `speech` melaporkan kontrak Face** (`model: buffalo_l`,
    `model_loaded: false`) — sengaja, `SPEECH_MODULE_PLAN.md` §R.2 butir 9 dan test
    `test_health_keeps_its_contract_on_the_speech_role`. Itu **bukan** sinyal kesiapan

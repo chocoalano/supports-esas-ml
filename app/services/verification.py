@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 from anyio import Semaphore, to_thread
 
+from app.core.concurrency import bounded_slot
 from app.core.config import Settings
 from app.core.errors import NoFaceDetectedError, ReferenceFacesUnusableError
 from app.schemas.liveness import LivenessReport
@@ -129,7 +130,7 @@ class VerificationService:
         include_best_frame: bool = False,
     ) -> VerificationResponse:
         """Run the (CPU-bound) pipeline in a worker thread, bounded by a semaphore."""
-        async with self._limiter:
+        async with self._slot():
             return await to_thread.run_sync(
                 self._run, references, video_path, challenge, include_best_frame
             )
@@ -147,10 +148,14 @@ class VerificationService:
         CPU-bound model, and letting stills bypass the limiter would let them
         starve the clips sharing the process.
         """
-        async with self._limiter:
+        async with self._slot():
             return await to_thread.run_sync(
                 self._run_image, references, capture, include_capture
             )
+
+    def _slot(self):  # noqa: ANN202 - an async context manager
+        """A place at the model, or `ServiceBusyError` if none frees up in time."""
+        return bounded_slot(self._limiter, timeout=self._settings.inference_queue_timeout_seconds)
 
     # -- pipeline -------------------------------------------------------------
 
@@ -307,7 +312,10 @@ class VerificationService:
             )
 
         image = decode_image(
-            capture, max_side=self._settings.image_max_side, label="Capture"
+            capture,
+            max_side=self._settings.image_max_side,
+            max_pixels=self._settings.image_max_pixels,
+            label="Capture",
         )
         faces = self._engine.detect(image)
 
@@ -408,6 +416,19 @@ class VerificationService:
             processing_ms=int((time.perf_counter() - started) * 1000),
         )
 
+    def _too_close_to_call(self, score: float) -> bool:
+        """Within `inconclusive_band` of the threshold, on *either* side of it.
+
+        Checked before a match is declared, not after: asked only of scores that
+        had already failed, the band protected the failing side alone, and a
+        score of 0.381 against a threshold of 0.38 was a `match` - `passed: true`
+        at a confidence of 0.50 - while 0.379 was a question for a person. A band
+        of 0 turns this off.
+        """
+        band = self._settings.inconclusive_band
+
+        return band > 0 and abs(score - self._settings.match_threshold) <= band
+
     def _aggregate_references(self, similarities: np.ndarray) -> float:
         """Mean of the best K reference similarities.
 
@@ -437,11 +458,11 @@ class VerificationService:
         """
         threshold = self._settings.match_threshold
 
+        if self._too_close_to_call(score):
+            return Decision.INCONCLUSIVE
+
         if score >= threshold and matched_references >= self._settings.min_reference_matches:
             return Decision.MATCH
-
-        if abs(score - threshold) <= self._settings.inconclusive_band:
-            return Decision.INCONCLUSIVE
 
         if score >= threshold:
             warnings.append(
@@ -464,7 +485,10 @@ class VerificationService:
         for upload in references:
             label = f"Reference image #{upload.index + 1}"
             image = decode_image(
-                upload.payload, max_side=self._settings.image_max_side, label=label
+                upload.payload,
+                max_side=self._settings.image_max_side,
+                max_pixels=self._settings.image_max_pixels,
+                label=label,
             )
             faces = self._engine.detect(image)
             if not faces:
@@ -593,11 +617,11 @@ class VerificationService:
         warnings: list[str],
     ) -> tuple[VideoReport, float, Decision, float]:
         with_face = [report for report in frame_reports if report.face_detected]
-        similarities = [report.similarity or -1.0 for report in with_face]
+        similarities = [_similarity_of(report) for report in with_face]
         matched = [report for report in with_face if report.matched]
         match_ratio = len(matched) / len(with_face) if with_face else 0.0
 
-        best_frame = max(with_face, key=lambda r: r.similarity or -1.0, default=None)
+        best_frame = max(with_face, key=_similarity_of, default=None)
         score = self._aggregate(similarities)
 
         if len(with_face) < self._settings.min_frames_with_face:
@@ -607,13 +631,13 @@ class VerificationService:
                 f"face (minimum {self._settings.min_frames_with_face}). Ask the user to "
                 "re-record with the face centred and well lit."
             )
+        elif self._too_close_to_call(score):
+            decision = Decision.INCONCLUSIVE
         elif (
             score >= self._settings.match_threshold
             and match_ratio >= self._settings.min_match_ratio
         ):
             decision = Decision.MATCH
-        elif abs(score - self._settings.match_threshold) <= self._settings.inconclusive_band:
-            decision = Decision.INCONCLUSIVE
         elif score >= self._settings.match_threshold:
             decision = Decision.INCONCLUSIVE
             warnings.append(
@@ -682,6 +706,15 @@ class VerificationService:
             return 1.0 - probability
         # Inconclusive: certainty collapses to 0 exactly at the threshold.
         return abs(2.0 * probability - 1.0)
+
+
+def _similarity_of(report: FrameReport) -> float:
+    """The frame's similarity, or the worst possible when it has none.
+
+    `is None`, not `or`: 0.0 is a similarity - falsy, and the score of two faces
+    with nothing in common - and treating it as missing made it -1.0.
+    """
+    return -1.0 if report.similarity is None else report.similarity
 
 
 def to_bbox(face: DetectedFace) -> BoundingBox:

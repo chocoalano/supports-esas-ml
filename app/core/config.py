@@ -187,6 +187,13 @@ class Settings(BaseSettings):
     min_face_pixels: int = 40
     #: Max concurrent inference calls (protects CPU / memory).
     max_concurrent_inferences: int = 2
+    #: How long a request may wait for one of those slots before it is refused with
+    #: a 503 `busy` (and a Retry-After). Without a bound, under a burst - everyone
+    #: clocking in at 08:00 - requests queued until the caller's own timeout gave up
+    #: on them, and were then run anyway, for nobody. Keep it well under that
+    #: timeout (Laravel's is 45s), so a request is refused while its caller is still
+    #: listening. 0 waits for as long as it takes.
+    inference_queue_timeout_seconds: float = Field(default=20.0, ge=0, allow_inf_nan=False)
     #: Load the model at startup instead of on first request.
     warm_up_on_startup: bool = True
     #: Load the 68-point landmark model. Required by the liveness endpoints;
@@ -199,6 +206,13 @@ class Settings(BaseSettings):
     max_image_bytes: int = 8 * 1024 * 1024
     #: Downscale reference photos whose longest side exceeds this before detection.
     image_max_side: int = 1600
+    #: Refuse a photo whose header declares more pixels than this, before it is
+    #: decoded. `image_max_side` shrinks a picture only *after* decoding it, and
+    #: `max_image_bytes` counts the file, not the picture: a 240 KB PNG declared as
+    #: 16000 x 16000 took ~590 MB to decode, and the format allows far more. 100
+    #: megapixels is above any phone or camera photo anyone enrols with. 0 turns
+    #: the check off.
+    image_max_pixels: int = 100_000_000
     allowed_image_types: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["image/jpeg", "image/png", "image/webp", "image/bmp"]
     )

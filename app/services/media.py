@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import re
+import struct
 import tempfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -15,9 +17,15 @@ from app.core.errors import InvalidUploadError, PayloadTooLargeError, Unsupporte
 
 CHUNK_SIZE = 1024 * 1024
 
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+#: What `temp_file` keeps of an upload's own name: a dot and a short run of
+#: letters and digits. `fullmatch`, because `$` also matches before a newline.
+_PLAIN_EXTENSION = re.compile(r"\.[A-Za-z0-9]{1,10}")
+
 IMAGE_MAGIC: tuple[tuple[bytes, str], ...] = (
     (b"\xff\xd8\xff", "image/jpeg"),
-    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (PNG_SIGNATURE, "image/png"),
     (b"BM", "image/bmp"),
     (b"GIF8", "image/gif"),
 )
@@ -50,7 +58,12 @@ async def read_upload(upload: UploadFile, *, max_bytes: int, label: str) -> byte
 @asynccontextmanager
 async def temp_file(upload: UploadFile, *, max_bytes: int, label: str) -> AsyncIterator[Path]:
     """Stream an upload to a temp file that is removed on exit."""
-    suffix = Path(upload.filename or "").suffix or ".bin"
+    suffix = Path(upload.filename or "").suffix
+    if not _PLAIN_EXTENSION.fullmatch(suffix):
+        # The name is the caller's. A suffix that is not a plain extension - 300
+        # characters, a NUL byte, a space - has no business in a path, and the
+        # first two used to raise out of `tempfile` as an unhandled 500.
+        suffix = ".bin"
     # Not a `with` block: the file must outlive the write loop and be handed to
     # OpenCV by path, so cleanup is done in the `finally` below instead.
     handle = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)  # noqa: SIM115
@@ -100,12 +113,134 @@ def looks_like_image(payload: bytes) -> bool:
     return any(payload.startswith(magic) for magic, _ in IMAGE_MAGIC)
 
 
-def decode_image(payload: bytes, *, max_side: int, label: str) -> np.ndarray:
-    """Decode image bytes into a BGR ndarray, downscaled to `max_side`."""
+def image_dimensions(payload: bytes) -> tuple[int, int] | None:
+    """Width and height as the file's header declares them, or None if it cannot be read.
+
+    The header and nothing else: no pixel is decoded and none allocated, which is
+    what lets `decode_image` refuse a picture it would not survive decoding. Only
+    the formats `looks_like_image` accepts are understood.
+    """
+    for read in (_png_size, _jpeg_size, _gif_size, _bmp_size, _webp_size):
+        if (size := read(payload)) is not None:
+            width, height = size
+            return (width, height) if width > 0 and height > 0 else None
+
+    return None
+
+
+def _png_size(payload: bytes) -> tuple[int, int] | None:
+    if payload[:8] != PNG_SIGNATURE or payload[12:16] != b"IHDR" or len(payload) < 24:
+        return None
+
+    return struct.unpack(">II", payload[16:24])
+
+
+def _gif_size(payload: bytes) -> tuple[int, int] | None:
+    if payload[:4] != b"GIF8" or len(payload) < 10:
+        return None
+
+    return struct.unpack("<HH", payload[6:10])
+
+
+def _bmp_size(payload: bytes) -> tuple[int, int] | None:
+    if payload[:2] != b"BM" or len(payload) < 26:
+        return None
+
+    (header_size,) = struct.unpack("<I", payload[14:18])
+    if header_size == 12:  # the old OS/2 header: 16-bit fields
+        return struct.unpack("<HH", payload[18:22])
+
+    # A negative height only says the rows are stored top-down.
+    width, height = struct.unpack("<ii", payload[18:26])
+    return abs(width), abs(height)
+
+
+def _webp_size(payload: bytes) -> tuple[int, int] | None:
+    if payload[:4] != b"RIFF" or payload[8:12] != b"WEBP" or len(payload) < 30:
+        return None
+
+    kind = payload[12:16]
+    if kind == b"VP8 ":  # lossy
+        if payload[23:26] != b"\x9d\x01\x2a":
+            return None
+        width, height = struct.unpack("<HH", payload[26:30])
+        return width & 0x3FFF, height & 0x3FFF
+
+    if kind == b"VP8L":  # lossless: two 14-bit fields, each stored minus one
+        if payload[20] != 0x2F:
+            return None
+        (bits,) = struct.unpack("<I", payload[21:25])
+        return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+
+    if kind == b"VP8X":  # extended: 24-bit canvas size, each stored minus one
+        width = int.from_bytes(payload[24:27], "little") + 1
+        height = int.from_bytes(payload[27:30], "little") + 1
+        return width, height
+
+    return None
+
+
+#: Markers that carry a frame size: SOF0-SOF15, less the three that are not frames.
+_JPEG_NOT_A_FRAME = (0xC4, 0xC8, 0xCC)  # DHT, the JPG extension, DAC
+
+
+def _jpeg_size(payload: bytes) -> tuple[int, int] | None:
+    if payload[:3] != b"\xff\xd8\xff":
+        return None
+
+    # Walked segment by segment, never searched for: a camera's APP1 holds a whole
+    # second JPEG, thumbnail first, and its size marker is not the picture's.
+    position, end = 2, len(payload)
+    while position + 4 <= end:
+        if payload[position] != 0xFF:
+            position += 1  # libjpeg skips stray bytes between segments, so this does
+            continue
+
+        marker = payload[position + 1]
+        if marker == 0xFF:  # a fill byte in front of a marker
+            position += 1
+            continue
+        if marker in (0x00, 0x01) or 0xD0 <= marker <= 0xD8:  # no length follows
+            position += 2
+            continue
+        if marker in (0xD9, 0xDA):  # EOI, SOS: the picture's size had to come first
+            return None
+
+        (length,) = struct.unpack(">H", payload[position + 2 : position + 4])
+        if 0xC0 <= marker <= 0xCF and marker not in _JPEG_NOT_A_FRAME:
+            if position + 9 > end:
+                return None
+            height, width = struct.unpack(">HH", payload[position + 5 : position + 9])
+            return width, height
+
+        position += 2 + length
+
+    return None
+
+
+def decode_image(payload: bytes, *, max_side: int, max_pixels: int, label: str) -> np.ndarray:
+    """Decode image bytes into a BGR ndarray, downscaled to `max_side`.
+
+    `max_pixels` is checked against the header first, so a picture that would take
+    gigabytes to decode is refused without being decoded. 0 turns that off.
+    """
     import cv2
 
     if not looks_like_image(payload):
         raise InvalidUploadError(f"{label} is not a recognisable image file.")
+
+    if max_pixels > 0:
+        size = image_dimensions(payload)
+        if size is None:
+            # Not waved through: a size nobody could read is a size nobody checked.
+            raise InvalidUploadError(f"{label} could not be decoded as an image.")
+
+        width, height = size
+        if width * height > max_pixels:
+            raise PayloadTooLargeError(
+                f"{label} is {width} x {height} pixels; the maximum is {max_pixels} pixels.",
+                details={"width": width, "height": height, "max_pixels": max_pixels},
+            )
 
     buffer = np.frombuffer(payload, dtype=np.uint8)
     image = cv2.imdecode(buffer, cv2.IMREAD_COLOR)

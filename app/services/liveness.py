@@ -28,6 +28,7 @@ from pathlib import Path
 import numpy as np
 from anyio import Semaphore, to_thread
 
+from app.core.concurrency import bounded_slot
 from app.core.config import Settings
 from app.services.challenge import ACTION_CATALOGUE, Challenge
 from app.services.face_engine import DetectedFace, FaceEngine
@@ -351,7 +352,9 @@ class LivenessService:
         self._limiter = limiter or Semaphore(max(1, settings.max_concurrent_inferences))
 
     async def verify(self, challenge: Challenge, video_path: Path) -> LivenessOutcome:
-        async with self._limiter:
+        async with bounded_slot(
+            self._limiter, timeout=self._settings.inference_queue_timeout_seconds
+        ):
             return await to_thread.run_sync(self._run, challenge, video_path)
 
     def _run(self, challenge: Challenge, video_path: Path) -> LivenessOutcome:

@@ -70,7 +70,12 @@ def require_api_key(
     # both are ASCII-only, and an ASGI header is decoded as latin-1 — so a single
     # byte above 127 in the header turned an unrecognised key into a TypeError
     # and a 500. A malformed key is a refusal, not a server fault.
-    candidate = x_api_key.encode("utf-8", errors="ignore")
+    #
+    # Re-encoded as latin-1, which is how it was decoded, so what is compared is
+    # the bytes the client actually sent. Encoding it as UTF-8 here encoded the
+    # header's bytes a second time, and a configured key with a non-ASCII
+    # character - read from the environment as UTF-8 - could never match.
+    candidate = x_api_key.encode("latin-1", errors="replace")
 
     # compare_digest on every candidate, and no early exit on the first
     # mismatch: `==` leaks the length of the shared prefix through timing, which
