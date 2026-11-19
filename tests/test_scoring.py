@@ -47,14 +47,14 @@ def test_aggregate_never_uses_fewer_than_the_minimum(service: VerificationServic
     assert service._aggregate([1.0, 0.5, 0.0, -1.0]) == pytest.approx(0.5)
 
 
-def frame_report(index: int, similarity: float | None) -> FrameReport:
+def frame_report(index: int, similarity: float | None, *, matched: bool = False) -> FrameReport:
     return FrameReport(
         frame_index=index,
         timestamp_seconds=None,
         face_detected=True,
         detection_score=0.9,
         similarity=similarity,
-        matched=False,
+        matched=matched,
         best_reference_index=0,
     )
 
@@ -76,6 +76,58 @@ def test_the_best_frame_is_chosen_by_similarity_zero_included(service: Verificat
     video, _, _, _ = service._decide(clip, reports, [])
 
     assert video.best_frame.frame_index == 1
+
+
+#: Threshold 0.38, band 0.03 - the shipped defaults, so 0.35..0.41 is "too close to call".
+BAND_CASES = [
+    (0.30, Decision.NO_MATCH),
+    (0.34, Decision.NO_MATCH),
+    (0.36, Decision.INCONCLUSIVE),
+    (0.379, Decision.INCONCLUSIVE),
+    (0.381, Decision.INCONCLUSIVE),
+    (0.409, Decision.INCONCLUSIVE),
+    (0.411, Decision.MATCH),
+    (0.60, Decision.MATCH),
+]
+
+
+@pytest.mark.parametrize(("similarity", "expected"), BAND_CASES)
+def test_a_clip_too_close_to_the_threshold_is_inconclusive_on_either_side(
+    service: VerificationService, similarity: float, expected: Decision
+):
+    """README: `inconclusive` when the score is "terlalu dekat threshold (+-0.03)".
+
+    Every frame agrees here, so only the score decides. 0.381 used to be a `match`
+    - `passed: true` at a confidence of 0.50 - while 0.379 was `inconclusive`: the
+    band protected one side of the threshold and not the other.
+    """
+    matched = similarity >= service._settings.frame_match_threshold
+    reports = [frame_report(index, similarity, matched=matched) for index in range(10)]
+    clip = SampledVideo(frames=[], fps=10.0, total_frames=100, duration_seconds=10.0)
+
+    _, _, decision, _ = service._decide(clip, reports, [])
+
+    assert decision is expected
+
+
+@pytest.mark.parametrize(("score", "expected"), BAND_CASES)
+def test_a_photo_too_close_to_the_threshold_is_inconclusive_on_either_side(
+    service: VerificationService, score: float, expected: Decision
+):
+    """The same rule for a still: five of five references agree, so only the score decides."""
+    assert service._decide_image(score, 5, []) is expected
+
+
+def test_a_band_of_zero_turns_inconclusive_off_on_both_sides(service: VerificationService):
+    service._settings.inconclusive_band = 0.0
+    reports = [frame_report(index, 0.381, matched=True) for index in range(10)]
+    clip = SampledVideo(frames=[], fps=10.0, total_frames=100, duration_seconds=10.0)
+
+    _, _, video, _ = service._decide(clip, reports, [])
+
+    assert video is Decision.MATCH
+    assert service._decide_image(0.379, 5, []) is Decision.NO_MATCH
+    assert service._decide_image(0.381, 5, []) is Decision.MATCH
 
 
 def test_confidence_follows_the_decision(service: VerificationService):

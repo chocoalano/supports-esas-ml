@@ -411,6 +411,19 @@ class VerificationService:
             processing_ms=int((time.perf_counter() - started) * 1000),
         )
 
+    def _too_close_to_call(self, score: float) -> bool:
+        """Within `inconclusive_band` of the threshold, on *either* side of it.
+
+        Checked before a match is declared, not after: asked only of scores that
+        had already failed, the band protected the failing side alone, and a
+        score of 0.381 against a threshold of 0.38 was a `match` - `passed: true`
+        at a confidence of 0.50 - while 0.379 was a question for a person. A band
+        of 0 turns this off.
+        """
+        band = self._settings.inconclusive_band
+
+        return band > 0 and abs(score - self._settings.match_threshold) <= band
+
     def _aggregate_references(self, similarities: np.ndarray) -> float:
         """Mean of the best K reference similarities.
 
@@ -440,11 +453,11 @@ class VerificationService:
         """
         threshold = self._settings.match_threshold
 
+        if self._too_close_to_call(score):
+            return Decision.INCONCLUSIVE
+
         if score >= threshold and matched_references >= self._settings.min_reference_matches:
             return Decision.MATCH
-
-        if abs(score - threshold) <= self._settings.inconclusive_band:
-            return Decision.INCONCLUSIVE
 
         if score >= threshold:
             warnings.append(
@@ -613,13 +626,13 @@ class VerificationService:
                 f"face (minimum {self._settings.min_frames_with_face}). Ask the user to "
                 "re-record with the face centred and well lit."
             )
+        elif self._too_close_to_call(score):
+            decision = Decision.INCONCLUSIVE
         elif (
             score >= self._settings.match_threshold
             and match_ratio >= self._settings.min_match_ratio
         ):
             decision = Decision.MATCH
-        elif abs(score - self._settings.match_threshold) <= self._settings.inconclusive_band:
-            decision = Decision.INCONCLUSIVE
         elif score >= self._settings.match_threshold:
             decision = Decision.INCONCLUSIVE
             warnings.append(
