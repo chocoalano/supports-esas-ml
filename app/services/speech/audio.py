@@ -91,6 +91,16 @@ AUDIO_DEMUXERS = frozenset(
 )
 
 
+#: Demuxers whose reported length can be a guess rather than a length.
+#:
+#: An MP3 or a raw AAC stream with no Xing/Info header has none, so FFmpeg
+#: divides the file size by the bit rate of its first frames - and a recording
+#: that changes bit rate, or was cut or joined, is off by a multiple. Metadata
+#: may refuse a file early only where it is a length; for these the decoded
+#: count, which is the authority anyway, decides.
+ESTIMATED_DURATION_DEMUXERS = frozenset({"mp3", "aac"})
+
+
 @dataclass(frozen=True)
 class AudioInfo:
     """What the decoder found. `duration_seconds` is decoded, never declared."""
@@ -218,7 +228,11 @@ def inspect_audio(path: Path, *, max_seconds: float) -> AudioInfo:
             )
 
         declared = _declared_seconds(av, container, stream)
-        if declared is not None and declared > max_seconds:
+        if (
+            declared is not None
+            and declared > max_seconds
+            and container.format.name not in ESTIMATED_DURATION_DEMUXERS
+        ):
             # The cheap refusal: nothing has been decoded yet. Metadata is only
             # ever trusted in this direction - to say no early, never to say
             # yes, because it is sometimes absent and sometimes wrong.

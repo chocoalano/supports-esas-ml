@@ -269,6 +269,32 @@ def test_a_demuxer_outside_the_allow_list_is_refused(tmp_path, monkeypatch):
 # -- layer: length -----------------------------------------------------------------
 
 
+def test_an_mp3_whose_length_is_only_an_estimate_is_measured_by_decoding(tmp_path):
+    """Metadata may say no early only where it is a length, not a guess.
+
+    FFmpeg reports ~200 seconds for this file and the clip is 22. Refusing it at
+    a 60-second cap on that figure turns a valid recording away.
+    """
+    path = tmp_path / "clip"
+    path.write_bytes(audio_samples.mp3_with_estimated_duration())
+
+    info = inspect_audio(path, max_seconds=60)
+
+    assert info.container == "mp3"
+    assert info.duration_seconds == pytest.approx(22.0, abs=0.2)
+
+
+def test_an_estimated_length_still_cannot_get_past_the_cap(tmp_path):
+    """The other half: not trusting the estimate is not trusting the clip."""
+    path = tmp_path / "clip"
+    path.write_bytes(audio_samples.mp3_with_estimated_duration())
+
+    with pytest.raises(AudioTooLongError) as refusal:
+        inspect_audio(path, max_seconds=10)
+
+    assert refusal.value.details["measured"] == "decoded"
+
+
 def test_a_recording_with_no_declared_length_is_measured_by_decoding(speech_client):
     """#8 - MediaRecorder's WebM declares no duration anywhere."""
     response = post_audio(speech_client, audio_samples.recorder_webm(seconds=3.0))

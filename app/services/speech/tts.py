@@ -21,7 +21,6 @@ import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator
-from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -193,10 +192,9 @@ class TextToSpeechService:
         total = 0
 
         try:
-            # `aclosing` so a refusal part-way closes the provider's stream -
-            # and its socket - instead of leaving it to the garbage collector.
-            async with aclosing(self._engine.stream(request)) as chunks:
-                async for chunk in chunks:
+            stream = self._engine.stream(request)
+            try:
+                async for chunk in stream:
                     total += len(chunk)
                     if total > limit:
                         raise TtsOutputTooLargeError(
@@ -204,6 +202,14 @@ class TextToSpeechService:
                             details={"max_bytes": limit},
                         )
                     parts.append(chunk)
+            finally:
+                # Closed here, so a refusal part-way closes the provider's stream -
+                # and its socket - instead of leaving it to the garbage collector.
+                # Only if there is something to close: the Protocol promises an
+                # `AsyncIterator`, and a plain one has no `aclose` (an async
+                # generator, which every provider here is, does).
+                if (close := getattr(stream, "aclose", None)) is not None:
+                    await close()
         except AppError:
             raise
         except (TimeoutError, asyncio.TimeoutError) as exc:
@@ -213,7 +219,12 @@ class TextToSpeechService:
         except Exception as exc:
             # The provider's exception stays in the log. Its class name would be
             # an invitation to branch on the provider, which callers must not.
-            logger.warning("TTS provider %s failed: %r", self._engine.name, exc)
+            # What it says, minus the voice: providers quote the identifier they
+            # rejected, and that identifier is the one thing never logged.
+            said = repr(exc)
+            if request.voice:
+                said = said.replace(request.voice, "<provider voice>")
+            logger.warning("TTS provider %s failed: %s", self._engine.name, said)
             raise SpeechProviderError(
                 "The speech provider failed to synthesise the audio."
             ) from exc

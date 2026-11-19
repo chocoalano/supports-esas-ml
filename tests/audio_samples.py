@@ -82,6 +82,42 @@ def recorder_webm(seconds: float = 2.0) -> bytes:
     return encode("webm", "libopus", seconds=seconds, live=True)
 
 
+@lru_cache
+def mp3_with_estimated_duration() -> bytes:
+    """22 seconds of MP3 that FFmpeg believes is ~200: two encodings joined, no Xing tag.
+
+    Without a Xing/Info header an MP3 has no length, so FFmpeg divides the file
+    size by the bit rate of the first frames. Two seconds at 32 kbps followed by
+    twenty at 320 kbps - what a recording stitched together from different
+    encodings looks like - makes that division wrong by a factor of nine.
+    """
+
+    def encode_part(seconds: float, bit_rate: int) -> bytes:
+        buffer = io.BytesIO()
+        options = {"write_xing": "0", "id3v2_version": "0"}
+        rng = np.random.default_rng(1)
+
+        with av.open(buffer, "w", format="mp3", container_options=options) as output:
+            stream = output.add_stream("libmp3lame", rate=44100)
+            stream.layout = "mono"
+            stream.bit_rate = bit_rate
+            for _ in range(int(seconds * 44100 / 1152)):
+                frame = av.AudioFrame.from_ndarray(
+                    rng.uniform(-0.3, 0.3, (1, 1152)).astype("float32"),
+                    format="fltp",
+                    layout="mono",
+                )
+                frame.sample_rate = 44100
+                for packet in stream.encode(frame):
+                    output.mux(packet)
+            for packet in stream.encode(None):
+                output.mux(packet)
+
+        return buffer.getvalue()
+
+    return encode_part(2, 32_000) + encode_part(20, 320_000)
+
+
 def webm_with_undecodable_codec(seconds: float = 1.0) -> bytes:
     """A WebM whose audio track names a codec FFmpeg has no decoder for.
 

@@ -224,6 +224,62 @@ def test_a_provider_failing_before_any_audio_is_a_502(configured):
     assert "ConnectionError" not in response.text
 
 
+def test_a_provider_voice_never_reaches_the_log_even_inside_the_providers_own_words(
+    configured, caplog
+):
+    """The log keeps what the provider said - but not the identifier it said it about.
+
+    Providers like to quote the voice they rejected, and the provider's voice
+    identifier is the one thing that must not leave this service.
+    """
+    rejected = FakeTtsEngine(error=ValueError("Invalid voice 'id-ID-ArdiNeural'."), fail_at=0)
+
+    with (
+        caplog.at_level("WARNING", logger="app.services.speech.tts"),
+        configured(rejected) as client,
+    ):
+        response = client.post(SYNTHESIZE, json={"text": "halo"})
+
+    assert response.status_code == 502
+    assert rejected.requests[0].voice == "id-ID-ArdiNeural"  # it really was the voice in use
+    assert "Invalid voice" in caplog.text
+    assert "id-ID-ArdiNeural" not in caplog.text
+
+
+class PlainStreamEngine:
+    """A provider whose stream is an `AsyncIterator` and nothing more - what the Protocol allows."""
+
+    name = "plain"
+
+    def stream(self, request):
+        class Chunks:
+            sent = False
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if Chunks.sent:
+                    raise StopAsyncIteration
+                Chunks.sent = True
+                return MP3_FRAME
+
+        return Chunks()
+
+
+def test_a_provider_stream_without_aclose_is_served(speech_settings, stt_engine):
+    """The Protocol promises `AsyncIterator`, which has no `aclose`.
+
+    Insisting on one turned a provider that kept that promise into a 502
+    `speech_provider_failed` - a contract mismatch reported as an outage.
+    """
+    with make_speech_client(speech_settings, stt_engine, PlainStreamEngine()) as client:
+        response = client.post(SYNTHESIZE, json={"text": "halo"})
+
+    assert response.status_code == 200, response.text
+    assert response.content == MP3_FRAME
+
+
 def test_a_provider_failing_half_way_is_a_502_not_a_partial_200(configured):
     engine = FakeTtsEngine([MP3_FRAME] * 5, error=ConnectionError("dropped"), fail_at=3)
 
