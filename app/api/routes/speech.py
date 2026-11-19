@@ -9,10 +9,11 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Form, Response
+from fastapi import APIRouter, Form, Request, Response
 
 from app.api.deps import GuardDep, SettingsDep, SttServiceDep, TtsEnabledDep, TtsServiceDep
 from app.core.config import PROSODY_RANGE
+from app.core.disconnect import until_disconnect
 from app.schemas.speech import (
     PercentRange,
     SpeechCapabilitiesResponse,
@@ -56,6 +57,7 @@ _GUARDED = {
     },
 )
 async def transcribe(
+    request: Request,
     caller: GuardDep,
     service: SttServiceDep,
     form: Annotated[TranscribeForm, Form()],
@@ -64,7 +66,11 @@ async def transcribe(
 
     Measured and logged by the service, one event per request whatever its outcome.
     """
-    result = await service.transcribe_upload(form.audio, language=form.language, caller=caller)
+    result = await until_disconnect(
+        request,
+        lambda: service.transcribe_upload(form.audio, language=form.language, caller=caller),
+        what="speech.transcribe",
+    )
     transcript = result.transcript
 
     return TranscriptionResponse(
@@ -99,17 +105,22 @@ async def transcribe(
     },
 )
 async def synthesize(
+    request: Request,
     caller: GuardDep,
     service: TtsServiceDep,
     payload: SynthesizeRequest,
 ) -> Response:
     """The whole MP3 is in hand before the 200 is sent: a failure is always a JSON error."""
-    result = await service.synthesize(
-        text=payload.text,
-        voice=payload.voice,
-        rate=payload.rate,
-        volume=payload.volume,
-        caller=caller,
+    result = await until_disconnect(
+        request,
+        lambda: service.synthesize(
+            text=payload.text,
+            voice=payload.voice,
+            rate=payload.rate,
+            volume=payload.volume,
+            caller=caller,
+        ),
+        what="speech.synthesize",
     )
 
     return Response(

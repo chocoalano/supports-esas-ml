@@ -20,6 +20,7 @@ from fastapi import UploadFile
 
 from app.core.concurrency import bounded_slot
 from app.core.config import LANGUAGE_CODE, Settings
+from app.core.disconnect import check_abandoned
 from app.core.errors import (
     AppError,
     InvalidSpeechRequestError,
@@ -168,6 +169,9 @@ class SpeechToTextService:
                 )
                 event.validate_ms = _ms_since(step)
                 event.container, event.audio_seconds = audio.container, audio.duration_seconds
+                # The model call is the expensive half and cannot be interrupted once it
+                # starts, so this is where a client that left during validation is noticed.
+                check_abandoned()
                 step = time.perf_counter()
                 transcript = await to_thread.run_sync(self._engine.transcribe, path, options)
                 event.transcribe_ms = _ms_since(step)

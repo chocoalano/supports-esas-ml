@@ -28,6 +28,7 @@ from anyio import Semaphore, fail_after
 
 from app.core.concurrency import bounded_slot
 from app.core.config import PROSODY_RANGE, Settings, VoiceAlias, parse_prosody_percent
+from app.core.disconnect import check_abandoned
 from app.core.errors import (
     AppError,
     InvalidSpeechRequestError,
@@ -204,6 +205,11 @@ class TextToSpeechService:
             stream = self._engine.stream(request)
             try:
                 async for chunk in stream:
+                    # Between two chunks: a safe place to stop for a client that has
+                    # gone. Raised here, in our frame, the `finally` below closes the
+                    # stream while nothing is cancelled, so the provider's own cleanup -
+                    # closing a socket - runs to the end.
+                    check_abandoned()
                     total += len(chunk)
                     if total > limit:
                         raise TtsOutputTooLargeError(
