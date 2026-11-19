@@ -963,7 +963,7 @@ Suite memakai engine palsu, jadi tidak perlu mengunduh model:
 
 ```bash
 make install-test    # atau: pip install -r requirements-test.txt
-make test            # 505 test: 191 Face/Liveness, 314 Speech
+make test            # 532 test: 206 Face/Liveness, 326 Speech
 make lint
 ```
 
