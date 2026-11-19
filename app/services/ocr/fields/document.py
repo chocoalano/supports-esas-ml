@@ -1,0 +1,518 @@
+"""What a page looks like to the matcher: segments, visual rows, labels - and where evidence is.
+
+The OCR layer gives lines of words with boxes. That is enough to rebuild what a person sees:
+a line is cut into *segments* where there is a column gap (not at an ordinary space), segments
+that sit at the same height are one visual *row* even when the engine reported them as
+separate lines, and a *label* is a short phrase ending in a colon (or followed by a value in
+its own column) with the value to its right or under it.
+
+Evidence is a `Ref`: page, line, and a character range of that line's text. It is the only
+way a value is allowed to point at the document, and `DocumentModel.text_of` is the one place
+that turns it back into text, so a reference to something that is not there reads as `None`.
+"""
+
+from __future__ import annotations
+
+import re
+import statistics
+from dataclasses import dataclass, field
+
+from app.services.ocr.types import Box, Page
+
+#: A gap wider than this many character widths is a column break, not a space.
+COLUMN_GAP_CHARS = 2.5
+MAX_LABEL_WORDS = 6
+MAX_LABEL_CHARS = 60
+#: A bare phrase longer than this is a sentence, not a label other labels must beat.
+MAX_BARE_RIVAL_WORDS = 4
+#: A line shows the page's tilt if it has this many words across this much of the width;
+#: this many such lines are needed; less than SLOPE_NOISE is a straight page; SLOPE_MAX is the
+#: steepest believed (a tilt past it is not a page scanned crooked).
+SLOPE_MIN_WORDS = 3
+SLOPE_MIN_SPAN = 0.25
+SLOPE_MIN_LINES = 2
+SLOPE_NOISE = 0.004
+SLOPE_MAX = 0.1
+_MARKS = "[:：=]"
+_ROW_OVERLAP = 0.5
+#: A value under a label may be this many row pitches away, no more.
+BELOW_PITCHES = 2.5
+_HAS_LETTER = re.compile(r"[^\W\d_]")
+
+
+@dataclass(frozen=True)
+class Ref:
+    page: int
+    line: int
+    start: int
+    end: int
+
+
+@dataclass
+class DocWord:
+    text: str
+    box: Box | None
+    confidence: float | None
+    start: int
+    end: int
+
+
+@dataclass
+class Segment:
+    page: int
+    line: int
+    index: int
+    words: list[DocWord]
+    start: int
+    end: int
+    text: str
+    box: Box | None
+    row: int = -1
+
+    @property
+    def ref(self) -> Ref:
+        return Ref(self.page, self.line, self.start, self.end)
+
+
+@dataclass
+class DocLine:
+    page: int
+    index: int
+    text: str
+    box: Box | None
+    words: list[DocWord]
+    segments: list[Segment] = field(default_factory=list)
+    confidence: float | None = None
+
+
+@dataclass
+class Row:
+    page: int
+    index: int
+    segments: list[Segment]
+    top: float
+    bottom: float
+
+    @property
+    def center(self) -> float:
+        return (self.top + self.bottom) / 2
+
+
+@dataclass
+class Label:
+    text: str
+    segment: Segment
+    #: The value written after the mark in the same segment, or None when there is none.
+    inline: Ref | None
+    kind: str  # "colon" | "colon_only" | "bare"
+
+
+class DocumentModel:
+    def __init__(self, lines: list[DocLine], methods: dict[int, str]) -> None:
+        self.lines = lines
+        self._methods = methods
+        self._by_page: dict[int, list[DocLine]] = {}
+        for line in lines:
+            self._by_page.setdefault(line.page, []).append(line)
+        self._rows: dict[int, list[Row]] = {}
+        self._pitch: dict[int, float] = {}
+        self._slopes: dict[int, float] = {}
+
+    # -- construction --------------------------------------------------------------------------
+
+    @staticmethod
+    def from_pages(pages: list[Page]) -> DocumentModel:
+        lines: list[DocLine] = []
+        for page in pages:
+            for line in page.lines:
+                words, cursor = [], 0
+                for word in line.words:
+                    words.append(
+                        DocWord(
+                            word.text, word.box, word.confidence, cursor, cursor + len(word.text)
+                        )
+                    )
+                    cursor += len(word.text) + 1
+                doc_line = DocLine(
+                    page=page.page,
+                    index=line.index,
+                    text=" ".join(w.text for w in words) if words else line.text,
+                    box=line.box,
+                    words=words,
+                    confidence=line.confidence,
+                )
+                doc_line.segments = _segments(doc_line)
+                lines.append(doc_line)
+
+        return DocumentModel(lines, {page.page: page.method for page in pages})
+
+    @staticmethod
+    def from_extraction(extraction) -> DocumentModel:  # noqa: ANN001
+        return DocumentModel.from_pages(extraction.pages)
+
+    # -- the page ------------------------------------------------------------------------------
+
+    def character_count(self) -> int:
+        return sum(len(line.text) for line in self.lines)
+
+    def page_numbers(self) -> list[int]:
+        return sorted(self._by_page)
+
+    def method(self, page: int) -> str:
+        return self._methods.get(page, "ocr")
+
+    def line(self, page: int, index: int) -> DocLine | None:
+        for candidate in self._by_page.get(page, ()):
+            if candidate.index == index:
+                return candidate
+
+        return None
+
+    def rows(self, page: int) -> list[Row]:
+        if page not in self._rows:
+            self._rows[page] = self._build_rows(page)
+
+        return self._rows[page]
+
+    def pitch(self, page: int) -> float:
+        self.rows(page)
+
+        return self._pitch.get(page, 0.03)
+
+    def slope(self, page: int) -> float:
+        """How far the page's text rises or falls per unit of page width, from its lines.
+
+        A scan fed in crooked puts the right end of every line lower than the left. The median
+        over the lines that run far enough to show it is the page's tilt; one odd line (a stamp,
+        a skewed insert) does not decide it, and a page that is straight, within what fonts
+        and boxes account for, is exactly zero - so a straight page is not touched at all.
+        """
+        if page not in self._slopes:
+            found: list[float] = []
+            for line in self._by_page.get(page, ()):
+                points = [
+                    (w.box.x + w.box.width / 2, w.box.y + w.box.height / 2)
+                    for w in line.words
+                    if w.box is not None
+                ]
+                if len(points) < SLOPE_MIN_WORDS:
+                    continue
+                xs, ys = [p[0] for p in points], [p[1] for p in points]
+                span = max(xs) - min(xs)
+                if span < SLOPE_MIN_SPAN:
+                    continue
+                mean_x, mean_y = sum(xs) / len(xs), sum(ys) / len(ys)
+                variance = sum((x - mean_x) ** 2 for x in xs)
+                covariance = sum((x - mean_x) * (y - mean_y) for x, y in points)
+                found.append(covariance / variance)
+
+            median = statistics.median(found) if len(found) >= SLOPE_MIN_LINES else 0.0
+            self._slopes[page] = (
+                0.0 if abs(median) < SLOPE_NOISE else max(-SLOPE_MAX, min(SLOPE_MAX, median))
+            )
+
+        return self._slopes[page]
+
+    def _build_rows(self, page: int) -> list[Row]:
+        tilt = self.slope(page)
+
+        def level(segment: Segment) -> tuple[float, float]:
+            """Top and bottom of the segment as if the page were straight."""
+            lift = tilt * (segment.box.x + segment.box.width / 2 - 0.5)
+
+            return segment.box.y - lift, segment.box.y + segment.box.height - lift
+
+        segments = [
+            s for line in self._by_page.get(page, ()) for s in line.segments if s.box is not None
+        ]
+        segments.sort(key=lambda s: (sum(level(s)) / 2, s.box.x))
+
+        rows: list[Row] = []
+        for segment in segments:
+            top, bottom = level(segment)
+            if rows:
+                row = rows[-1]
+                overlap = min(bottom, row.bottom) - max(top, row.top)
+                if overlap >= _ROW_OVERLAP * min(bottom - top, row.bottom - row.top):
+                    row.segments.append(segment)
+                    row.top, row.bottom = min(row.top, top), max(row.bottom, bottom)
+                    continue
+            rows.append(Row(page, len(rows), [segment], top, bottom))
+
+        for row in rows:
+            row.segments.sort(key=lambda s: s.box.x)
+            for segment in row.segments:
+                segment.row = row.index
+
+        gaps = [b.center - a.center for a, b in zip(rows, rows[1:], strict=False)]
+        if gaps:
+            self._pitch[page] = statistics.median(gaps)
+
+        return rows
+
+    # -- evidence ------------------------------------------------------------------------------
+
+    def text_of(self, ref: Ref) -> str | None:
+        line = self.line(ref.page, ref.line)
+        if line is None or not 0 <= ref.start < ref.end <= len(line.text):
+            return None
+
+        return line.text[ref.start : ref.end]
+
+    def box_of(self, ref: Ref) -> Box | None:
+        line = self.line(ref.page, ref.line)
+        if line is None or self.text_of(ref) is None:
+            return None
+
+        merged: Box | None = None
+        for word in line.words:
+            if word.box is not None and word.start < ref.end and word.end > ref.start:
+                merged = word.box if merged is None else merged.union(word.box)
+
+        return merged
+
+    def confidence_of(self, ref: Ref) -> float | None:
+        """The engine's mean word figure over the words the span touches; None for native text."""
+        line = self.line(ref.page, ref.line)
+        if line is None:
+            return None
+        figures = [
+            w.confidence
+            for w in line.words
+            if w.confidence is not None and w.start < ref.end and w.end > ref.start
+        ]
+
+        return round(sum(figures) / len(figures), 4) if figures else None
+
+    # -- labels --------------------------------------------------------------------------------
+
+    def labels(self, *, include_bare: bool = False) -> list[Label]:
+        found: list[Label] = []
+        for line in self.lines:
+            for segment in line.segments:
+                label = _label_of(segment)
+                if label is not None:
+                    found.append(label)
+                elif include_bare and _plausible_label(segment.text):
+                    found.append(Label(segment.text.strip(), segment, None, "bare"))
+
+        return found
+
+    def stands_as_label(self, label: Label) -> bool:
+        """Does this label really label something - a thing that a sentence or a value is not?
+
+        An explicit `Label:` does. A bare phrase does if it is short, has no digits, starts its
+        row (a value has its label to its left) and has a value beside it or under it.
+        """
+        if label.kind != "bare":
+            return True
+
+        segment = label.segment
+        if len(label.text.split()) > MAX_BARE_RIVAL_WORDS or any(c.isdigit() for c in label.text):
+            return False
+        rows = self.rows(segment.page)
+        if segment.row < 0 or rows[segment.row].segments[0] is not segment:
+            return False
+
+        return bool(self.values_right(label) or self.values_below(label))
+
+    def labels_in(self, segment: Segment) -> Label | None:
+        """The colon label this segment is, if it is one."""
+        return _label_of(segment)
+
+    def segment_at(self, ref: Ref) -> Segment | None:
+        line = self.line(ref.page, ref.line)
+        if line is None:
+            return None
+        for segment in line.segments:
+            if segment.start <= ref.start < segment.end:
+                return segment
+
+        return None
+
+    def min_confidence_of(self, ref: Ref) -> float | None:
+        line = self.line(ref.page, ref.line)
+        if line is None:
+            return None
+        figures = [
+            w.confidence
+            for w in line.words
+            if w.confidence is not None and w.start < ref.end and w.end > ref.start
+        ]
+
+        return min(figures) if figures else None
+
+    def continuation_after(self, ref: Ref, is_label, max_lines: int = 3) -> list[Ref]:  # noqa: ANN001
+        """Lines that wrap a value: directly below it, starting in its column, with nothing to
+        their left (a row with a label at the left is the next field, not a wrapped line)."""
+        segment, box = self.segment_at(ref), self.box_of(ref)
+        if segment is None or segment.row < 0 or box is None:
+            return []
+
+        rows, pitch = self.rows(segment.page), self.pitch(segment.page)
+        out: list[Ref] = []
+        current, last = segment.row, rows[segment.row].center
+        for _ in range(max_lines):
+            if current + 1 >= len(rows):
+                break
+            row = rows[current + 1]
+            first = row.segments[0]
+            if row.center - last > 1.8 * pitch or abs(first.box.x - box.x) > 0.03:
+                break
+            if _label_of(first) is not None or is_label(first.text):
+                break
+            out.append(first.ref)
+            current, last = current + 1, row.center
+
+        return out
+
+    def headings_above(self, label: Label, max_rows: int = 15) -> list[str]:
+        """Short phrases above the label, in its column, nearest first - candidate section titles.
+
+        Nothing here decides that one *is* a heading: the caller keeps only those that name a
+        section the schema asked about, which is what separates `SUPPLIER` from a stray word.
+        """
+        segment = label.segment
+        rows = self.rows(segment.page)
+        if segment.row < 0 or segment.box is None:
+            return []
+
+        x0, x1 = segment.box.x, segment.box.x + segment.box.width
+        found: list[str] = []
+        for index in range(segment.row - 1, max(-1, segment.row - 1 - max_rows), -1):
+            for other in rows[index].segments:
+                o0, o1 = other.box.x, other.box.x + other.box.width
+                in_column = min(x1, o1) - max(x0, o0) > 0 or abs(o0 - x0) <= 0.06
+                if in_column and _plausible_label(other.text):
+                    found.append(other.text.strip(" :：="))
+
+        return found
+
+    def values_right(self, label: Label) -> list[Ref]:
+        """The segments to the right of the label in its row, up to the next label."""
+        segment = label.segment
+        if segment.row < 0:
+            self.rows(segment.page)
+        row = self.rows(segment.page)[segment.row] if segment.row >= 0 else None
+        if row is None:
+            return []
+
+        out: list[Ref] = []
+        for other in row.segments:
+            if other.box.x <= segment.box.x or other is segment:
+                continue
+            if re.fullmatch(r"\s*[:：=]\s*", other.text):
+                continue
+            if _label_of(other) is not None:
+                break  # the next label starts its own value
+            out.append(other.ref)
+
+        return out
+
+    def values_below(self, label: Label) -> list[Ref]:
+        """Segments in the next row that sit under the label."""
+        segment = label.segment
+        rows = self.rows(segment.page)
+        if segment.row < 0 or segment.row + 1 >= len(rows):
+            return []
+
+        here, below = rows[segment.row], rows[segment.row + 1]
+        if below.center - here.center > BELOW_PITCHES * self.pitch(segment.page):
+            return []
+
+        x0, x1 = segment.box.x, segment.box.x + segment.box.width
+        out: list[Ref] = []
+        for other in below.segments:
+            o0, o1 = other.box.x, other.box.x + other.box.width
+            overlap = min(x1, o1) - max(x0, o0)
+            narrower = min(x1 - x0, o1 - o0)
+            if overlap >= 0.3 * narrower or abs(o0 - x0) <= 0.03:
+                out.append(other.ref)
+
+        return out
+
+
+# --- building blocks -------------------------------------------------------------------------
+
+
+def _segments(line: DocLine) -> list[Segment]:
+    words = line.words
+    if not words:
+        return []
+
+    boxed = [w for w in words if w.box is not None and w.text]
+    if len(boxed) != len(words):
+        return [_segment(line, 0, words)]
+
+    widths = [w.box.width / len(w.text) for w in words if len(w.text) > 0]
+    char_width = statistics.median(widths) if widths else 0.01
+    limit = COLUMN_GAP_CHARS * char_width
+
+    groups: list[list[DocWord]] = [[words[0]]]
+    for previous, current in zip(words, words[1:], strict=False):
+        gap = current.box.x - (previous.box.x + previous.box.width)
+        if gap > limit:
+            groups.append([current])
+        else:
+            groups[-1].append(current)
+
+    return [_segment(line, position, group) for position, group in enumerate(groups)]
+
+
+def _segment(line: DocLine, position: int, words: list[DocWord]) -> Segment:
+    box: Box | None = None
+    for word in words:
+        if word.box is not None:
+            box = word.box if box is None else box.union(word.box)
+
+    return Segment(
+        page=line.page,
+        line=line.index,
+        index=position,
+        words=words,
+        start=words[0].start,
+        end=words[-1].end,
+        text=line.text[words[0].start : words[-1].end],
+        box=box,
+    )
+
+
+def _plausible_label(text: str) -> bool:
+    text = text.strip()
+    words = text.split()
+
+    return (
+        0 < len(words) <= MAX_LABEL_WORDS
+        and len(text) <= MAX_LABEL_CHARS
+        and bool(_HAS_LETTER.search(text))
+    )
+
+
+def _label_of(segment: Segment) -> Label | None:
+    """`Label: value`, `Label :` - or None. A colon between two digits is a time, not a mark."""
+    text = segment.text
+    for found in re.finditer(_MARKS, text):
+        at = found.start()
+        if 0 < at < len(text) - 1 and text[at - 1].isdigit() and text[at + 1].isdigit():
+            continue
+
+        left = text[:at].strip()
+        if not _plausible_label(left):
+            return None
+
+        rest = text[at + 1 :]
+        value = rest.strip()
+        if not value:
+            return Label(left, segment, None, "colon_only")
+
+        offset = at + 1 + (len(rest) - len(rest.lstrip()))
+        inline = Ref(
+            segment.page,
+            segment.line,
+            segment.start + offset,
+            segment.start + at + 1 + len(rest.rstrip()),
+        )
+
+        return Label(left, segment, inline, "colon")
+
+    return None

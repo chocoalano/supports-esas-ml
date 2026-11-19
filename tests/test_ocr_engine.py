@@ -424,3 +424,21 @@ def test_the_language_list_is_asked_for_once_not_on_every_request(fake, tmp_path
         engine.installed_languages()
 
     assert len([c for c in fake.calls() if "--list-langs" in c["argv"]]) == 1
+
+
+def test_a_single_line_can_be_asked_for_with_its_own_segmentation_mode(fake, tmp_path):
+    fake.mode("tsv", SAMPLE_TSV)
+
+    engine_for(fake, tmp_path).recognize(PICTURE, ("eng",), Deadline(10), psm=7)
+
+    (call,) = fake.calls()
+    assert call["argv"][call["argv"].index("--psm") + 1] == "7"
+
+
+@pytest.mark.parametrize("hostile", [99, 0, -1, "7; rm -rf /", "3 -c debug_file=/etc/x", None])
+def test_only_the_known_segmentation_modes_are_ever_passed_to_the_child(fake, tmp_path, hostile):
+    fake.mode("tsv", SAMPLE_TSV)
+
+    with pytest.raises(OcrEngineFailedError):
+        engine_for(fake, tmp_path).recognize(PICTURE, ("eng",), Deadline(10), psm=hostile)
+    assert fake.calls() == []

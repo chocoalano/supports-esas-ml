@@ -30,3 +30,5 @@ av>=17.1,<18
 pypdfium2>=5.0,<6
 # Decode PNG (palet, 16-bit, alpha). >=10.1: font bawaan yang bisa diberi ukuran dipakai tes.
 Pillow>=10.1,<13
+# Model embedding lokal untuk /ocr/extract-fields (opsional; ONNX Runtime sudah ada di atas).
+tokenizers>=0.15,<1

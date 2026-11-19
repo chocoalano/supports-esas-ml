@@ -25,7 +25,12 @@ from tests.speech_stubs import block_imports
 from tests.test_ocr_engine import FAKE
 from tests.test_speech_isolation import role_client, run_python
 
-OCR = {"/api/v1/ocr/extract", "/api/v1/ocr/ready"}
+OCR = {
+    "/api/v1/ocr/extract",
+    "/api/v1/ocr/ready",
+    "/api/v1/ocr/extract-fields",
+    "/api/v1/ocr/extract-fields/capabilities",
+}
 FACE = {
     "/api/v1/face/verify",
     "/api/v1/face/verify-image",
@@ -147,8 +152,38 @@ def test_an_ocr_runtime_reads_a_pdf_without_loading_any_face_or_speech_library(t
         "face": 404,
         "method": "native",
         "loaded": [],  # no Face model, no Speech model, no audio decoder
-        "pdf_reader": True,  # and OCR did load what it needs
+        # PDFium is in the worker, not in this process: a parser bug reaches the child only
+        "pdf_reader": False,
     }
+
+
+def test_with_isolation_off_the_pdf_reader_is_loaded_in_the_service_process_itself(tmp_path):
+    binary = stand_in_binary(tmp_path)
+    document = tmp_path / "doc.pdf"
+    document.write_bytes(samples.digital_pdf(["Nomor: INV/2026/001", "Total Rp 1.250.000,00"]))
+
+    result = run_python(
+        f"""
+        import json, sys
+        from fastapi.testclient import TestClient
+        from app.main import app
+
+        with TestClient(app, headers={{"X-API-Key": "suite-key"}}) as client:
+            with open({str(document)!r}, "rb") as handle:
+                answer = client.post("/api/v1/ocr/extract", files={{"file": ("a.pdf", handle)}})
+        loaded = "pypdfium2" in sys.modules
+        print(json.dumps({{"status": answer.status_code, "pdf_reader": loaded}}))
+        """,
+        tmp_path,
+        FSA_RUNTIME_ROLE="ocr",
+        FSA_OCR_ENABLED="true",
+        FSA_OCR_TESSERACT_BINARY=str(binary),
+        FSA_OCR_TEMP_DIR=str(tmp_path),
+        FSA_OCR_PDF_ISOLATION="off",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip().splitlines()[-1]) == {"status": 200, "pdf_reader": True}
 
 
 @pytest.mark.parametrize("role", ["face", "speech"])
@@ -211,6 +246,8 @@ def test_a_runtime_boots_and_serves_when_the_ocr_libraries_are_not_installed_at_
 def test_without_the_pdf_reader_a_pdf_is_a_503_that_says_so_and_a_png_is_still_read(
     monkeypatch, ocr_settings
 ):
+    # the reader that runs inside this process: blocking its import is what this simulates
+    ocr_settings = ocr_settings.model_copy(update={"ocr_pdf_isolation": "off"})
     block_imports(monkeypatch, "pypdfium2")
     engine = FakeOcrEngine()
     page = samples.png(samples.render_text(["Faktur INV/2026/001"]))

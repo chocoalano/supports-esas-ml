@@ -256,3 +256,47 @@ def map_back(words, inverse: np.ndarray, width: int, height: int):  # noqa: ANN0
         )
 
     return mapped
+
+
+# --- a piece of the page, for reading it again ---------------------------------------------------
+
+#: Margin around a box: half a line above and below, a little to each side.
+REREAD_PAD_X = 0.005
+REREAD_PAD_Y = 0.5
+REREAD_BORDER = 12
+
+
+def crop_for_reread(
+    gray: np.ndarray,
+    box,
+    scale: float,
+    *,
+    border: int = REREAD_BORDER,  # noqa: ANN001
+) -> np.ndarray | None:
+    """The boxed region of an upright page, with a margin, enlarged and set in a paper frame.
+
+    Reading one value alone, larger and with room around it, is a different question to the
+    engine than reading the page it was on - which is what makes a second reading worth
+    having. `None` when the box holds no pixels.
+    """
+    import cv2
+
+    height, width = gray.shape
+    pad_y = box.height * REREAD_PAD_Y
+    x0 = max(0, round((box.x - REREAD_PAD_X) * width))
+    x1 = min(width, round((box.x + box.width + REREAD_PAD_X) * width))
+    y0 = max(0, round((box.y - pad_y) * height))
+    y1 = min(height, round((box.y + box.height + pad_y) * height))
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        return None
+
+    piece = np.ascontiguousarray(gray[y0:y1, x0:x1])
+    enlarged = cv2.resize(
+        piece,
+        (round(piece.shape[1] * scale), round(piece.shape[0] * scale)),
+        interpolation=cv2.INTER_CUBIC,
+    )
+
+    return cv2.copyMakeBorder(
+        enlarged, border, border, border, border, cv2.BORDER_CONSTANT, value=255
+    )

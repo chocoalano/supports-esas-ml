@@ -59,7 +59,7 @@ class SlowEngine(FakeOcrEngine):
         self.started = 0
         self._lock = threading.Lock()
 
-    def recognize(self, image, languages, deadline):
+    def recognize(self, image, languages, deadline, *, psm=3):
         deadline.checkpoint()
         with self._lock:
             self.active += 1

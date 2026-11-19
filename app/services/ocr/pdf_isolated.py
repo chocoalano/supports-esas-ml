@@ -1,0 +1,273 @@
+"""`PdfFile`'s interface, answered by a worker process.
+
+One worker per open document. The parent writes a question and waits for the answer in short
+slices, so that it notices - between any two of them - that the time is up or that the client
+has gone, and then it does not ask nicely: it kills the worker's whole process group and
+reaps it. A worker that dies, answers in something that is not the protocol, or claims a
+frame bigger than the limit is not believed: the document is reported as one that could not
+be read (422), the worker is gone, and the service carries on.
+
+This contains a crash or a hang. It does not make PDFium safe, and the worker still runs as the
+same user: on Linux put it under the unit's own sandboxing (see deploy/systemd).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import os
+import selectors
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+import app
+from app.core.config import Settings
+from app.core.disconnect import check_abandoned
+from app.core.errors import (
+    DocumentDecodeError,
+    OcrEngineUnavailableError,
+    PdfPasswordProtectedError,
+    ProcessingTimeoutError,
+)
+from app.services.ocr import pdf_wire
+from app.services.ocr.lifecycle import Deadline
+from app.services.ocr.pdf import NativePage, PageInfo
+from app.services.ocr.types import Box
+
+logger = logging.getLogger(__name__)
+
+HEADER_LIMIT = 1024 * 1024
+SLICE_SECONDS = 0.1
+#: A worker asked to stop by closing its input gets this long before it is not asked again.
+CLOSE_GRACE_SECONDS = 1.0
+DEFAULT_COMMAND = [sys.executable, "-m", "app.services.ocr.pdf_worker"]
+
+
+class IsolatedPdfFile:
+    def __init__(self, path: Path, *, settings: Settings, deadline: Deadline) -> None:
+        self._path = Path(path)
+        self._settings = settings
+        self._deadline = deadline
+        self._buffer = bytearray()
+        self._process: subprocess.Popen | None = None
+        self.page_count = 0
+        self._max_frame = settings.ocr_pdf_max_frame_mb * 1024 * 1024
+        self._spawn()
+        try:
+            self.page_count = int(self._call("open", path=str(path))["pages"])
+        except BaseException:
+            self.close()
+            raise
+
+    # -- the process ---------------------------------------------------------------------------
+
+    @property
+    def pid(self) -> int:
+        return self._process.pid
+
+    def _spawn(self) -> None:
+        settings = self._settings
+        cpu = (
+            settings.ocr_pdf_worker_cpu_seconds
+            or int(settings.ocr_processing_deadline_seconds) + 30
+        )
+        root = str(Path(app.__file__).resolve().parent.parent)
+        # Its own small environment: none of our keys, secrets or settings.
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "LC_ALL": "C",
+            "PYTHONPATH": root,
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        command = [
+            *(settings.ocr_pdf_worker_command or DEFAULT_COMMAND),
+            "--cpu-seconds", str(cpu),
+            "--memory-mb", str(settings.ocr_pdf_worker_memory_mb),
+        ]  # fmt: skip
+        self._process = subprocess.Popen(  # noqa: S603 - an argument list, no shell
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            cwd=str(self._path.resolve().parent),  # the request's own private directory
+            env=env,
+            start_new_session=True,  # its own group: what is killed is this and its children
+            close_fds=True,
+            bufsize=0,
+        )
+        os.set_blocking(self._process.stdout.fileno(), False)
+        self._selector = selectors.DefaultSelector()
+        self._selector.register(self._process.stdout, selectors.EVENT_READ)
+
+    def _kill(self) -> None:
+        process = self._process
+        if process is None:
+            return
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:  # pragma: no cover - a killed process answers wait
+            logger.error("ocr.pdf worker %s did not die after SIGKILL", process.pid)
+
+    def close(self) -> None:
+        process, self._process = self._process, None
+        if process is not None:
+            if process.poll() is None:
+                try:
+                    process.stdin.write(b'{"op": "close"}\n')
+                    process.stdin.close()
+                except (BrokenPipeError, OSError, ValueError):
+                    pass
+                try:
+                    process.wait(timeout=CLOSE_GRACE_SECONDS)
+                except subprocess.TimeoutExpired:
+                    self._process = process
+                    self._kill()
+                    self._process = None
+            for stream in (process.stdin, process.stdout):
+                try:
+                    if stream:
+                        stream.close()
+                except OSError:
+                    pass
+            with contextlib.suppress(Exception):  # a selector that will not close: nothing to do
+                self._selector.close()
+
+    def __enter__(self) -> IsolatedPdfFile:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    # -- one question, one answer --------------------------------------------------------------
+
+    def _fail(self, reason: str) -> DocumentDecodeError:
+        self._kill()
+        return DocumentDecodeError("The PDF could not be read.", details={"reason": reason})
+
+    def _wait(self) -> None:
+        """Until something can be read - or the time is up, the client is gone, or it died."""
+        while True:
+            remaining = self._deadline.remaining()
+            if remaining <= 0:
+                self._kill()
+                raise ProcessingTimeoutError(
+                    "The document took longer to read than this service allows.",
+                    details={"deadline_seconds": self._deadline.seconds},
+                )
+            try:
+                check_abandoned()
+            except BaseException:
+                self._kill()
+                raise
+            if self._selector.select(timeout=min(SLICE_SECONDS, remaining)):
+                return
+
+    def _read(self, until_newline: bool, count: int = 0) -> bytes:
+        while True:
+            if until_newline:
+                at = self._buffer.find(b"\n")
+                if at >= 0:
+                    line = bytes(self._buffer[:at])
+                    del self._buffer[: at + 1]
+                    return line
+                if len(self._buffer) > HEADER_LIMIT:
+                    raise self._fail("pdf_worker_protocol")
+            elif len(self._buffer) >= count:
+                data = bytes(self._buffer[:count])
+                del self._buffer[:count]
+                return data
+
+            self._wait()
+            try:
+                chunk = os.read(self._process.stdout.fileno(), 1 << 20)
+            except BlockingIOError:
+                continue
+            if not chunk:  # the worker is gone mid-answer
+                code = self._process.poll()
+                logger.warning(
+                    "ocr.pdf worker ended unexpectedly (exit %s)", code if code is not None else "?"
+                )
+                raise self._fail("pdf_parser_failed")
+            self._buffer += chunk
+
+    def _exchange(self, op: str, **fields: Any) -> tuple[dict[str, Any], bytes]:
+        process = self._process
+        if process is None or process.poll() is not None:
+            raise self._fail("pdf_parser_failed")
+
+        payload = json.dumps({"op": op, **fields}).encode() + b"\n"
+        try:
+            process.stdin.write(payload)
+        except (BrokenPipeError, OSError):
+            raise self._fail("pdf_parser_failed") from None
+
+        try:
+            head = json.loads(self._read(True))
+            size = int(head["binary"])
+            if not isinstance(head, dict) or size < 0 or size > self._max_frame:
+                raise ValueError("frame")
+        except (ValueError, KeyError, TypeError):
+            raise self._fail("pdf_worker_protocol") from None
+
+        binary = self._read(False, size) if size else b""
+        if not head.get("ok"):
+            self._raise(head.get("error"))
+
+        return head["result"], binary
+
+    def _raise(self, error: Any) -> None:
+        if error == "password":
+            raise PdfPasswordProtectedError("The PDF is password protected and cannot be read.")
+        if error == "unavailable":
+            raise OcrEngineUnavailableError(
+                "The PDF reader is not installed on this server.",
+                details={"reason": "pdf_reader_not_installed"},
+            )
+        if error == "decode":
+            raise DocumentDecodeError("The PDF could not be read.")
+
+        raise self._fail("pdf_parser_failed")
+
+    def _call(self, op: str, **fields: Any) -> dict[str, Any]:
+        return self._exchange(op, **fields)[0]
+
+    # -- what PdfFile answers --------------------------------------------------------------------
+
+    def info(self, index: int) -> PageInfo:
+        raw = self._call("info", index=index)
+
+        return PageInfo(
+            float(raw["width_pt"]), float(raw["height_pt"]), float(raw["image_coverage"])
+        )
+
+    def native(self, index: int, *, with_words: bool) -> NativePage:
+        raw = self._call("native", index=index, words=with_words)
+
+        return NativePage(
+            lines=[pdf_wire.line_from(line) for line in raw["lines"]],
+            visible_chars=int(raw["visible"]),
+            boxes_available=bool(raw["boxes"]),
+        )
+
+    def render_gray(
+        self, index: int, dpi: int, *, white_out: list[Box] | None = None
+    ) -> np.ndarray:
+        boxes = [pdf_wire.box_to(b) for b in white_out or []]
+        raw, data = self._exchange("render", index=index, dpi=dpi, white_out=boxes)
+        height, width = (int(v) for v in raw["shape"])
+        if height * width != len(data):
+            raise self._fail("pdf_worker_protocol")
+
+        return np.frombuffer(data, dtype=np.uint8).reshape(height, width).copy()
+
+
+_ = time  # the module's clock is the Deadline's; kept importable for tests that patch it

@@ -535,6 +535,65 @@ class Settings(BaseSettings):
     #: Turn pages upright when the engine is confident about their orientation.
     ocr_auto_rotate: bool = True
 
+    # --- OCR: field extraction against a schema the caller sends ---------------------
+    #
+    # The schema is client input and untrusted: each bound below is on something a caller
+    # chooses. `ocr_semantic_*` is the optional local embedding model that helps match a
+    # requested field to a label in the document; it only ranks - every value returned is
+    # text taken from the document - and without it extraction still runs on the lexicon.
+    ocr_schema_max_bytes: int = 32 * 1024
+    ocr_schema_max_fields: int = 200
+    ocr_schema_max_depth: int = 4
+    #: Rows read for one array field, and how many a derivation may name.
+    ocr_schema_max_array_items: int = 200
+    ocr_schema_max_derive_dependencies: int = 8
+    ocr_schema_max_name_length: int = 64
+    ocr_schema_max_description_length: int = 500
+    ocr_schema_max_aliases: int = 10
+    #: Characters of document text the matcher will read. More is refused (413), never cut.
+    ocr_extract_max_chars: int = 200_000
+    ocr_extract_max_output_bytes: int = 2 * 1024 * 1024
+    #: Matching a document against a schema has a slot of its own, apart from reading the
+    #: document: it is CPU work (and the embedding model's), and it must not take the slots
+    #: Face, Speech or raw OCR were waiting for.
+    ocr_extract_max_concurrent: int = 1
+    ocr_extract_max_queued: int = 4
+    ocr_extract_deadline_seconds: float = 30.0
+    ocr_semantic_enabled: bool = False
+    #: Directory holding `model_quantized.onnx` and `tokenizer.json`, provisioned with
+    #: `scripts/provision_semantic_model.py`. Never downloaded by a request.
+    ocr_semantic_model_dir: str | None = None
+    #: Words and phrases embedded per request, so a long document cannot make this unbounded.
+    ocr_semantic_max_texts: int = 4000
+    ocr_semantic_threads: int = 1
+    #: Let the model accept a label on its own when no word of it matches the field. Off: the
+    #: model only helps a label that already shares words with the field. See `matcher.py`.
+    ocr_semantic_accept_alone: bool = False
+    # --- OCR: the PDF reader in a process of its own ---------------------------------------------
+    #
+    # PDFium parses files strangers send. `process` runs it as a child with its own limits and
+    # kills it at the deadline or when the client leaves, so a crash or a hang there is that
+    # document's and no one else's. `off` is for development and tests only.
+    ocr_pdf_isolation: Literal["process", "off"] = "process"
+    ocr_pdf_worker_memory_mb: int = 2048
+    #: 0 means the processing deadline plus 30 seconds.
+    ocr_pdf_worker_cpu_seconds: int = 0
+    ocr_pdf_max_frame_mb: int = 128
+    #: Replaces the worker program; for tests. The arguments `--cpu-seconds N --memory-mb M`
+    #: are appended to it.
+    ocr_pdf_worker_command: list[str] | None = None
+    #: Read a critical value again, once per language model (or at two scales), before it is
+    #: trusted - and hold it back when the readings disagree.
+    ocr_verify_retry: bool = True
+    #: Re-reads one request may cause; the ones that do not fit leave the first reading to decide.
+    ocr_verify_max_rereads: int = 12
+    #: A critical value whose weakest word is below this confidence is read again.
+    ocr_verify_confidence: float = 0.85
+    #: `critical`: only values that were held back or are not read with high confidence. `all`:
+    #: every value read from a picture, which also catches a wrong letter read with full
+    #: confidence - at the price of two more reads per field, so raise ocr_verify_max_rereads.
+    ocr_verify_scope: Literal["critical", "all"] = "critical"
+
     @property
     def serves_face(self) -> bool:
         return self.runtime_role in (RuntimeRole.FACE, RuntimeRole.ALL)
@@ -809,6 +868,24 @@ def ocr_config_problems(settings: Settings) -> list[str]:
         "ocr_queue_timeout_seconds",
         "ocr_processing_deadline_seconds",
         "ocr_engine_threads",
+        "ocr_schema_max_bytes",
+        "ocr_schema_max_fields",
+        "ocr_schema_max_depth",
+        "ocr_schema_max_array_items",
+        "ocr_schema_max_derive_dependencies",
+        "ocr_schema_max_name_length",
+        "ocr_schema_max_description_length",
+        "ocr_schema_max_aliases",
+        "ocr_extract_max_chars",
+        "ocr_extract_max_output_bytes",
+        "ocr_extract_max_concurrent",
+        "ocr_extract_max_queued",
+        "ocr_extract_deadline_seconds",
+        "ocr_verify_max_rereads",
+        "ocr_pdf_worker_memory_mb",
+        "ocr_pdf_max_frame_mb",
+        "ocr_semantic_max_texts",
+        "ocr_semantic_threads",
     )
     for name in positive:
         value = getattr(settings, name)

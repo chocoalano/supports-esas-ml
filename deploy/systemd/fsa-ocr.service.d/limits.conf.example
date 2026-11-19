@@ -20,6 +20,20 @@
 # Hard memory ceiling for the unit. Measured: a worker held ~800 MB with the Face model loaded
 # beside it and a Tesseract child ~110 MB; an OCR-only worker is far smaller.
 #MemoryMax=<measured peak x workers + headroom>
+# Field extraction adds to a worker: the local embedding model (~118 MB on disk, ~350 MB more
+# resident, measured), and a PDF worker process per PDF being read (its own ceiling is
+# FSA_OCR_PDF_WORKER_MEMORY_MB, enforced by the kernel on Linux; macOS does not enforce it).
+# Count one PDF worker per concurrent request that holds a PDF. They are children of this unit
+# and are counted by MemoryMax and CPUQuota like Tesseract.
 
 # Which process the kernel's OOM killer prefers on a host that runs out.
 #OOMScoreAdjust=<n>
+
+# The PDF worker is a subprocess that opens untrusted files. On Linux it is worth confining the
+# whole unit, which also confines the worker (check each against what your host allows):
+#NoNewPrivileges=true
+#PrivateTmp=true
+#ProtectSystem=strict
+#ReadWritePaths=/var/lib/fsa/tmp
+#RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+#SystemCallFilter=@system-service

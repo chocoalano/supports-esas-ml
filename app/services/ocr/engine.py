@@ -34,9 +34,17 @@ class OcrEngine(Protocol):
         """Language codes this engine can read. Raises `OcrEngineUnavailableError`."""
 
     def recognize(
-        self, image: np.ndarray, languages: tuple[str, ...], deadline: Deadline
+        self,
+        image: np.ndarray,
+        languages: tuple[str, ...],
+        deadline: Deadline,
+        *,
+        psm: int = 3,
     ) -> list[RawWord]:
-        """Words of an upright 8-bit grayscale picture, in reading order, in its own pixels."""
+        """Words of an upright 8-bit grayscale picture, in reading order, in its own pixels.
+
+        `psm` is the engine's page segmentation mode: 3 reads a page, 7 a single line of text
+        (what a second reading of one value is)."""
 
     def detect_rotation(self, image: np.ndarray, deadline: Deadline) -> RotationEstimate | None:
         """How far to turn the picture to make it upright, or None when it cannot tell."""

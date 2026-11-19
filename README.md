@@ -1278,13 +1278,321 @@ PYTHONPATH=. .venv/bin/python scripts/benchmark_ocr.py --tessdata <dir> --with-f
 dokumen bersih; CER ≤ 10% dan ≥ 75% angka persis untuk dokumen sulit; teks native harus persis) dan
 tidak mengubah teks harapan setelah melihat hasil.
 
+## Ekstraksi field dari dokumen (`/ocr/extract-fields`)
+
+Kirim **dokumen (PNG atau PDF) dan skema field yang Anda butuhkan**; service mengembalikan nilai
+tepat untuk field itu, masing-masing dengan teks dokumen tempat nilai itu dibaca. Tidak ada
+template per jenis dokumen: nama field, tipe, dan bentuk keluaran ditentukan klien pada tiap
+request, dan service ini tidak pernah mengisi nilai yang tidak ada di dokumen.
+
+```
+file + schema ──► baca dokumen (OCR / teks PDF) ──► model tata letak ──► cocokkan label ──► normalisasi
+                  (sama dengan /ocr/extract)        baris, kolom, tabel   kamus + model     tipe, tanggal, angka
+                                                                          lokal              ──► verifikasi bukti ──► JSON
+```
+
+### Prinsip yang tidak boleh dilanggar
+
+- **Setiap nilai adalah teks halaman.** Model embedding lokal hanya *meranking label* yang sudah
+  ada di dokumen; ia tidak menulis nilai. Sebelum dikembalikan, setiap nilai **dinormalisasi ulang
+  dari teks yang dikutip sebagai buktinya** (`verify.py`); nilai atau kutipan yang tidak ada di
+  halaman ditolak. Instruksi di dalam dokumen hanyalah teks.
+- **Null lebih baik daripada tebakan.** Field yang tidak dinamai dokumen, dua pembacaan yang sama
+  masuk akal, label yang sama bernilai dua, nilai yang bertipe salah, atau karakter yang diragukan
+  → `null` + status + kode alasan. HTTP 200 berarti *request diproses*, bukan semua field benar.
+- **Tidak ada default, tidak ada jam sistem.** Derivasi (mis. umur) hanya memakai tanggal acuan
+  dari skema (`as_of`) atau `options.reference_date`; tanpa keduanya → 422.
+
+### Request
+
+`POST /api/v1/ocr/extract-fields`, `multipart/form-data`, header `X-API-Key` (dan `X-Tenant`) seperti
+endpoint lain.
+
+| Field | Wajib | Isi |
+|---|---|---|
+| `file` | ya | PNG atau PDF (jenis ditentukan dari isinya, bukan nama/Content-Type) |
+| `schema` | ya | string JSON — lihat kosakata di bawah |
+| `languages` | tidak | seperti `/ocr/extract` (default `ind,eng`) |
+| `options` | tidak | string JSON — `evidence`, `semantic`, `date_order`, `number_style`, `reference_date` |
+| `page_from`, `page_to` | tidak | rentang halaman (ruang lingkup request, bukan hasil parsial) |
+
+**Skema ringkas**
+
+```json
+{"name": "string", "tempat_lahir": "string", "tanggal_lahir": "date", "umur": "int"}
+```
+
+**Skema lengkap** — deskriptor per field:
+
+```json
+{
+  "name":  {"type": "string", "description": "Nama lengkap subjek dokumen",
+            "aliases": ["Nama", "Full Name"], "required": true},
+  "tanggal_lahir": {"type": "date", "format": "DD/MM/YYYY"},
+  "umur":  {"type": "int", "derive": {"operation": "age_in_years",
+            "from": "tanggal_lahir", "as_of": "2026-11-19"}}
+}
+```
+
+**Bersarang dan berulang** — objek = objek, array = daftar satu elemen:
+
+```json
+{"supplier": {"name": "string", "address": "string"},
+ "items": [{"product_name": "string", "quantity": "int", "unit_price": "decimal", "subtotal": "decimal"}],
+ "grand_total": "decimal"}
+```
+
+### Kosakata skema (subset, bukan JSON Schema)
+
+| | |
+|---|---|
+| Tipe | `string`, `int`/`integer`, `float`/`number`, `decimal`, `bool`/`boolean`, `date`, `datetime`, `enum`, `object`, `array`. `null` bukan tipe: itu cara nilai yang tak terselesaikan dilaporkan. |
+| Kata kunci field | `type`, `description`, `aliases`, `required`, `format`, `enum`, `pattern`, `minimum`, `maximum`, `min_length`, `max_length`, `derive`, `properties`, `items` |
+| `format` | tanggal: `YYYY-MM-DD`, `DD-MM-YYYY`, `DD/MM/YYYY`, `DD.MM.YYYY`, `MM/DD/YYYY`, `MM-DD-YYYY` (hanya urutan hari/bulan yang dibaca; keluaran selalu ISO). Angka: `id` atau `en`. |
+| `derive` | `age_in_years`, `duration_days`, `duration_months`, `duration_years` (`from`, opsional `to`, `as_of`), `sum`, `difference`, `product` (`operands`). Acuannya field **saudara** pada objek yang sama. |
+| Ditolak | kata kunci lain (`$ref`, `oneOf`, `default`, …), ekspresi/kode, referensi jarak jauh, kunci ganda, siklus derivasi, array dalam array, nama field di luar `[A-Za-z_][A-Za-z0-9_-]*` |
+| `pattern` | hanya subset aman (tanpa lookaround, backreference, atau pengulangan bersarang; ≤3 pengulangan terbuka; ≤200 karakter) |
+| Batas | 32 KiB, 200 field, kedalaman 4, 200 baris/array, 10 alias, 500 karakter deskripsi — semua dapat diatur (`FSA_OCR_SCHEMA_*`) dan terbaca di `GET /ocr/extract-fields/capabilities` |
+
+Objek dengan `"type": "string"` tunggal adalah **field string**, bukan objek berisi field bernama
+`type`; untuk yang terakhir tulis `{"type": "object", "properties": {"type": "string"}}`.
+
+**Aturan tipe** (deterministik; tidak ada tebakan): tanggal ID/EN (`14 Mei 1990`, `May 14, 1990`,
+`14-05-1990`, ISO) → `YYYY-MM-DD`. `03/04/2026` **ditolak** (`ambiguous_date_format`) sampai
+skema/`options.date_order` menyebut urutannya. `Rp 5.000.000` → `"5000000.00"`; `1.500` tanpa
+petunjuk notasi ditolak (`ambiguous_number_format`) — notasi diambil dari skema, opsi, simbol mata
+uang, atau angka lain di dokumen yang hanya bisa dibaca satu cara. `decimal` selalu string eksak
+(minimal 2 angka desimal, tidak pernah dibulatkan). Identifier (`NIK`, nomor rekening, `0012345`)
+adalah string dan **tidak kehilangan nol di depan**. Datetime membawa zona waktu *hanya jika*
+tertulis (`WIB`, `+07:00`, `Z`).
+
+### Respons
+
+```json
+{
+  "success": true, "request_id": "…",
+  "data": {"name": "ANDI PRATAMA", "tempat_lahir": "JAKARTA", "tanggal_lahir": "1990-05-14", "umur": 36},
+  "meta": {
+    "schema_version": "1.0", "status": "completed",
+    "requested_fields": 4, "extracted_fields": 3, "derived_fields": 1, "unresolved_fields": 0,
+    "review_required": false,
+    "field_results": {
+      "name": {"status": "extracted", "review_required": false, "page": 1,
+               "source_text": "ANDI PRATAMA", "ocr_confidence": 0.95, "match_score": 1.0, "confidence": null},
+      "tanggal_lahir": {"status": "extracted", "page": 1, "source_text": "14-05-1990", "confidence": null, "…": "…"},
+      "umur": {"status": "derived", "source_fields": ["tanggal_lahir"], "reference_date": "2026-11-19", "confidence": null}
+    },
+    "document": {"file_type": "png", "total_pages": 1, "methods": {"ocr": 1}, "…": "…"},
+    "semantic": {"requested": "auto", "status": "used", "model": "multilingual-e5-small"},
+    "verification": {"rereads": 0, "verified": 0, "disagreed": 0, "inconclusive": 0},
+    "timings": {"ocr_ms": 810, "match_ms": 120, "total_ms": 940}
+  }
+}
+```
+
+`data` hanya berisi field yang diminta, dalam bentuk yang diminta, tanpa tambahan. Metadata hanya di
+`meta.field_results`, kuncinya path stabil (`supplier.name`, `items[0].quantity`).
+
+| Status field | Arti | Nilai |
+|---|---|---|
+| `extracted` | tertulis di dokumen, tervalidasi | diisi |
+| `derived` | dihitung dari field lain sesuai skema; **bukan** tertulis di dokumen | diisi |
+| `not_found` | dokumen tidak menamai field itu (`reason`: `no_matching_label`, `empty_cell`, `column_not_found`, `no_table_found`, …) | `null` |
+| `ambiguous` | beberapa pembacaan sama masuk akal | `null` |
+| `conflict` | label yang sama bernilai dua; atau nilai tertulis ≠ hasil derivasi | `null` |
+| `invalid` | ditemukan tetapi gagal validasi tipe (`reason`: `not_a_date`, `pattern_mismatch`, …) | `null` |
+| `low_confidence` | sulit dibaca, pembacaan ulang tidak sepakat (`readings_disagree`), atau karakter mirip berdampingan (`ambiguous_characters`, mis. `XI`/`X1`) | `null` |
+
+Status keseluruhan `meta.status`, urutan prioritas: ada field `ambiguous`/`conflict`/`invalid`/`low_confidence`
+→ **`review_required`**; tidak ada yang terisi → **`no_match`**; ada yang `not_found` → **`partial`**;
+selain itu **`completed`**. `review_required` benar untuk semua selain `completed`.
+
+**Tiga hal berbeda yang tidak boleh dicampur**: `ocr_confidence` = rata-rata angka kata dari mesin OCR
+(null untuk teks native PDF), bukan peluang benar; `match_score` = seberapa cocok label dengan
+field, angka peringkat; `confidence` = **selalu null** — tidak ada confidence terkalibrasi, dan
+angka karangan tidak diberikan. `options.evidence`: `minimal` (status + alasan saja), `standard`
+(default; + halaman, `source_text`, normalisasi), `detailed` (+ kotak, rujukan karakter, kandidat
+untuk `ambiguous`/`conflict`).
+
+### Tabel, daftar, dan record
+
+Tabel dikenali dari **baris judul**: ≥2 judul kolom yang masing-masing cocok dengan field elemen.
+Sel dimasukkan ke kolom menurut *posisi* (bukan hitungan sel), jadi sel kosong tetap kosong dan
+tidak menggeser kolom lain; judul yang dibaca salah satu huruf (`Oty` untuk `Qty`) dipasangkan hanya
+bila tak ada saingan; judul yang diperebutkan dua field setara diberikan ke **keduanya tidak**.
+Judul yang diulang di halaman berikutnya dilewati, dan baris tanpa judul diikuti bila kolomnya
+sejajar. Tabel berhenti pada label berkolon, label field lain (`Grand Total`), atau celah besar.
+Tanpa tabel, record dibaca dari rangkaian label di bawah **judul** (`Riwayat Pendidikan`): satu
+record berakhir saat satu field muncul lagi. Daftar nilai sederhana dipecah di `,` `;` dan butir.
+Array yang header-nya ada tetapi tak berbaris adalah `[]` (`reason: no_rows`); array yang tidak
+ditemukan adalah `null` (`no_table_found`) — dua hal yang berbeda.
+
+### Model semantik lokal (opsional) dan pembacaan ulang
+
+- **Model**: `multilingual-e5-small` int8 (ONNX, ±118 MB di disk, ±350 MB tambahan di memori),
+  dipasang dengan `scripts/provision_semantic_model.py` (revisi dan SHA-256 terpasak; **tidak pernah
+  diunduh oleh request**). Bobotnya konversi ONNX dari `intfloat/multilingual-e5-small` (lisensi MIT);
+  repositori konversinya tidak menyatakan lisensi sendiri di metadatanya — tinjau asal-usulnya
+  sebelum didistribusikan ulang. Tanpa model, ekstraksi tetap jalan dengan kamus ID/EN
+  (`meta.semantic.status: "unavailable"` dan alasannya); `semantic: "required"` → 503
+  `ocr_semantic_unavailable`. Model hanya (a) mengurutkan dua kecocokan untuk satu field dan
+  (b) menerima label yang *lebih umum* daripada nama field (`Tanggal` untuk `invoice_date`) bila
+  model memilihnya sebagai juara jelas di antara semua label dokumen. Tidak ada cache antar request.
+- **Dikirim ke model**: frasa pendek dari halaman (label *dan* nilai) dan nama/alias/deskripsi field,
+  di memori proses ini saja.
+- **Pembacaan ulang**: nilai kritis (tanggal, angka, identifier) yang kata terlemahnya < 0,85
+  dibaca ulang potongan halamannya, sekali per model bahasa (atau dua skala). Semua sepakat →
+  diterima (`verified_by_reread`); ada yang beda → `low_confidence` dengan kedua kandidat. Karakter
+  tidak pernah diganti berdasarkan asumsi. Maks `FSA_OCR_VERIFY_MAX_REREADS` per request.
+  `FSA_OCR_VERIFY_SCOPE=all` membaca ulang semua nilai (lihat hasil evaluasi di bawah).
+
+### Cara klien mengisi form (kontrak autofill)
+
+1. Kirim file + skema; terima `data` dan `meta`.
+2. Petakan `data` ke state form **berdasarkan kunci yang persis sama** (objek → objek; `items[]` → baris).
+3. Isi hanya field dengan status `extracted`, atau `derived` bila Anda yang memintanya.
+4. **Jangan** isi `null`; tandai `ambiguous`, `conflict`, `invalid`, `low_confidence` dan tampilkan
+   `reason`/`candidates` kepada pengguna.
+5. **Jangan menimpa** nilai yang sudah diisi pengguna dengan `null`, dan jangan menimpa nilai pengguna
+   tanpa persetujuannya.
+6. Pengguna meninjau; penyimpanan tetap lewat transaksi bisnis dan otorisasi yang ada. Service ini
+   **tidak menulis ke database bisnis** dan bukan sumber otoritatif identitas hukum, keuangan,
+   kepegawaian, persediaan, atau pelepasan mutu.
+7. Tangani `503 busy` (tunggu `Retry-After`, lalu coba lagi) dan `504 processing_timeout`
+   (kecilkan `page_from`/`page_to` atau coba lagi); jangan mengulang `422`.
+
+```bash
+curl -sS -X POST http://127.0.0.1:8003/api/v1/ocr/extract-fields \
+  -H "X-API-Key: $KEY" -H "X-Tenant: $TENANT" \
+  -F "file=@dokumen.pdf" \
+  -F 'schema={"name":"string","tanggal_lahir":"date"}' \
+  -F 'options={"evidence":"standard","date_order":"dmy"}'
+```
+
+```python
+import json, requests
+
+schema = {"supplier": {"name": "string"},
+          "items": [{"product_name": "string", "quantity": "int", "unit_price": "decimal"}],
+          "grand_total": "decimal"}
+with open("faktur.pdf", "rb") as handle:
+    r = requests.post(URL, headers={"X-API-Key": KEY, "X-Tenant": TENANT},
+                      files={"file": handle}, data={"schema": json.dumps(schema)}, timeout=130)
+if r.status_code == 503 and r.json()["error"]["code"] == "busy":
+    time.sleep(int(r.headers["Retry-After"]))          # lalu ulangi
+body = r.json()
+usable = {path: info for path, info in body["meta"]["field_results"].items()
+          if info["status"] in ("extracted", "derived")}
+needs_review = {p: i for p, i in body["meta"]["field_results"].items() if i["review_required"]}
+```
+
+```php
+// Laravel HTTP Client
+$response = Http::withHeaders(['X-API-Key' => config('services.ocr.key'), 'X-Tenant' => $tenant->id])
+    ->timeout(130)
+    ->attach('file', $upload->get(), 'dokumen.pdf')
+    ->post(config('services.ocr.url').'/api/v1/ocr/extract-fields', [
+        'schema' => json_encode(['name' => 'string', 'items' => [['product_name' => 'string', 'quantity' => 'int']]]),
+        'options' => json_encode(['evidence' => 'standard']),
+    ]);
+
+if ($response->status() === 503 && $response->json('error.code') === 'busy') {
+    sleep((int) $response->header('Retry-After'));   // atau antrikan job ulang
+}
+$results = $response->json('meta.field_results');
+foreach ($response->json('data.items') ?? [] as $i => $row) {      // baris berulang -> baris form
+    foreach ($row as $field => $value) {
+        $info = $results["items[$i].$field"];
+        if (in_array($info['status'], ['extracted', 'derived'], true) && $value !== null) {
+            $form["items"][$i][$field] = $value;                    // hanya yang pasti
+        } else {
+            $flags["items"][$i][$field] = $info['reason'] ?? $info['status'];   // untuk ditinjau
+        }
+    }
+}
+```
+
+Integrasi ke `tenancy-app` **tidak diverifikasi** (repositori itu tidak disentuh pada pekerjaan ini);
+contoh di atas adalah kontrak, bukan bukti integrasi.
+
+### Keamanan, privasi, dan siklus hidup
+
+- Semua kontrol `/ocr/extract` berlaku (kunci API, tenant, batas ukuran/piksel/halaman, direktori kerja
+  privat 0700 yang dihapus apa pun hasilnya, log tanpa isi dokumen/skema/nilai/prompt).
+- **PDFium berjalan di proses anak** (`FSA_OCR_PDF_ISOLATION=process`, default): lingkungan minimal
+  tanpa kunci, batas CPU/berkas/core (dan memori di Linux), grup proses sendiri yang di-*kill* dan
+  di-*reap* saat deadline atau klien putus; crash, hang, atau jawaban rusak → 422
+  `document_decode_failed` dan runtime tetap hidup. Ini **mengurung** kegagalan parser; ia tidak
+  membuat PDFium aman, dan proses anak berjalan sebagai pengguna yang sama — di Linux kurung unit
+  systemd-nya juga (lihat `deploy/systemd/fsa-ocr.service.d/limits.conf.example`).
+- Pencocokan punya gerbang sendiri (`FSA_OCR_EXTRACT_MAX_CONCURRENT`/`_QUEUED`/deadline): antrean penuh →
+  `503 busy` + `Retry-After`. Klien yang putus saat antre tidak pernah diproses; yang sedang dalam
+  panggilan mesin dibiarkan selesai lalu berhenti di titik aman. Pembacaan ulang berjalan di slot
+  pencocokan, bukan slot OCR, sehingga jumlah proses Tesseract bersamaan paling banyak
+  `FSA_OCR_MAX_CONCURRENT + FSA_OCR_EXTRACT_MAX_CONCURRENT`.
+- Skema, alias, dan deskripsi adalah masukan tak tepercaya; tidak ada kode, `eval`, impor dinamis,
+  rujukan jarak jauh, atau eksekusi tool.
+
+### Hasil evaluasi (korpus sintetis, Tesseract + model asli)
+
+`scripts/field_corpus.py` membangkitkan dokumen **dari** jawabannya; `scripts/verify_fields.py`
+membandingkannya. Kriteria dan korpus dibekukan sebelum dijalankan (hash di laporan). **Hasil jalan pertama
+tiap set** adalah yang paling jujur (hanya `heldout` yang benar-benar buta; dua set berikutnya dibangun
+setelah perbaikan yang dimotivasi set sebelumnya). Angka kode akhir **dipandu pengembangan** dan
+bukan estimasi tak bias:
+
+| Set (30 dok, kecuali dev 20) | Presisi | Recall | Nilai kritis persis | Catatan |
+|---|---|---|---|---|
+| `heldout`, jalan pertama (**buta**) | 99,06% | 89,8% | 98,1% | **gagal**: recall; 2 `XI`→`X1` diterima |
+| `heldout2`, jalan pertama (seed baru, setelah perbaikan #1) | 99,52% | 87,7% | 100% | **gagal**: recall (1 tabel 2 halaman hilang) |
+| `heldout3`, jalan pertama (seed baru, setelah #2) | 97,77% | 93,2% | 100% | **gagal**: presisi, 4 field/baris tak terduga (pindaian miring) |
+| `heldout`, kode akhir | 100% | 94,0% | 100% | dipandu pengembangan; recall < 95% |
+| `heldout2` (seed baru, template sama), kode akhir | 99,56% | 95,3% | 100% | memenuhi semua kriteria |
+| `heldout3` (seed baru), kode akhir | 100% | 95,3% | 100% | memenuhi semua kriteria |
+| `dev` | 98,65% | 97,8% | 100% | presisi < 99%: 3 salah-baca teks bebas |
+
+Halusinasi (nilai diterima di tempat dokumen tak punya) = **0** di semua set; kepatuhan skema dan tipe
+100%. Mode `FSA_OCR_VERIFY_SCOPE=all` menaikkan presisi dev ke 100% tetapi menurunkan recall (88%) dan
+melipatgandakan latensi, dan **tidak** memperbaiki salah-baca yang sama-sama diyakini; model semantik
+menambah recall dev +2,7 poin tetapi di held-out hanya +0,4. Keterbatasan: lihat daftar di bawah.
+
+```bash
+PYTHONPATH=. .venv/bin/python scripts/provision_semantic_model.py --env-file ocr.env
+PYTHONPATH=. .venv/bin/python scripts/verify_fields.py --tessdata <dir> --semantic-dir <dir> --split dev
+PYTHONPATH=. .venv/bin/python scripts/benchmark_fields.py --tessdata <dir> --semantic-dir <dir>
+```
+
+### Keterbatasan `extract-fields` (bukan bug — jangan diperlakukan sebagai bug)
+
+- **Nilai tanpa label** hanya dikenali bila tanggal/angka diawali kata-kata field (kalimat naratif) —
+  nama orang di judul CV tanpa label tidak ditemukan. **Tidak ada LLM generatif yang dipasang atau
+  dievaluasi**: RAM bebas yang terukur di host pengembangan ±1,7 GB dari 8 GB dengan pekerjaan lain
+  berjalan, sehingga model generatif tidak diukur dan pemahaman naratif yang luas **tidak diklaim**.
+  Antarmuka penyedia memungkinkan menambahkannya tanpa mengubah kontrak.
+- **Label lebih spesifik daripada nama field** (`Email Address` untuk `email`) tidak diterima tanpa alias —
+  jalur "label lebih umum" hanya untuk arah sebaliknya.
+- **Salah-baca yang diyakini mesin** pada teks bebas (`SQL`→`SOL`, `Jl.`→`Jl`) tidak punya sinyal dan
+  diterima; identifier kritis dijaga dengan pembacaan ulang dan penahanan karakter mirip berdampingan,
+  yang juga menahan identifier sah seperti `C1`/`X1` untuk ditinjau.
+- Angka romawi/digit (`III` vs `111`, `XI` vs `X1`) tidak diputuskan sepihak: ditahan untuk ditinjau.
+  Pada korpus 17 dari 493 nilai kritis (3,4%; 4,4% di tiga set held-out) ditahan karena pembacaan
+  ulang tidak sepakat atau karakter mirip berdampingan — hampir semuanya nomor surat/kontrak/
+  batch dengan bulan romawi, termasuk yang sebenarnya terbaca benar.
+- Nilai yang **tidak dilihat sama sekali** oleh OCR pertama (digit tunggal pada sel) tidak dipulihkan.
+- Sel berisi satu tanda hubung (`-`) tidak dibaca Tesseract sebagai kata: sel kosong.
+- Dokumen sangat jarang-teks bisa nyaris tak terbaca oleh segmentasi halaman Tesseract.
+- Item tabel hanya boleh berisi field skalar; objek/array di dalam item dikembalikan `not_found`
+  (`unsupported_item_structure`). Rujukan `derive` hanya ke field saudara.
+- Tulisan tangan, bahasa selain `ind`/`eng`, dan tata letak kompleks yang tidak diuji tidak diklaim.
+- Validasi di Linux, nginx, dan integrasi dengan `tenancy-app` belum dijalankan.
+
 ## Testing
 
 Suite memakai engine palsu, jadi tidak perlu mengunduh model:
 
 ```bash
 make install-test    # atau: pip install -r requirements-test.txt
-make test            # 822 test: 206 Face/Liveness, 326 Speech, 290 OCR
+make test            # 1276 test: 206 Face/Liveness, 326 Speech, 744 OCR (429 di antaranya ekstraksi field)
 make lint
 ```
 

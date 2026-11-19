@@ -73,6 +73,7 @@ class FakeOcrEngine:
         #: (languages, (height, width)) of every picture handed to `recognize`.
         self.reads: list[tuple[tuple[str, ...], tuple[int, int]]] = []
         self.rotation_checks = 0
+        self.psms: list[int] = []
         self.images: list[np.ndarray] = []
 
     def version(self) -> str:
@@ -84,8 +85,11 @@ class FakeOcrEngine:
     def installed_languages(self) -> frozenset[str]:
         return self.installed
 
-    def recognize(self, image: np.ndarray, languages: tuple[str, ...], deadline: Deadline):
+    def recognize(
+        self, image: np.ndarray, languages: tuple[str, ...], deadline: Deadline, *, psm: int = 3
+    ):
         deadline.checkpoint()
+        self.psms.append(psm)
         self.reads.append((languages, image.shape))
         self.images.append(image.copy())
 

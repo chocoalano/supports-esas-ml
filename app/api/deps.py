@@ -23,6 +23,8 @@ from app.services.face_engine import FaceEngine, InsightFaceEngine
 from app.services.liveness import LivenessService
 from app.services.ocr.engine import OcrEngine
 from app.services.ocr.factory import build_ocr_engine
+from app.services.ocr.fields.semantic import SemanticScorer, build_scorer
+from app.services.ocr.fields.service import FieldExtractionService
 from app.services.ocr.gate import OcrGate
 from app.services.ocr.service import OcrService
 from app.services.speech.providers import build_stt_engine, build_tts_engine
@@ -271,3 +273,38 @@ def get_ocr_service(
 
 OcrEngineDep = Annotated[OcrEngine, Depends(get_ocr_engine)]
 OcrServiceDep = Annotated[OcrService, Depends(get_ocr_service)]
+
+
+# --- field extraction against a caller's schema -----------------------------------------------
+#
+# The matching stage has a gate of its own (see `FieldExtractionService`), and the local
+# embedding model - when it is provisioned - is loaded once per process. `None` when it is not:
+# extraction then runs on the lexicon alone and says so in `meta.semantic`.
+
+
+@lru_cache
+def get_semantic_scorer() -> SemanticScorer | None:
+    return build_scorer(get_settings())
+
+
+@lru_cache
+def get_extract_gate() -> OcrGate:
+    settings = get_settings()
+
+    return OcrGate(
+        max_concurrent=settings.ocr_extract_max_concurrent,
+        max_queued=settings.ocr_extract_max_queued,
+        queue_timeout=settings.ocr_queue_timeout_seconds,
+    )
+
+
+def get_field_service(
+    settings: SettingsDep,
+    ocr: OcrServiceDep,
+    scorer: Annotated[SemanticScorer | None, Depends(get_semantic_scorer)],
+    gate: Annotated[OcrGate, Depends(get_extract_gate)],
+) -> FieldExtractionService:
+    return FieldExtractionService(ocr=ocr, settings=settings, scorer=scorer, gate=gate)
+
+
+FieldServiceDep = Annotated[FieldExtractionService, Depends(get_field_service)]

@@ -1,0 +1,687 @@
+"""Arrays: the rows of a table, repeated records, and lists of plain values.
+
+A table is found by its header: a row in which at least two of the item's fields each find a
+column title. The titles' positions are the columns; every cell below is assigned to a column
+by *where it sits* (its left edge if it is left-aligned, its right edge if it is aligned to the
+right, its centre otherwise) - never by counting cells, so a blank cell leaves a blank field
+and does not pull the next column over. Titles the schema did not ask for are columns too,
+and what sits under them is dropped.
+
+A row belongs to the table until something that is not a row appears: a label with a colon, a
+label that names a field outside the array (`Grand Total`), or a gap far larger than the rows'
+own spacing. A header repeated on the next page is skipped; rows that carry on without one are
+followed when their cells still line up with the columns.
+
+Without a table, records are read from a *headed* run of labels (`Riwayat Pendidikan` then
+`Institusi : ...`, `Tahun : ...`): a record ends where one of its fields comes round again.
+Without a heading there is no way to tell these labels from the document's own fields, so
+nothing is made up.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, replace
+from typing import Any
+
+from app.services.ocr.fields.document import DocWord, Label, Ref, Row, Segment
+from app.services.ocr.fields.engine import Cand
+from app.services.ocr.fields.lexicon import coverage, phrase_tokens
+from app.services.ocr.fields.matcher import ACCEPT, Score, phrases
+from app.services.ocr.fields.results import (
+    EXTRACTED,
+    INVALID,
+    NOT_FOUND,
+    FieldResult,
+)
+from app.services.ocr.fields.schema import FieldSpec
+from app.services.ocr.types import Box
+
+COLUMN_TOLERANCE = 0.02
+#: A gap this many times the rows' own spacing ends the table.
+TABLE_GAP_PITCHES = 3.0
+#: ...and a line this close to the one above, starting in lower case, wraps the cell above it.
+WRAP_GAP_PITCHES = 1.8
+MAX_CENTRE_DISTANCE = 0.15
+#: A title is at most this many words; a header row has no more words than this in all.
+MAX_TITLE_WORDS = 4
+MAX_HEADER_WORDS = 24
+MISREAD_MIN_LENGTH = 3
+#: How far down a following page the table's header, or its columns again, are looked for.
+CONTINUATION_SEARCH_ROWS = 8
+#: Two headers are one table if the fields they share overlap by this much...
+SAME_COLUMN_OVERLAP = 0.3
+#: ...and no field of one overlaps a different field of the other by this much.
+CLASH_OVERLAP = 0.5
+#: Two scores this close are a tie.
+ROUND_TIE = 0.02
+#: A segment that covers this much of two titles is two cells, not one.
+FULL_TITLE_COVER = 0.9
+_BULLET = re.compile(r"^\s*(?:[-•*·–]|\d+[.)])\s+")
+_PIECE = re.compile(r"[^,;]+")
+TABLE_SCORE = Score(1.0, None, 1.0, "table")
+
+
+@dataclass(frozen=True)
+class Option:
+    """A run of header words that could title a field's column."""
+
+    score: float
+    length: int
+    first: int
+    last: int
+    #: Written exactly as the field's name or one of its aliases.
+    exact: bool
+
+
+@dataclass
+class Column:
+    spec: FieldSpec | None
+    x0: float
+    x1: float
+
+
+@dataclass
+class Table:
+    page: int
+    row: int
+    columns: list[Column]
+
+    @property
+    def fields(self) -> set[str]:
+        return {c.spec.name for c in self.columns if c.spec is not None}
+
+
+def extract_array(engine: Any, spec: FieldSpec, st: Any) -> Any:
+    item = spec.item
+    if item is None:
+        return None
+    if item.type == "object":
+        return _object_array(engine, spec, st)
+    if item.is_scalar:
+        return _primitive_array(engine, spec, st)
+
+    return _unavailable(spec, st, "unsupported_item_structure")
+
+
+def _unavailable(spec: FieldSpec, st: Any, reason: str, status: str = NOT_FOUND) -> None:
+    st.results[spec.path] = FieldResult(
+        path=spec.path, status=status, reason=reason, required=spec.required
+    )
+
+    return None
+
+
+# --- tables ---------------------------------------------------------------------------------
+
+
+def _row_words(row: Row) -> list[tuple[Segment, DocWord]]:
+    """The row's words in reading order, each with the segment that holds it."""
+    pairs = [(seg, w) for seg in row.segments for w in seg.words if w.box is not None]
+
+    return sorted(pairs, key=lambda pair: pair[1].box.x)
+
+
+def _title_score(spec: FieldSpec, text: str, st: Any) -> float:
+    key = (spec.path, text.casefold())
+    if key not in st.title_scores:
+        st.title_scores[key] = st.matcher.score(spec, text).combined
+
+    return st.title_scores[key]
+
+
+def _within_one(a: str, b: str) -> bool:
+    """At most one letter changed, inserted or dropped."""
+    if a == b:
+        return True
+    if abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        return sum(x != y for x, y in zip(a, b, strict=True)) <= 1
+
+    short, long = sorted((a, b), key=len)
+
+    return any(long[:i] + long[i + 1 :] == short for i in range(len(long)))
+
+
+def _could_be_misread(spec: FieldSpec, text: str) -> bool:
+    """A word one letter away from a word the field's *name* goes by: `Oty` for `Qty`.
+
+    Only the name: an alias is what the caller says the document calls it, and the dictionary
+    group behind an alias (`Jumlah` also means `qty`) must not let a misread title be taken
+    for a field that merely answers to a word of that group.
+    """
+    word = text.casefold()
+    if len(word) < MISREAD_MIN_LENGTH:
+        return False
+    names = {w for token in phrase_tokens(spec.name.replace("_", " ")) for w in token.words}
+
+    return any(len(w) >= MISREAD_MIN_LENGTH and _within_one(w, word) for w in names)
+
+
+def _span(option: Option) -> set[int]:
+    return set(range(option.first, option.last + 1))
+
+
+def _beaten(name: str, option: Option, best: dict[str, Option]) -> bool:
+    """Is there another field whose best title overlaps this one and is at least as good?"""
+    return any(
+        other != name
+        and _span(option) & _span(p)
+        and (p.exact, round(p.score, 2)) >= (option.exact, round(option.score - ROUND_TIE, 2))
+        for other, p in best.items()
+    )
+
+
+def _written(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", text.casefold()))
+
+
+def _assign_header(
+    fields: list[FieldSpec], words: list[tuple[Segment, DocWord]], st: Any
+) -> dict[str, tuple[int, int]]:
+    """field name -> the run of words (first, last index) that titles its column.
+
+    A title is a run of up to four words, so two titles an ordinary space apart are told
+    apart by which of them names a field. One run, one field, and:
+
+    * a title written exactly as the field's name or alias beats one that is only a synonym
+      (`Jumlah` is subtotal's alias and, in the dictionary, a word for quantity);
+    * a title two fields want equally is given to neither - a swapped column makes every row
+      wrong, an unassigned one makes a field `column_not_found`;
+    * only in a row that already has two titles - plainly a header - a field left without one
+      takes a single word that is one letter off a word its name goes by, if exactly one word
+      and one field fit.
+    """
+    n = len(words)
+    written = {spec.name: {_written(p) for p in phrases(spec)} for spec in fields}
+    options: dict[str, list[Option]] = {}
+    for spec in fields:
+        found = []
+        for i in range(n):
+            for j in range(i, min(n, i + MAX_TITLE_WORDS)):
+                if words[i][0] is not words[j][0]:
+                    break  # a title never runs across a column gap
+                text = " ".join(w.text for _, w in words[i : j + 1])
+                score = _title_score(spec, text, st)
+                if score >= ACCEPT:
+                    found.append(Option(score, j - i, i, j, _written(text) in written[spec.name]))
+        options[spec.name] = found
+
+    used: set[int] = set()
+    contested: set[int] = set()
+    assigned: dict[str, tuple[int, int]] = {}
+    remaining = [f.name for f in fields]
+
+    while remaining:
+        best: dict[str, Option] = {}
+        for name in remaining:
+            free = [o for o in options[name] if not (_span(o) & (used | contested))]
+            if free:
+                best[name] = max(free, key=lambda o: (o.exact, o.score, o.length, -o.first))
+        if not best:
+            break
+
+        ready = [name for name, o in best.items() if not _beaten(name, o, best)]
+        if ready:
+            for name in sorted(ready, key=lambda n_: (-best[n_].exact, -best[n_].score)):
+                if _span(best[name]) & used:
+                    continue
+                assigned[name] = (best[name].first, best[name].last)
+                used |= _span(best[name])
+                remaining.remove(name)
+        else:
+            for o in best.values():
+                contested |= _span(o)
+
+    if len(assigned) >= 2:
+        left = [f for f in fields if f.name not in assigned]
+        free_words = [i for i in range(n) if i not in used and i not in contested]
+        near = {
+            f.name: [i for i in free_words if _could_be_misread(f, words[i][1].text)] for f in left
+        }
+        for spec in left:
+            candidates = near[spec.name]
+            rivals = [o for o in left if o is not spec and set(candidates) & set(near[o.name])]
+            if len(candidates) == 1 and not rivals:
+                assigned[spec.name] = (candidates[0], candidates[0])
+                used.add(candidates[0])
+
+    return assigned
+
+
+def _header_of(row: Row, fields: list[FieldSpec], st: Any) -> Table | None:
+    words = _row_words(row)
+    if len(words) < 2 or len(words) > MAX_HEADER_WORDS:
+        return None
+
+    assigned = _assign_header(fields, words, st)
+    if len(assigned) < min(2, len(fields)):
+        return None
+
+    by_first = {
+        i: (next(f for f in fields if f.name == name), j) for name, (i, j) in assigned.items()
+    }
+    columns: list[Column] = []
+    index = 0
+    while index < len(words):
+        if index in by_first:
+            spec, last = by_first[index]
+            boxes = [w.box for _, w in words[index : last + 1]]
+            columns.append(Column(spec, min(b.x for b in boxes), max(b.x + b.width for b in boxes)))
+            index = last + 1
+            continue
+        run = [index]
+        while (
+            run[-1] + 1 < len(words)
+            and run[-1] + 1 not in by_first
+            and words[run[-1] + 1][0] is words[index][0]
+        ):
+            run.append(run[-1] + 1)
+        boxes = [words[k][1].box for k in run]
+        columns.append(Column(None, min(b.x for b in boxes), max(b.x + b.width for b in boxes)))
+        index = run[-1] + 1
+
+    return Table(row.page, row.index, columns)
+
+
+def _coverage(box: Box, column: Column) -> float:
+    """How much of the column's title the box covers, 0.0 to 1.0 (with a little slack)."""
+    width = max(column.x1 - column.x0, 1e-6)
+    left = max(box.x, column.x0 - COLUMN_TOLERANCE)
+    right = min(box.x + box.width, column.x1 + COLUMN_TOLERANCE)
+
+    return max(0.0, right - left) / width
+
+
+def _column_for(box: Box, columns: list[Column]) -> Column | None:
+    """The column a cell sits in: the one its title is most covered by, then the closest edge.
+
+    A long text starts under its title and runs past it; a wide number ends under its title
+    and starts far to the left of it, perhaps over a neighbour's title. In both the title that
+    the cell covers entirely is the column, and where two are covered equally the cell is
+    aligned to one of their edges more closely than to the other's.
+    """
+    s0, s1 = box.x, box.x + box.width
+    touching = [c for c in columns if _coverage(box, c) > 0]
+    if touching:
+        return max(
+            touching,
+            key=lambda c: (
+                round(min(_coverage(box, c), 1.0), 3),
+                -min(abs(s0 - c.x0), abs(s1 - c.x1)),
+            ),
+        )
+
+    centre = (s0 + s1) / 2
+    nearest = min(columns, key=lambda c: abs(centre - (c.x0 + c.x1) / 2))
+    if abs(centre - (nearest.x0 + nearest.x1) / 2) > MAX_CENTRE_DISTANCE:
+        return None
+
+    return nearest
+
+
+def _is_outside_label(seg: Segment, st: Any) -> bool:
+    return any(st.matcher.lexical(leaf, seg.text) >= ACCEPT for leaf in st.leaves) or (
+        st.doc.labels_in(seg) is not None
+    )
+
+
+def _overlap(a: Column, b: Column) -> float:
+    """How much of the narrower of two column titles lies over the other, 0.0 to 1.0."""
+    shared = min(a.x1, b.x1) - max(a.x0, b.x0)
+
+    return max(0.0, shared) / max(min(a.x1 - a.x0, b.x1 - b.x0), 1e-6)
+
+
+def _same_table(a: Table, b: Table) -> bool:
+    """Do two headers describe one table: the fields they share sit in the same columns, and no
+    field of one sits where the other puts a different field? A header that lost a title to the
+    engine on one page is still the table of the page that kept it."""
+    left = {c.spec.name: c for c in a.columns if c.spec is not None}
+    right = {c.spec.name: c for c in b.columns if c.spec is not None}
+    common = set(left) & set(right)
+    if not common or any(_overlap(left[n], right[n]) < SAME_COLUMN_OVERLAP for n in common):
+        return False
+
+    return not any(
+        name != other and _overlap(left[name], right[other]) >= CLASH_OVERLAP
+        for name in left
+        for other in right
+    )
+
+
+def _find_table(engine: Any, spec: FieldSpec, st: Any) -> Table | str | None:
+    """The table (its first header, the fullest header's columns), `several_tables`, or None."""
+    fields = [c for c in spec.item.children if c.is_scalar]
+    found: list[Table] = []
+    for page in st.doc.page_numbers():
+        for row in st.doc.rows(page):
+            table = _header_of(row, fields, st)
+            if table is not None:
+                found.append(table)
+
+    if not found:
+        return None
+
+    first = found[0]
+    same = [t for t in found if t is first or _same_table(first, t)]
+    if any(t not in same and len(t.fields) >= 2 for t in found):
+        return "several_tables"
+
+    fullest = max(same, key=lambda t: len(t.fields))
+
+    return Table(first.page, first.row, fullest.columns)
+
+
+def _cells_of(row: Row, table: Table) -> dict[str, list[Ref]]:
+    """The row's text, cell by cell. A segment across two titles is cut at the word where the
+    text passes from one column to the next: the engine saw one run, the page has two cells."""
+    cells: dict[str, list[Ref]] = {}
+
+    def put(column: Column | None, ref: Ref) -> None:
+        if column is not None and column.spec is not None:
+            cells.setdefault(column.spec.name, []).append(ref)
+
+    for seg in row.segments:
+        if seg.box is None:
+            continue
+        spanned = [c for c in table.columns if _coverage(seg.box, c) >= FULL_TITLE_COVER]
+        if len(spanned) < 2:
+            put(_column_for(seg.box, table.columns), seg.ref)
+            continue
+
+        runs: list[tuple[Column | None, list[DocWord]]] = []
+        for word in seg.words:
+            column = _column_for(word.box, table.columns) if word.box else None
+            if runs and runs[-1][0] is column:
+                runs[-1][1].append(word)
+            else:
+                runs.append((column, [word]))
+        for column, members in runs:
+            put(column, Ref(seg.page, seg.line, members[0].start, members[-1].end))
+
+    return cells
+
+
+def _table_rows(spec: FieldSpec, table: Table, st: Any) -> list[dict[str, list[Ref]]]:
+    fields = [c for c in spec.item.children if c.is_scalar]
+    string_fields = {f.name for f in fields if f.type == "string"}
+    records: list[dict[str, list[Ref]]] = []
+    last_center: dict[int, float] = {}
+    closed = False
+
+    for page in [p for p in st.doc.page_numbers() if p >= table.page]:
+        rows = st.doc.rows(page)
+        pitch = st.doc.pitch(page)
+        start = table.row + 1 if page == table.page else 0
+
+        if page != table.page:
+            # a page that carries the table on has a title or a note before it: find where
+            # the header is repeated or the columns begin again, and read from there
+            first = next(
+                (
+                    (index, repeated)
+                    for index, row in enumerate(rows[:CONTINUATION_SEARCH_ROWS])
+                    if (repeated := _header_of(row, fields, st)) is not None
+                    or _lines_up(row, table)
+                ),
+                None,
+            )
+            if first is None:
+                break  # nothing like the columns near the top: the table is over
+            start = first[0] + (1 if first[1] is not None else 0)
+
+        for row in rows[start:]:
+            if _header_of(row, fields, st) is not None:
+                continue
+
+            seen = last_center.get(page)
+            if seen is not None and row.center - seen > TABLE_GAP_PITCHES * pitch:
+                closed = True
+            if closed or any(_is_outside_label(seg, st) for seg in row.segments):
+                closed = True
+                break
+
+            cells = _cells_of(row, table)
+            if not cells:
+                continue
+
+            wrapped = (
+                records
+                and len(cells) == 1
+                and set(cells) <= string_fields
+                and (st.doc.text_of(next(iter(cells.values()))[0]) or " ")[:1].islower()
+                and seen is not None
+                and row.center - seen <= WRAP_GAP_PITCHES * pitch
+            )
+            if wrapped:
+                name = next(iter(cells))
+                records[-1].setdefault(name, []).extend(cells[name])
+            else:
+                records.append(cells)
+            last_center[page] = row.center
+
+        if closed:
+            break
+
+    return records
+
+
+def _lines_up(row: Row, table: Table) -> bool:
+    hits = sum(
+        1
+        for seg in row.segments
+        if seg.box is not None and _column_for(seg.box, table.columns) is not None
+    )
+
+    return hits >= 2
+
+
+def _row_spec(spec: FieldSpec, index: int) -> FieldSpec:
+    item = spec.item
+    base = f"{spec.path}[{index}]"
+
+    return replace(
+        item,
+        path=base,
+        children=tuple(replace(c, path=f"{base}.{c.name}") for c in item.children),
+    )
+
+
+def _fill_row(
+    engine: Any,
+    spec: FieldSpec,
+    index: int,
+    cells: dict[str, list[Ref]],
+    st: Any,
+    titled: set[str] | None = None,
+) -> dict[str, Any]:
+    """One record: every field of the item resolved from its cell (or its absence)."""
+    from app.services.ocr.fields.normalize import to_json
+
+    row_spec = _row_spec(spec, index)
+    scalars: dict[str, FieldResult] = {}
+
+    for child in row_spec.children:
+        if not child.is_scalar:
+            result = FieldResult(
+                path=child.path, status=NOT_FOUND, reason="unsupported_item_structure"
+            )
+        elif child.name not in cells:
+            reason = "empty_cell"
+            if titled is not None and child.name not in titled:
+                reason = "column_not_found"  # no title for this field: not that its cell is blank
+            result = FieldResult(
+                path=child.path,
+                status=NOT_FOUND,
+                reason=cells.get("__reason__") or reason,
+                required=child.required,
+            )
+        else:
+            refs = cells[child.name]
+            text = " ".join(st.doc.text_of(r) or "" for r in refs).strip()
+            cand = Cand(None, refs, text, "cell", TABLE_SCORE, 1.0)
+            result = engine.decide(child, [cand], st)
+        scalars[child.name] = result
+        st.results[child.path] = result
+
+    engine._derive(row_spec, scalars, st)
+
+    return {
+        c.name: to_json(c, scalars[c.name].value) if c.is_scalar else None
+        for c in row_spec.children
+    }
+
+
+def _finish(spec: FieldSpec, st: Any, records: list[dict[str, Any]], reason: str | None) -> Any:
+    st.results[spec.path] = FieldResult(
+        path=spec.path, status=EXTRACTED, reason=reason, required=spec.required, basis="table"
+    )
+
+    return records
+
+
+def _object_array(engine: Any, spec: FieldSpec, st: Any) -> Any:
+    found = _find_table(engine, spec, st)
+    if found == "several_tables":
+        return _unavailable(spec, st, "several_tables", "ambiguous")
+
+    if isinstance(found, Table):
+        rows = _table_rows(spec, found, st)
+        if len(rows) > engine.max_array_items:
+            return _unavailable(spec, st, "too_many_rows", INVALID)
+
+        titled = found.fields
+        records = [_fill_row(engine, spec, i, row, st, titled) for i, row in enumerate(rows)]
+
+        return _finish(spec, st, records, None if records else "no_rows")
+
+    blocks = _blocks(spec, st)
+    if blocks is None:
+        return _unavailable(spec, st, "no_table_found")
+    if len(blocks) > engine.max_array_items:
+        return _unavailable(spec, st, "too_many_rows", INVALID)
+
+    records = [
+        _fill_row(engine, spec, i, {**block, "__reason__": "not_in_record"}, st)
+        for i, block in enumerate(blocks)
+    ]
+
+    return _finish(spec, st, records, None if records else "no_rows")
+
+
+# --- records under a heading ------------------------------------------------------------------
+
+
+def _order(label: Label) -> tuple[int, int, float]:
+    seg = label.segment
+
+    return (seg.page, seg.row, seg.box.x if seg.box else 0.0)
+
+
+def _blocks(spec: FieldSpec, st: Any) -> list[dict[str, list[Ref]]] | None:
+    labels = sorted(
+        (lb for lb in st.doc.labels(include_bare=True) if lb.segment.box is not None), key=_order
+    )
+    anchors = [
+        lb
+        for lb in labels
+        if lb.kind != "colon" and any(coverage(p, lb.text) >= 0.99 for p in phrases(spec))
+    ]
+    if not anchors:
+        return None
+
+    fields = [c for c in spec.item.children if c.is_scalar]
+    position = labels.index(anchors[0])
+    records: list[dict[str, list[Ref]]] = []
+    current: dict[str, list[Ref]] = {}
+    engine_like = st.matcher
+
+    for label in labels[position + 1 :]:
+        scores = [(engine_like.score(f, label.text).combined, f) for f in fields]
+        best, field_spec = max(scores, key=lambda s: s[0])
+        if best < ACCEPT:
+            if any(engine_like.lexical(leaf, label.text) >= ACCEPT for leaf in st.leaves):
+                break  # one of the document's own fields: the records are over
+            continue
+
+        refs = _value_refs(label, st)
+        if not refs:
+            continue
+        if field_spec.name in current:
+            records.append(current)
+            current = {}
+        current[field_spec.name] = refs
+
+    if current:
+        records.append(current)
+
+    return records
+
+
+def _value_refs(label: Label, st: Any) -> list[Ref]:
+    if label.kind == "colon":
+        return [label.inline]
+    right = st.doc.values_right(label)[:1]
+
+    return right or st.doc.values_below(label)[:1]
+
+
+# --- lists of plain values --------------------------------------------------------------------
+
+
+def _primitive_array(engine: Any, spec: FieldSpec, st: Any) -> Any:
+    cands = engine._candidates(spec, st)
+    if not cands:
+        return _unavailable(spec, st, "no_matching_label")
+
+    cands.sort(key=lambda c: -c.rank)
+    band = [c for c in cands if c.rank >= cands[0].rank - 0.08]
+    texts = {" ".join(st.doc.text_of(r) or "" for r in c.refs) for c in band}
+    if len(texts) > 1:
+        return _unavailable(spec, st, "several_plausible_readings", "ambiguous")
+
+    cand = band[0]
+    refs = list(cand.refs)
+    first = st.doc.text_of(refs[0]) or ""
+    if _BULLET.match(first) or cand.relation == "below":
+        refs += st.doc.continuation_after(
+            refs[0], lambda text: engine._is_label_like(st, text), max_lines=engine.max_array_items
+        )
+
+    pieces: list[Ref] = []
+    for ref in refs:
+        text = st.doc.text_of(ref) or ""
+        bullet = _BULLET.match(text)
+        base = ref.start + (bullet.end() if bullet else 0)
+        body = text[bullet.end() if bullet else 0 :]
+        for match in _PIECE.finditer(body):
+            piece = match.group()
+            lead = len(piece) - len(piece.lstrip())
+            stripped = piece.strip()
+            if stripped:
+                start = base + match.start() + lead
+                pieces.append(Ref(ref.page, ref.line, start, start + len(stripped)))
+
+    if len(pieces) > engine.max_array_items:
+        return _unavailable(spec, st, "too_many_rows", INVALID)
+    if not pieces:
+        return _unavailable(spec, st, "no_matching_label")
+
+    from app.services.ocr.fields.normalize import to_json
+
+    values: list[Any] = []
+    for index, ref in enumerate(pieces):
+        item = replace(spec.item, path=f"{spec.path}[{index}]")
+        text = st.doc.text_of(ref) or ""
+        result = engine.decide(item, [Cand(None, [ref], text, "cell", TABLE_SCORE, 1.0)], st)
+        st.results[item.path] = result
+        if result.status != EXTRACTED:
+            return _unavailable(spec, st, f"item_{result.status}", INVALID)
+        values.append(to_json(item, result.value))
+
+    return _finish(spec, st, values, None)
+
+
+__all__ = ["extract_array"]

@@ -44,6 +44,8 @@ MIN_ORIENTATION_CONFIDENCE = 2.0
 #: How often a running child is asked whether anybody still wants its answer.
 POLL_SECONDS = 0.05
 LANGUAGE = re.compile(r"[a-z]{3}(?:_[a-z]{2,8})?")
+#: A page (3), a block (6), one line (7), one word (8): the modes this service uses.
+SEGMENTATION_MODES = frozenset({3, 6, 7, 8})
 #: How long the list of installed languages is trusted. Provisioning one is rare and the next
 #: request after it should see it, so this is short.
 LANGUAGE_CACHE_SECONDS = 30.0
@@ -146,17 +148,24 @@ class TesseractEngine:
     # -- reading -----------------------------------------------------------------------------
 
     def recognize(
-        self, image: np.ndarray, languages: tuple[str, ...], deadline: Deadline
+        self,
+        image: np.ndarray,
+        languages: tuple[str, ...],
+        deadline: Deadline,
+        *,
+        psm: int = 3,
     ) -> list[RawWord]:
         for code in languages:  # defence in depth: the service has already validated these
             if not LANGUAGE.fullmatch(code):
                 raise OcrEngineFailedError("Invalid language code.")
+        if psm not in SEGMENTATION_MODES:  # an integer from this list, never text from a caller
+            raise OcrEngineFailedError("Invalid segmentation mode.")
 
         command = [
             "-l",
             "+".join(languages),
             "--psm",
-            "3",
+            str(psm),
             *self._tessdata(),
             # A parameter and not the `tsv` config: that is a file under `<tessdata>/configs/`,
             # which a directory holding only language data does not have - and Tesseract then

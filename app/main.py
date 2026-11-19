@@ -15,13 +15,15 @@ from app.api.deps import (
     get_challenge_service,
     get_face_engine,
     get_ocr_engine,
+    get_semantic_scorer,
     get_stt_engine,
 )
-from app.api.routes import health, liveness, ocr, speech, verify
+from app.api.routes import health, liveness, ocr, ocr_fields, speech, verify
 from app.core.config import RuntimeRole, Settings, get_settings
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging
 from app.services.ocr.factory import library_problem
+from app.services.ocr.fields.semantic import semantic_problem
 from app.services.ocr.service import sweep_stale_workdirs
 from app.services.speech.providers import stt_provisioning_problem
 
@@ -49,8 +51,10 @@ SPEECH_DESCRIPTION = (
 
 OCR_DESCRIPTION = (
     "OCR: `/ocr/extract` reads a PNG or a PDF and returns its text as an array of pages, "
-    "each with lines, positions and the engine's own confidence. `/ocr/ready` says whether "
-    "it could. Nothing is persisted."
+    "each with lines, positions and the engine's own confidence. `/ocr/extract-fields` reads "
+    "a document against a schema the caller sends and returns exactly those fields, each "
+    "with the text it was read from and a status that says when it could not be - never a "
+    "guess. `/ocr/ready` says whether it could. Nothing is persisted."
 )
 
 
@@ -155,6 +159,29 @@ def _start_ocr(settings: Settings) -> None:
             problem,
         )
 
+    _start_semantic(settings)
+
+
+def _start_semantic(settings: Settings) -> None:
+    """The optional embedding model for `/ocr/extract-fields`. Logged, never raised: without it
+    the lexicon still matches fields, and raw OCR is not involved at all."""
+    if not settings.ocr_semantic_enabled:
+        return
+
+    if (problem := semantic_problem(settings)) is not None:
+        logger.warning(
+            "FSA_OCR_SEMANTIC_ENABLED is on but the model cannot be used (%s); field extraction "
+            "runs on the lexicon alone. See scripts/provision_semantic_model.py.",
+            problem,
+        )
+        return
+
+    scorer = get_semantic_scorer()
+    if scorer is None:
+        logger.warning("The semantic model is provisioned but did not load; lexicon only.")
+    else:
+        logger.info("Semantic model ready: %s.", scorer.name)
+
 
 def _start_speech(settings: Settings) -> None:
     """Say at boot what would otherwise surface as a 503 on the first request.
@@ -236,6 +263,7 @@ def create_app() -> FastAPI:
 
     if settings.serves_ocr:
         app.include_router(ocr.router, prefix=settings.api_prefix)
+        app.include_router(ocr_fields.router, prefix=settings.api_prefix)
 
     return app
 

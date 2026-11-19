@@ -240,6 +240,29 @@ class OcrEngineFailedError(AppError):
     status_code = 500
 
 
+class InvalidSchemaError(AppError):
+    """The field schema the caller sent is outside the vocabulary this service reads.
+
+    `details` says which field (`path`) and why (`reason`) - never the schema itself back, which
+    can be large and is the caller's.
+    """
+
+    code = "invalid_schema"
+    status_code = 422
+
+
+class InvalidOptionsError(AppError):
+    code = "invalid_options"
+    status_code = 422
+
+
+class SemanticUnavailableError(AppError):
+    """Matching was asked to be semantic (`semantic: "required"`) and the model is not there."""
+
+    code = "ocr_semantic_unavailable"
+    status_code = 503
+
+
 class ProcessingTimeoutError(AppError):
     code = "processing_timeout"
     status_code = 504

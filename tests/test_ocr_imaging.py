@@ -297,3 +297,42 @@ def test_a_box_in_pixels_becomes_fractions_of_the_page_with_the_origin_at_the_to
 )
 def test_a_box_is_kept_inside_the_page_or_dropped(args, expected):
     assert Box.clamped(*args) == expected
+
+
+# --- a piece of the page, for reading it again -------------------------------------------------
+
+
+def test_a_crop_for_a_second_reading_is_the_boxed_region_with_margin_scaled_and_framed():
+    from app.services.ocr.imaging import crop_for_reread
+    from app.services.ocr.types import Box
+
+    page = np.full((500, 1000), 255, dtype=np.uint8)
+    page[190:230, 295:505] = 0  # exactly the region the box plus its margin will cut out
+    box = Box(0.30, 0.40, 0.20, 0.04)  # x 300-500, y 200-220 on a 1000x500 page
+
+    crop = crop_for_reread(page, box, 2.0)
+
+    # margin: half a line above and below (10 px), 0.5% of the width either side (5 px);
+    # that is 210 x 40 px, doubled to 420 x 80 and framed by 12 px of paper on every side
+    assert crop.shape == (104, 444)
+    assert crop[12:-12, 12:-12].max() == 0  # all of it is the black region
+    assert (crop[:12] == 255).all() and (crop[:, :12] == 255).all()
+
+
+def test_a_box_at_the_edge_of_the_page_is_clamped_not_refused():
+    from app.services.ocr.imaging import crop_for_reread
+    from app.services.ocr.types import Box
+
+    page = np.full((500, 1000), 255, dtype=np.uint8)
+    crop = crop_for_reread(page, Box(0.0, 0.0, 0.1, 0.02), 2.0)
+
+    assert crop is not None and crop.shape[0] > 24 and crop.shape[1] > 24
+
+
+def test_a_box_with_nothing_in_it_has_no_crop():
+    from app.services.ocr.imaging import crop_for_reread
+    from app.services.ocr.types import Box
+
+    page = np.full((500, 1000), 255, dtype=np.uint8)
+
+    assert crop_for_reread(page, Box(1.0, 1.0, 0.0, 0.0), 2.0) is None

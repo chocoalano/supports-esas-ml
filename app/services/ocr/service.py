@@ -23,6 +23,8 @@ import os
 import shutil
 import tempfile
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -46,6 +48,7 @@ from app.services.ocr.gate import OcrGate
 from app.services.ocr.layout import lines_from_raw, mean_confidence, renumber
 from app.services.ocr.lifecycle import Deadline
 from app.services.ocr.pdf import PageInfo, PdfFile
+from app.services.ocr.pdf_isolated import IsolatedPdfFile
 from app.services.ocr.types import Box, Line, Page
 
 logger = logging.getLogger(__name__)
@@ -158,6 +161,19 @@ class OcrService:
         kind_hint: str | None = None,
     ) -> Extraction:
         """Read the upload. Raises an `AppError` for every refusal; never returns a part."""
+        async with self.session(upload, params) as session:
+            return session.extraction
+
+    @asynccontextmanager
+    async def session(
+        self, upload: UploadFile, params: ExtractionParams
+    ) -> AsyncIterator[DocumentSession]:
+        """The document, read - and kept, in its private directory, until the block ends.
+
+        Reading is `extract`; keeping the file is for whoever has to look at the page again
+        (`DocumentSession.reread`). The directory is removed when the block exits, however it
+        exits, and nothing here outlives it.
+        """
         started = time.perf_counter()
         settings = self._settings
 
@@ -193,7 +209,7 @@ class OcrService:
             result.queue_wait_ms = int((waited - started) * 1000)
             result.processing_ms = int((time.perf_counter() - started) * 1000)
 
-            return result
+            yield DocumentSession(self, path, kind, result)
         finally:
             # A directory of one file this service wrote. `rmtree` unlinks; it does not claim
             # the bytes are gone from the disk, and nothing here says they are.
@@ -259,7 +275,7 @@ class OcrService:
             )
 
         budget = _Budget(self._settings.ocr_max_cumulative_rendered_pixels)
-        with PdfFile(path) as pdf:
+        with self._open_pdf(path, deadline) as pdf:
             total = pdf.page_count
             first = params.page_from or 1
             last = params.page_to or total
@@ -291,6 +307,13 @@ class OcrService:
         result.rendered_pixels = budget.used
 
         return result
+
+    def _open_pdf(self, path: Path, deadline: Deadline):  # noqa: ANN202
+        """The PDF reader: in a process of its own, unless this deployment turned that off."""
+        if self._settings.ocr_pdf_isolation == "process":
+            return IsolatedPdfFile(path, settings=self._settings, deadline=deadline)
+
+        return PdfFile(path)
 
     def _read_pdf_page(
         self,
@@ -449,6 +472,73 @@ class OcrService:
         scale = self._settings.ocr_render_dpi / 72.0
 
         return math.ceil(info.width_pt * scale) * math.ceil(info.height_pt * scale)
+
+
+#: One re-read may take this long; the request's own deadline is the larger bound.
+REREAD_SECONDS = 15.0
+#: Upright pages kept while values on them are read again; more would be pixels held for nothing.
+REREAD_PAGES_KEPT = 2
+
+
+class DocumentSession:
+    """The document as read, with the means to look at a place on it again.
+
+    A second look is a different question to the engine than the first - one value, enlarged,
+    in a frame of paper, in one language model - and the way two answers to different
+    questions that still agree become evidence. Nothing about it is kept beyond the request,
+    and what it renders counts against the same pixel budget as the first reading.
+    """
+
+    def __init__(self, service: OcrService, path: Path, kind: str, extraction: Extraction) -> None:
+        self._service = service
+        self._path = path
+        self._kind = kind
+        self.extraction = extraction
+        self._upright: dict[int, object] = {}
+        self._rendered = extraction.rendered_pixels
+
+    def reread(self, page: int, box: Box, languages: tuple[str, ...], scale: float) -> str | None:
+        """The text of `box` on `page`, read alone. None when nothing could be read there."""
+        gray = self._page(page)
+        if gray is None:
+            return None
+
+        crop = imaging.crop_for_reread(gray, box, scale)
+        if crop is None:
+            return None
+
+        words = self._service._engine.recognize(crop, languages, Deadline(REREAD_SECONDS), psm=7)
+        text = " ".join(word.text for word in words).strip()
+
+        return text or None
+
+    def _page(self, number: int):  # noqa: ANN202 - an ndarray, or None
+        if number in self._upright:
+            return self._upright[number]
+
+        page = next((p for p in self.extraction.pages if p.page == number), None)
+        if page is None:
+            return None
+
+        service, settings = self._service, self._service._settings
+        if self._kind == "png":
+            gray = imaging.decode_png(
+                self._path.read_bytes(), max_pixels=settings.ocr_max_image_pixels
+            )
+        else:
+            with service._open_pdf(self._path, Deadline(REREAD_SECONDS)) as pdf:
+                pixels = service._render_pixels(pdf.info(number - 1))
+                if self._rendered + pixels > settings.ocr_max_cumulative_rendered_pixels:
+                    return None
+                self._rendered += pixels
+                gray = pdf.render_gray(number - 1, settings.ocr_render_dpi)
+
+        gray = imaging.rotate_clockwise(imaging.prepare(gray), page.rotation_applied)
+        if len(self._upright) >= REREAD_PAGES_KEPT:
+            self._upright.pop(next(iter(self._upright)))
+        self._upright[number] = gray
+
+        return gray
 
 
 def _page(
