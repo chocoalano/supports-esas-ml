@@ -20,6 +20,8 @@ from app.core.disconnect import CancellableFaceEngine, CancellableFrameSampler
 from app.core.errors import OcrDisabledError, SttDisabledError, TtsDisabledError
 from app.services.challenge import ChallengeService
 from app.services.face_engine import FaceEngine, InsightFaceEngine
+from app.services.face_guard import FlooredVerificationService
+from app.services.face_opencv import OpenCvFaceEngine
 from app.services.liveness import LivenessService
 from app.services.ocr.engine import OcrEngine
 from app.services.ocr.factory import build_ocr_engine
@@ -39,7 +41,17 @@ SettingsDep = Annotated[Settings, Depends(get_settings)]
 
 @lru_cache
 def get_face_engine() -> FaceEngine:
-    return InsightFaceEngine(get_settings())
+    """The configured engine - one of two, never both and never one *for* the other.
+
+    `insightface` is the engine this service shipped with, and is built only when an operator names
+    it: embeddings of the two models are not comparable, so a failure of one is not something the
+    other can quietly cover for.
+    """
+    settings = get_settings()
+    if settings.face_provider == "insightface":
+        return InsightFaceEngine(settings)
+
+    return OpenCvFaceEngine(settings)
 
 
 @lru_cache
@@ -120,7 +132,7 @@ def get_verification_service(
     sampler: FrameSamplerDep,
     settings: SettingsDep,
 ) -> VerificationService:
-    return VerificationService(
+    return FlooredVerificationService(
         engine=CancellableFaceEngine(engine),
         sampler=CancellableFrameSampler(sampler),
         settings=settings,

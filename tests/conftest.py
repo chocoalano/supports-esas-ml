@@ -288,6 +288,11 @@ def _isolated_env(monkeypatch: pytest.MonkeyPatch):
 @pytest.fixture
 def settings() -> Settings:
     return Settings(
+        # These tests drive the decision logic and liveness with synthetic embeddings and 68-point
+        # landmarks built for the numbers this service shipped with (a 0.38 threshold, a mouth to
+        # open). What the OpenCV provider changes about those numbers has tests of its own
+        # (tests/test_face_provider_settings.py); pinning it here keeps these about what they say.
+        face_provider="insightface",
         warm_up_on_startup=False,
         allowed_video_types=["video/webm", "video/mp4", "text/plain"],
         challenge_secret="test-secret-key",

@@ -131,6 +131,51 @@ class OcrConfigError(RuntimeError):
     """
 
 
+class FaceConfigError(RuntimeError):
+    """The Face settings of a Face runtime cannot be served. Raised at boot.
+
+    Not a `ValueError`, for the reason `SpeechConfigError` is not.
+    """
+
+
+#: What the OpenCV provider (YuNet + SFace) changes about the numbers that decide a verdict, for
+#: every setting the operator did not give. The cosine scale of SFace is not the scale of the model
+#: this service started with, so the thresholds are not carried over: they come from
+#: `scripts/evaluate_face_lfw.py` (see README, "Kalibrasi"). Only defaults - an explicit value wins.
+#:
+#: `challenge_actions` is the four head-pose actions: YuNet gives five keypoints and no 68-point
+#: landmarks, and `open_mouth`/`blink` are measured on those. A pool that asked for them could never
+#: be satisfied (`landmarks_unavailable`), so it is refused at boot instead of failing every clip.
+FACE_OPENCV_DEFAULTS: dict[str, object] = {
+    #: YuNet's confidence cut-off - `min_det_score` is the setting the response reports back when no
+    #: face is found, so it is the one that has to hold the number that was used. Not tuned: at this
+    #: value the detector found a face in 13,232 of the 13,233 LFW pictures, and a stricter one was
+    #: not tried.
+    "min_det_score": 0.85,
+    #: The next four are what the rule frozen in `scripts/evaluate_face_lfw.py` produced on its
+    #: first run over LFW (311 identities with six or more pictures; the selection used the 145 of
+    #: them that fall in `dev` and nothing else): the accept level A = 0.37 is the smallest score
+    #: above which at most 0.1% of impostor trials reach, the genuine side was far enough above it
+    #: that the band took its minimum of 0.02, and `match_threshold = A - band`. On the 166 held-out
+    #: `test` identities that gave 0.032% false accepts (79 of 249,000 trials, 95% upper bound
+    #: 0.038%) and 99.4% of genuine trials accepted. The floor is the level that would let 1% of
+    #: impostor trials through (measured 0.47% on `test`), less the band: no caller may ask for
+    #: more leniency than that. The frame threshold follows the match threshold, as it always did.
+    #:
+    #: What this is not: LFW is press photographs of public figures, not a workforce, and has no
+    #: video - nothing calibrates the clip rule (`min_match_ratio`, top-K frames) or liveness. A
+    #: development calibration, to be redone on the deployment's own captures before it is trusted.
+    "match_threshold": 0.35,
+    "frame_match_threshold": 0.35,
+    "inconclusive_band": 0.02,
+    "min_match_threshold": 0.285,
+    "challenge_actions": ["turn_left", "turn_right", "look_up", "look_down"],
+}
+
+#: Actions measured on landmarks only the 68-point model provides.
+LANDMARK_ACTIONS = frozenset({"open_mouth", "blink"})
+
+
 def parse_prosody_percent(value: str) -> int | None:
     """`"+10%"` -> 10, or None when it is not a contract-conforming value.
 
@@ -250,6 +295,27 @@ class Settings(BaseSettings):
     #: Load the 68-point landmark model. Required by the liveness endpoints;
     #: turn it off to save memory if you only need similarity scoring.
     enable_landmarks: bool = True
+    #: Which engine detects and embeds faces. `opencv_sface` is OpenCV's YuNet + SFace (the default,
+    #: and the only one with a pinned, verified model set); `insightface` is the engine this service
+    #: shipped with, kept only to be chosen *explicitly* during a migration. There is no fallback
+    #: from one to the other: embeddings of different models are not comparable.
+    face_provider: Literal["opencv_sface", "insightface"] = "opencv_sface"
+    #: Directory holding the YuNet and SFace files (see `scripts/provision_face_models.py`).
+    face_model_dir: str | None = None
+    #: The operator's acknowledgement that the weights' commercial terms are unverified; the engine
+    #: refuses to load without it. The exact sentence is `face_models.LICENSE_ACK`.
+    face_model_license_ack: str = ""
+    #: Overlap above which YuNet merges two boxes into one face.
+    yunet_nms_threshold: float = Field(default=0.3, gt=0.0, le=1.0, allow_inf_nan=False)
+    #: Candidate boxes kept before suppression. OpenCV's default is 5000; a check wants one face.
+    yunet_top_k: int = Field(default=50, ge=1, le=5000)
+    #: Threads OpenCV may use (0 = its own default). The low resource profile of a 1 vCPU host is 1.
+    face_engine_threads: int = Field(default=0, ge=0, le=64)
+    #: No caller may ask for a similarity cut-off below this. The threshold travels with every
+    #: request (one deployment, several workspaces); a figure tuned for another model, or a lenient
+    #: one meant for a different camera, would otherwise lower the bar silently. Applied upward and
+    #: reported back in `thresholds`, never refused. None = no floor.
+    min_match_threshold: float | None = Field(default=None, ge=-1.0, le=1.0, allow_inf_nan=False)
 
     # --- Reference images ----------------------------------------------------
     min_reference_images: int = 5
@@ -695,6 +761,20 @@ class Settings(BaseSettings):
 
         return data
 
+    @model_validator(mode="before")
+    @classmethod
+    def _apply_face_provider(cls, data: object) -> object:
+        """Under the OpenCV provider, the numbers that decide a verdict are its own.
+
+        Applied to a provider that is *absent* from the input too: that is the default provider.
+        The legacy thresholds are never silently kept for a model they were not measured on.
+        """
+        if isinstance(data, dict) and data.get("face_provider", "opencv_sface") == "opencv_sface":
+            for name, value in FACE_OPENCV_DEFAULTS.items():
+                data.setdefault(name, list(value) if isinstance(value, list) else value)
+
+        return data
+
     @field_validator("stt_default_language", "stt_model_root", mode="before")
     @classmethod
     def _blank_is_unset(cls, value: object) -> object:
@@ -703,6 +783,21 @@ class Settings(BaseSettings):
             return None
 
         return value
+
+    @model_validator(mode="after")
+    def _validate_face(self) -> Settings:
+        """Refuse to boot a Face runtime that names the OpenCV provider and asks it for what it
+        cannot measure. A provider nobody named is the default one, and is checked when the engine
+        loads (`OpenCvFaceEngine.load`) instead: an operator who has never heard of the setting
+        finds out from a 503 that names the cause, not from a service that will not start."""
+        if (
+            self.serves_face
+            and "face_provider" in self.model_fields_set
+            and (problems := face_config_problems(self))
+        ):
+            raise FaceConfigError("Invalid Face configuration: " + "; ".join(problems))
+
+        return self
 
     @model_validator(mode="after")
     def _validate_speech(self) -> Settings:
@@ -952,6 +1047,38 @@ def ocr_profile_overrides(settings: Settings) -> dict[str, tuple[object, object]
         for name, value in OCR_LOW_RESOURCE.items()
         if getattr(settings, name) != value
     }
+
+
+def face_provider_overrides(settings: Settings) -> dict[str, tuple[object, object]]:
+    """The settings an operator gave that differ from the OpenCV provider's own defaults.
+
+    An explicit value beats a default, and `.env.example` once listed `FSA_MATCH_THRESHOLD=0.38`:
+    a `.env` copied from it would carry another model's cut-off to this one without a word. The
+    engine names each such setting, with what it is and what the provider would have used.
+    """
+    if settings.face_provider != "opencv_sface":
+        return {}
+
+    return {
+        name: (getattr(settings, name), default)
+        for name, default in FACE_OPENCV_DEFAULTS.items()
+        if getattr(settings, name) != default
+    }
+
+
+def face_config_problems(settings: Settings) -> list[str]:
+    """What is wrong with the Face configuration, in the operator's words."""
+    problems: list[str] = []
+    if settings.face_provider == "opencv_sface":
+        wanted = sorted(LANDMARK_ACTIONS & set(settings.challenge_actions))
+        if wanted:
+            problems.append(
+                f"FSA_CHALLENGE_ACTIONS has {', '.join(wanted)}, which are measured on the "
+                "68-point landmark model; the OpenCV provider (YuNet) gives five keypoints, so "
+                "those actions could never be performed. Leave them out of the pool"
+            )
+
+    return problems
 
 
 def ocr_config_problems(settings: Settings) -> list[str]:

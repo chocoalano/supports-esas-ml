@@ -7,8 +7,11 @@ anyio>=4.4
 
 numpy>=1.26,<2.3
 opencv-python-headless>=4.10,<5.0
+# Face (bawaan): YuNet + SFace dijalankan OpenCV (baris di atas) dari dua berkas ONNX yang
+# disediakan scripts/provision_face_models.py - tanpa paket tambahan. insightface (buffalo_l,
+# bobot non-komersial) adalah provider lama: requirements-legacy-insightface.txt.
+# ONNX Runtime tinggal dipakai model semantik OCR (opsional, di-import lazy).
 onnxruntime>=1.19,<2.0
-insightface==0.7.3
 
 # --- Speech (hanya dipakai FSA_RUNTIME_ROLE=speech/all; di-import lazy) ---------
 # Sempit dengan sengaja: hanya patch release yang boleh masuk otomatis. Minor
