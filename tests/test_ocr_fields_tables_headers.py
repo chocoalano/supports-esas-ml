@@ -122,13 +122,42 @@ def test_titles_that_say_a_little_more_or_less_than_the_field_are_the_fields():
 
 
 def test_a_row_of_partial_titles_with_no_plain_title_among_them_is_not_a_header():
-    # `Date Given` and `Dose Number` are each part of a field's name and neither is plainly a title:
-    # without one that is, two phrases that merely share a word with two fields are not a table
+    # `Vaccine` is a part of `vaccine.name` and of `vaccine.dose`, `Shot` of three fields: neither
+    # is plainly a title, and a title two fields want equally is given to neither
     rows, out = read(
-        [[[(0.06, "Date Given"), (0.40, "Dose Number")], [(0.06, "06/05/2024"), (0.40, "1")]]],
+        [[[(0.06, "Vaccine"), (0.40, "Shot")], [(0.06, "BCG"), (0.40, "06/05/2024")]]],
         VACCINES,
         "doses",
     )
 
     assert rows is None
     assert out.results["doses"].reason == "no_table_found"
+
+
+def test_a_column_of_a_nested_object_is_titled_by_its_own_name_alone():
+    # `dose`, `batch` and `site` are `vaccine.dose`, `shot.batch`, `shot.site`: nothing on the page
+    # says `shot`, and a title that is a field's own name is plainly its title
+    schema = {
+        "doses": [
+            {
+                "vaccine": {"name": "string", "dose": "int"},
+                "shot": {"batch": "string", "site": "string"},
+            }
+        ]
+    }
+    rows, _ = read(
+        [
+            [
+                [(0.06, "Vaccine"), (0.36, "Dose"), (0.50, "Batch"), (0.76, "Site")],
+                [(0.06, "BCG"), (0.36, "1"), (0.50, "BN-8"), (0.76, "Arm")],
+                [(0.06, "Polio"), (0.36, "2"), (0.50, "BN-9"), (0.76, "Leg")],
+            ]
+        ],
+        schema,
+        "doses",
+    )
+
+    assert rows[1] == {
+        "vaccine": {"name": "Polio", "dose": 2},
+        "shot": {"batch": "BN-9", "site": "Leg"},
+    }

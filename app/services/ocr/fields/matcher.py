@@ -56,26 +56,29 @@ class Score:
 
 
 def phrases(spec: FieldSpec, *, bare: bool = True) -> list[str]:
-    """What the field is called: its name, its aliases - and, for a date, its name without the
-    word `date`. `start_date` is titled `From`, `Start` or `Mulai`; nobody heads a column of dates
-    `Start Date` more often than they head it with what the date is the date *of*.
+    """What the field is called: its name, its aliases - and, for matching words, two shortenings.
 
-    The shortened name is for matching words. It is not what the embedding model is asked about:
-    `invoice` is, to a model, very like `Nomor Faktur`, and `invoice_date` is not."""
+    A date's name without the word `date`: `start_date` is titled `From`, `Start` or `Mulai`; nobody
+    heads a column of dates `Start Date` more often than with what the date is the date *of*. And a
+    column of an object nested in an item - `shot.batch`, flattened to `shot_batch` - by its *own*
+    name, `batch`: the page prints the columns, and the object around them is the schema's.
+
+    The shortened names are not what the embedding model is asked about: `invoice` is, to a model,
+    very like `Nomor Faktur`, and `invoice_date` is not."""
     name = spec.name.replace("_", " ")
     out = [name, *spec.aliases]
-    if bare and spec.type in ("date", "datetime"):
-        # Of the field's *own* name: `lahir_tanggal` is `tanggal` of the object `lahir`, and
-        # `Lahir` is nothing of its own.
-        own = spec.path.rsplit(".", 1)[-1].split("[")[0] if "." in spec.path else spec.name
-        own = own if spec.name.endswith(own) else spec.name
-        bare = " ".join(
-            token.text
-            for token in phrase_tokens(own.replace("_", " "))
-            if "tanggal" not in token.concepts
-        )
-        if bare and bare != name:
-            out.append(bare)
+    if not bare:
+        return out
+
+    # Of the field's *own* name: `lahir_tanggal` is `tanggal` of the object `lahir`.
+    own = spec.path.rsplit(".", 1)[-1].split("[")[0] if "." in spec.path else spec.name
+    own = (own if spec.name.endswith(own) else spec.name).replace("_", " ")
+    if own != name and own not in out:
+        out.append(own)
+    if spec.type in ("date", "datetime"):
+        short = " ".join(t.text for t in phrase_tokens(own) if "tanggal" not in t.concepts)
+        if short and short != name and short not in out:
+            out.append(short)
 
     return out
 
