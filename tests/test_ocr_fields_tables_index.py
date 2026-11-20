@@ -139,3 +139,45 @@ def test_numbers_that_do_not_count_up_are_not_a_counter():
     )
 
     assert len(rows) == 4
+
+
+def test_a_line_with_nothing_but_the_key_is_the_end_of_the_cell_above_even_without_a_number():
+    # a description wraps: `(merk bebas)` stands in the name's own column and says nothing else.
+    # The counter says it is not a record; its being in the name column does not make it one.
+    rows = read(
+        person(1, "Kertas HVS A4", "Dinas", "0848-6697-2413"),
+        [(0.12, "(merk bebas)")],
+        person(2, "Toner printer", "Bagian Umum", "0839-9832-9465"),
+        person(3, "Map folder biru", "Gudang", "0844-5018-5253"),
+    )
+
+    assert [r["nama"] for r in rows] == [
+        "Kertas HVS A4 (merk bebas)",
+        "Toner printer",
+        "Map folder biru",
+    ]
+
+
+def test_a_column_of_numbers_under_another_heading_is_not_a_counter():
+    # `Kode` holds 1, 2, 3 - a code that happens to count. Nothing in the table says it numbers the
+    # records, so a capitalised line of text under a record is a record of its own, as ever
+    schema = {"rows": [{"kode": "string", "nama": "string", "kota": "string"}]}
+    spec = parse_schema(json.dumps(schema), LIMITS)
+    page = page_of(
+        [
+            [(0.06, "Kode"), (0.20, "Nama"), (0.50, "Kota")],
+            [(0.06, "1"), (0.20, "Novi Utomo"), (0.50, "Dinas Pendidikan")],
+            [(0.50, "Kediri")],
+            [(0.06, "2"), (0.20, "Rangga"), (0.50, "Bogor")],
+            [(0.06, "3"), (0.20, "Eko"), (0.50, "Tegal")],
+        ],
+        confidence=0.97,
+    )
+
+    rows = (
+        FieldEngine(glyph_mode="off")
+        .run(DocumentModel.from_pages([page]), spec, Options(), languages=("ind", "eng"))
+        .data["rows"]
+    )
+
+    assert len(rows) == 4

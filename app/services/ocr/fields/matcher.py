@@ -23,7 +23,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from app.services.ocr.fields.document import DocumentModel, Label
-from app.services.ocr.fields.lexicon import label_coverage, similarity
+from app.services.ocr.fields.lexicon import label_coverage, phrase_tokens, remainder, similarity
 from app.services.ocr.fields.schema import FieldSpec
 from app.services.ocr.fields.semantic import SemanticScorer
 
@@ -43,6 +43,8 @@ SEMANTIC_ONLY_MIN = 0.90
 SEMANTIC_MARGIN = 0.02
 #: Another field this much better on the same label takes it.
 RIVAL_MARGIN = 0.1
+#: A label that says only part of the field's name, with a heading above it that says the rest.
+QUALIFIED_SCORE = 0.80
 
 
 @dataclass(frozen=True)
@@ -53,8 +55,29 @@ class Score:
     basis: str = "lexical"
 
 
-def phrases(spec: FieldSpec) -> list[str]:
-    return [spec.name.replace("_", " "), *spec.aliases]
+def phrases(spec: FieldSpec, *, bare: bool = True) -> list[str]:
+    """What the field is called: its name, its aliases - and, for a date, its name without the
+    word `date`. `start_date` is titled `From`, `Start` or `Mulai`; nobody heads a column of dates
+    `Start Date` more often than they head it with what the date is the date *of*.
+
+    The shortened name is for matching words. It is not what the embedding model is asked about:
+    `invoice` is, to a model, very like `Nomor Faktur`, and `invoice_date` is not."""
+    name = spec.name.replace("_", " ")
+    out = [name, *spec.aliases]
+    if bare and spec.type in ("date", "datetime"):
+        # Of the field's *own* name: `lahir_tanggal` is `tanggal` of the object `lahir`, and
+        # `Lahir` is nothing of its own.
+        own = spec.path.rsplit(".", 1)[-1].split("[")[0] if "." in spec.path else spec.name
+        own = own if spec.name.endswith(own) else spec.name
+        bare = " ".join(
+            token.text
+            for token in phrase_tokens(own.replace("_", " "))
+            if "tanggal" not in token.concepts
+        )
+        if bare and bare != name:
+            out.append(bare)
+
+    return out
 
 
 class Matcher:
@@ -92,7 +115,7 @@ class Matcher:
 
         queries: dict[str, list[str]] = {}
         for spec in [*self._leaves, *self._extra]:
-            wanted = phrases(spec)
+            wanted = phrases(spec, bare=False)
             if spec.description:
                 wanted.append(f"{wanted[0]}: {spec.description}")
             queries[spec.path] = wanted
@@ -205,6 +228,25 @@ class Matcher:
         ]
 
     # -- sections ------------------------------------------------------------------------------
+
+    def qualified(self, doc: DocumentModel, label: Label, spec: FieldSpec) -> bool:
+        """Does the label say a part of the field's name and the heading above it say the rest?
+
+        `Name` under `FROM` is `sender_name`: the label carries nothing the field does not, the
+        field carries `sender` that the label does not, and the heading says `from`. Both halves
+        are needed - a bare `Name` under no heading, or under `SUPPLIER` for `customer_name`, is
+        not enough - and the match is never better than `QUALIFIED_SCORE`.
+        """
+        for phrase in phrases(spec):
+            if label_coverage(phrase, label.text) < 0.99:
+                continue
+            missing = remainder(phrase, label.text)
+            if not missing:
+                continue
+            if any(similarity(missing, h) >= ACCEPT for h in doc.headings_above(label)):
+                return True
+
+        return False
 
     def section(self, doc: DocumentModel, label: Label) -> str | None:
         key = id(label)

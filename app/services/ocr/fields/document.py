@@ -42,11 +42,17 @@ SLOPE_MIN_CELLS = 8
 SLOPE_MAX_CELLS = 1500
 SLOPE_MIN_SAVING_SHARE = 0.08
 _MARKS = "[:：=]"
+_SEPARATORS = ":：="
 _ROW_OVERLAP = 0.5
 #: A value under a label may be this many row pitches away, no more.
 BELOW_PITCHES = 2.5
-#: A wrapped line is within this many row pitches, and this many heights of its own line, of the
-#: line it continues.
+#: A block a bare label heads has at least this many labelled lines under it.
+BLOCK_MIN_LINES = 2
+#: A grid of labels has at least this many columns, each caption at most this many words.
+GRID_MIN_COLUMNS = 3
+MAX_CAPTION_WORDS = 4
+#: A wrapped line is within this many row pitches, and this many heights of a line of the page's
+#: text, of the line it continues.
 WRAP_PITCHES = 1.8
 WRAP_HEIGHTS = 2.4
 _HAS_LETTER = re.compile(r"[^\W\d_]")
@@ -190,6 +196,19 @@ class DocumentModel:
         self.rows(page)
 
         return self._pitch.get(page, 0.03)
+
+    def level_of(self, page: int, box: Box) -> float:
+        """Where the middle of `box` stands, the page taken as straight: what rows are made of."""
+        return box.y + box.height / 2 - self.slope(page) * (box.x + box.width / 2 - 0.5)
+
+    def text_height(self, page: int) -> float:
+        """The height of a line of this page's text: the median over its rows. One row's own height
+        is no measure - a line of lower-case words with no ascender in it is a third shorter than
+        the line above it, and the same size."""
+        rows = self.rows(page)
+        heights = [r.bottom - r.top for r in rows]
+
+        return statistics.median(heights) if heights else 0.02
 
     def slope(self, page: int) -> float:
         """How far the page's text rises or falls per unit of page width, from its lines.
@@ -359,8 +378,7 @@ class DocumentModel:
             # Close enough to be the same text: by the page's own spacing, and by the height of
             # the line it would wrap from - a block set a paragraph further down is not a wrap
             # on a page whose spacing between blocks is what the median says a line is.
-            height = rows[current].bottom - rows[current].top
-            reach = min(WRAP_PITCHES * pitch, WRAP_HEIGHTS * height)
+            reach = min(WRAP_PITCHES * pitch, WRAP_HEIGHTS * self.text_height(segment.page))
             if row.center - last > reach or abs(first.box.x - box.x) > 0.03:
                 break
             if _label_of(first) is not None or is_label(first.text):
@@ -393,12 +411,17 @@ class DocumentModel:
         return found
 
     def values_right(self, label: Label) -> list[Ref]:
-        """The segments to the right of the label in its row, up to the next label."""
+        """The segments to the right of the label in its row, up to the next label.
+
+        None for a label that captions a grid or heads a block: what is to its right is another
+        caption, and the value is under it, if there is one."""
         segment = label.segment
         if segment.row < 0:
             self.rows(segment.page)
         row = self.rows(segment.page)[segment.row] if segment.row >= 0 else None
         if row is None:
+            return []
+        if label.kind == "bare" and (self._captions_a_grid(row) or self._heads_a_block(label)):
             return []
 
         out: list[Ref] = []
@@ -411,6 +434,68 @@ class DocumentModel:
                 out.append(value)
 
         return out
+
+    def _under(self, segment: Segment) -> list[Segment]:
+        """The segments of the next row that stand under this one (and are near enough to be)."""
+        rows = self.rows(segment.page)
+        if segment.row < 0 or segment.row + 1 >= len(rows):
+            return []
+
+        here, below = rows[segment.row], rows[segment.row + 1]
+        if below.center - here.center > BELOW_PITCHES * self.pitch(segment.page):
+            return []
+
+        x0, x1 = segment.box.x, segment.box.x + segment.box.width
+
+        return [
+            other
+            for other in below.segments
+            if min(x1, other.box.x + other.box.width) - max(x0, other.box.x)
+            >= 0.3 * min(x1 - x0, other.box.width)
+            or abs(other.box.x - x0) <= 0.03
+        ]
+
+    def _captions_a_grid(self, row: Row) -> bool:
+        """A row of capitals - three or more short phrases without a digit - with a segment of the
+        next row under each: `SEAT  BOARDING TIME  SEQ` over `6E  09:50  005`. Between two of its
+        words is a column, and what is right of one is the next caption and not its value."""
+        if len(row.segments) < GRID_MIN_COLUMNS:
+            return False
+        if not all(_is_caption(s.text) for s in row.segments):
+            return False
+
+        under = [self._under(s) for s in row.segments]
+
+        return all(under) and len({id(o) for group in under for o in group}) >= len(row.segments)
+
+    def _heads_a_block(self, label: Label) -> bool:
+        """A bare label with a block of labelled lines under it (`Signature:`, `Name:`, `Title:`)
+        is the title of that block, and the word beside it belongs to another block.
+
+        Two things must hold, or this is only a label with a form under it: whatever stands beside
+        the label does not begin with a separator (`: Gedung Utama` is its value), and at least two
+        labelled lines follow it one after the other in its column."""
+        segment = label.segment
+        rows = self.rows(segment.page)
+        if segment.row < 0:
+            return False
+        if any(
+            other is not segment
+            and other.box.x > segment.box.x
+            and other.text.lstrip()[:1] in _SEPARATORS
+            for other in rows[segment.row].segments
+        ):
+            return False
+
+        count, current = 0, segment
+        while any(_label_of(other) is not None for other in self._under(current)):
+            count += 1
+            below = rows[current.row + 1]
+            current = next(o for o in self._under(current) if _label_of(o) is not None)
+            if current.row != below.index:
+                break
+
+        return count >= BLOCK_MIN_LINES
 
     def values_below(self, label: Label) -> list[Ref]:
         """Segments in the next row that sit under the label."""
@@ -574,6 +659,18 @@ def _value_ref(segment: Segment) -> Ref | None:
         return None
 
     return Ref(segment.page, segment.line, segment.start + offset, segment.end)
+
+
+def _is_caption(text: str) -> bool:
+    """Capitals, a few words, no digit: the caption of a column in a grid of labels."""
+    words = text.split()
+
+    return (
+        0 < len(words) <= MAX_CAPTION_WORDS
+        and text == text.upper()
+        and bool(_HAS_LETTER.search(text))
+        and not any(c.isdigit() for c in text)
+    )
 
 
 def _plausible_label(text: str) -> bool:

@@ -29,6 +29,7 @@ from app.services.ocr.fields.engine import Cand
 from app.services.ocr.fields.lexicon import coverage, phrase_tokens
 from app.services.ocr.fields.matcher import ACCEPT, Score, phrases
 from app.services.ocr.fields.results import (
+    AMBIGUOUS,
     EXTRACTED,
     INVALID,
     NOT_FOUND,
@@ -43,6 +44,8 @@ TABLE_GAP_PITCHES = 3.0
 #: ...and a line this close to the one above, starting in lower case, wraps the cell above it.
 WRAP_GAP_PITCHES = 1.8
 MAX_CENTRE_DISTANCE = 0.15
+#: A cell may stand this many text heights beyond the lines its record was read from.
+SPAN_SLACK = 0.5
 #: A title is at most this many words; a header row has no more words than this in all.
 MAX_TITLE_WORDS = 4
 MAX_HEADER_WORDS = 24
@@ -60,6 +63,8 @@ FULL_TITLE_COVER = 0.9
 #: `(IDR)`, `(Rp)`, `(%)`, `[kg]`: a unit or a note in brackets, which is not a title of its own.
 _UNIT = re.compile(r"[(\[][^()\[\]\s]{1,12}[)\]]")
 _BULLET = re.compile(r"^\s*(?:[-•*·–]|\d+[.)])\s+")
+#: `[x] Goods`, `[ ] Services`, `☑`, `☐`: a box, and whether it is ticked.
+_BOX = re.compile(r"^\s*(?:\[\s*([^\]\s]?)\s*\]|([☐☑☒✓✔]))\s*")
 _PIECE = re.compile(r"[^,;]+")
 TABLE_SCORE = Score(1.0, None, 1.0, "table")
 
@@ -578,12 +583,40 @@ class _Line:
     #: Close enough under the line before it to be its wrapped end.
     near: bool
     only_text: bool
+    #: Where the line stands: its page, and its top and bottom as if the page were straight.
+    page: int = 0
+    top: float = 0.0
+    bottom: float = 0.0
 
 
-def _table_rows(spec: FieldSpec, table: Table, st: Any) -> list[dict[str, list[Ref]]]:
+@dataclass
+class _Record:
+    """One row of the table: its cells, and the lines of the page it was made from.
+
+    The lines are what a cell is proved against - a cell that is not on one of them, or not under
+    its column, was assigned by a mistake and is not shown as a value (`_unproven`).
+    """
+
+    cells: dict[str, list[Ref]]
+    lines: list[tuple[int, float, float]]
+
+
+@dataclass(frozen=True)
+class _Proof:
+    """What an array item is checked against before any of its cells is accepted."""
+
+    table: str
+    record: int
+    lines: tuple[tuple[int, float, float], ...]
+    columns: dict[str, Column]
+
+
+def _table_rows(spec: FieldSpec, table: Table, st: Any) -> list[_Record]:
     fields = _leaves(spec.item)
     string_fields = {f.name for f in fields if f.type == "string"}
-    typed = _carries_non_text(spec.item)
+    # A record "carries" a date or a number only if the page has a column for it. A schema that asks
+    # for dates the header never titled has no dated records for a line to be the end of.
+    typed = any(f.type != "string" and f.name in table.fields for f in fields)
     lines: list[_Line] = []
     last_center: dict[int, float] = {}
     closed = False
@@ -635,12 +668,22 @@ def _table_rows(spec: FieldSpec, table: Table, st: Any) -> list[dict[str, list[R
                 # only columns nothing asked about: the count, a stamp. Not a record of the array,
                 # but a line the counter has to see - it may be the number of the next record.
                 by_column = _by_column(assigned)
-                lines.append(_Line({}, by_column, False, True))
+                lines.append(_Line({}, by_column, False, True, page, row.top, row.bottom))
                 last_center[page] = row.center
                 continue
 
             near = seen is not None and row.center - seen <= WRAP_GAP_PITCHES * pitch
-            lines.append(_Line(cells, _by_column(assigned), near, set(cells) <= string_fields))
+            lines.append(
+                _Line(
+                    cells,
+                    _by_column(assigned),
+                    near,
+                    set(cells) <= string_fields,
+                    page,
+                    row.top,
+                    row.bottom,
+                )
+            )
             last_center[page] = row.center
 
         if closed:
@@ -708,14 +751,14 @@ def _counter_column(lines: list[_Line], table: Table, st: Any) -> _Counter | Non
     return None
 
 
-def _records(lines: list[_Line], table: Table, typed: bool, st: Any) -> list[dict[str, list[Ref]]]:
+def _records(lines: list[_Line], table: Table, typed: bool, st: Any) -> list[_Record]:
     """The lines as records: a numbered line starts one, an unnumbered text line ends the one above.
 
     Unless it has what every numbered record has - the engine may have missed its number. Without
     a counter, a line is the wrapped end of the record above by `_continues`.
     """
     counter = _counter_column(lines, table, st)
-    records: list[dict[str, list[Ref]]] = []
+    records: list[_Record] = []
 
     for line in lines:
         if not line.cells:
@@ -723,21 +766,26 @@ def _records(lines: list[_Line], table: Table, typed: bool, st: Any) -> list[dic
 
         if counter is not None:
             numbered = bool(line.by_column.get(counter.position))
-            has_the_key = counter.lead is not None and counter.lead in line.cells
+            # A numbered record has its key; so does the line a description wraps onto, when it is
+            # the description that wraps. A line that only has the key (`(merk bebas)`) is that
+            # wrapped line; a record whose number was lost has something besides it.
+            has_the_key = counter.lead in line.cells and len(line.cells) >= 2
             continues = bool(records) and line.only_text and not numbered and not has_the_key
         else:
             continues = (
                 bool(records)
                 and line.near
                 and line.only_text
-                and _continues(line.cells, records[-1], typed, st)
+                and _continues(line.cells, records[-1].cells, typed, st)
             )
 
+        stand = (line.page, line.top, line.bottom)
         if continues:
             for name, refs in line.cells.items():
-                records[-1].setdefault(name, []).extend(refs)
+                records[-1].cells.setdefault(name, []).extend(refs)
+            records[-1].lines.append(stand)
         else:
-            records.append(dict(line.cells))
+            records.append(_Record(dict(line.cells), [stand]))
 
     return records
 
@@ -934,9 +982,10 @@ def _fill_row(
     cells: dict[str, list[Ref]],
     st: Any,
     titled: set[str] | None = None,
+    proof: _Proof | None = None,
 ) -> dict[str, Any]:
     """One record: every field of the item resolved from its cell (or its absence)."""
-    return _fill_fields(engine, _row_spec(spec, index), "", cells, st, titled)
+    return _fill_fields(engine, _row_spec(spec, index), "", cells, st, titled, proof)
 
 
 def _fill_fields(
@@ -946,6 +995,7 @@ def _fill_fields(
     cells: dict[str, list[Ref]],
     st: Any,
     titled: set[str] | None,
+    proof: _Proof | None = None,
 ) -> dict[str, Any]:
     """The fields of one object of a record. A nested object is filled from the same cells, its
     fields keyed under its name (`lahir_tanggal`) as `_leaves` named their columns."""
@@ -960,7 +1010,7 @@ def _fill_fields(
         if child.type == "object" and any(
             name.startswith(f"{key}_") for name in (flattened | _wanted(child, key))
         ):
-            nested[child.name] = _fill_fields(engine, child, f"{key}_", cells, st, titled)
+            nested[child.name] = _fill_fields(engine, child, f"{key}_", cells, st, titled, proof)
             continue
         if not child.is_scalar:
             st.results[child.path] = FieldResult(
@@ -989,7 +1039,27 @@ def _fill_fields(
                     reason="placeholder",
                     required=child.required,
                 )
+            elif problem := _unproven(refs, proof.columns.get(key) if proof else None, proof, st):
+                # The value is on the page, but not shown to be this record's, in this column's:
+                # a person is asked, and a wrong neighbour is not filled in.
+                result = FieldResult(
+                    path=child.path,
+                    status=AMBIGUOUS,
+                    reason=problem,
+                    page=refs[0].page,
+                    source_text=text,
+                    refs=list(refs),
+                    required=child.required,
+                )
             else:
+                if proof is not None:
+                    st.provenance[child.path] = {
+                        "table": proof.table,
+                        "record": proof.record,
+                        "column": key,
+                        "page": refs[0].page,
+                        "refs": tuple(refs),
+                    }
                 cand = Cand(None, refs, text, "cell", TABLE_SCORE, 1.0)
                 result = engine.decide(child, [cand], st)
         scalars[child.name] = result
@@ -1005,6 +1075,39 @@ def _fill_fields(
         else None
         for c in parent.children
     }
+
+
+def _unproven(refs: list[Ref], column: Column | None, proof: _Proof | None, st: Any) -> str | None:
+    """Why this cell cannot be shown to belong to its record and its column - or None if it can.
+
+    Every span of the cell has to exist, to stand on one of the lines the record was made from
+    (its height straightened as the rows were), and - with a column to go by - to stand where that
+    column's title does or within reach of it. A cell that passes was assigned for a reason the page
+    still shows; one that does not was assigned by a mistake, and a wrong value is worse than a
+    blank one.
+    """
+    if proof is None:
+        return None
+
+    slack = SPAN_SLACK * st.doc.text_height(refs[0].page)
+    for ref in refs:
+        box = st.doc.box_of(ref)
+        if box is None:
+            return "cell_evidence_missing"
+
+        level = st.doc.level_of(ref.page, box)
+        if not any(
+            page == ref.page and top - slack <= level <= bottom + slack
+            for page, top, bottom in proof.lines
+        ):
+            return "cell_outside_its_record"
+
+        if column is not None and _coverage(box, column) <= 0:
+            reach = abs((box.x + box.width / 2) - (column.x0 + column.x1) / 2)
+            if reach > MAX_CENTRE_DISTANCE:
+                return "cell_outside_its_column"
+
+    return None
 
 
 def _wanted(spec: FieldSpec, prefix: str) -> set[str]:
@@ -1032,7 +1135,20 @@ def _object_array(engine: Any, spec: FieldSpec, st: Any) -> Any:
             return _unavailable(spec, st, "too_many_rows", INVALID)
 
         titled = found.fields
-        records = [_fill_row(engine, spec, i, row, st, titled) for i, row in enumerate(rows)]
+        columns = {c.spec.name: c for c in found.columns if c.spec is not None}
+        table_id = f"{found.page}:{found.row}"
+        records = [
+            _fill_row(
+                engine,
+                spec,
+                i,
+                row.cells,
+                st,
+                titled,
+                _Proof(table_id, i, tuple(row.lines), columns),
+            )
+            for i, row in enumerate(rows)
+        ]
 
         return _finish(spec, st, records, None if records else "no_rows")
 
@@ -1124,7 +1240,7 @@ def _primitive_array(engine: Any, spec: FieldSpec, st: Any) -> Any:
     cand = band[0]
     refs = list(cand.refs)
     first = st.doc.text_of(refs[0]) or ""
-    if _BULLET.match(first) or cand.relation == "below":
+    if _BULLET.match(first) or _BOX.match(first) or cand.relation == "below":
         refs += st.doc.continuation_after(
             refs[0], lambda text: engine._is_label_like(st, text), max_lines=engine.max_array_items
         )
@@ -1132,9 +1248,17 @@ def _primitive_array(engine: Any, spec: FieldSpec, st: Any) -> Any:
     pieces: list[Ref] = []
     for ref in refs:
         text = st.doc.text_of(ref) or ""
-        bullet = _BULLET.match(text)
-        base = ref.start + (bullet.end() if bullet else 0)
-        body = text[bullet.end() if bullet else 0 :]
+        lead = 0
+        box = _BOX.match(text)
+        if box:
+            # A list of boxes is the list of what is ticked; the others are not in it.
+            ticked = bool(box.group(1)) or box.group(2) in ("☑", "☒", "✓", "✔")
+            if not ticked:
+                continue
+            lead = box.end()
+        bullet = _BULLET.match(text[lead:])
+        base = ref.start + lead + (bullet.end() if bullet else 0)
+        body = text[lead + (bullet.end() if bullet else 0) :]
         for match in _PIECE.finditer(body):
             piece = match.group()
             lead = len(piece) - len(piece.lstrip())

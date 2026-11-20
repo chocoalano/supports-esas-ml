@@ -123,3 +123,34 @@ def test_one_word_of_a_longer_field_name_is_not_a_misread_title():
 
     assert rows[0]["lahir"]["umur"] is None
     assert rows[0]["lahir"]["tanggal"] == "1980-02-01"
+
+
+def test_from_and_to_title_the_start_and_the_end_of_a_period():
+    schema = {"jobs": [{"employer": "string", "start_date": "date", "end_date": "date"}]}
+    rows = read(
+        [(0.06, "Employer"), (0.50, "From"), (0.68, "To")],
+        [(0.06, "PT Tunas Baja"), (0.50, "13/02/2019"), (0.68, "30/06/2022")],
+        [(0.06, "CV Lentera Karya"), (0.50, "15/08/2022"), (0.68, "31/12/2024")],
+        [(0.06, "Teknik Mandiri")],
+        schema=schema,
+        name="jobs",
+    )
+
+    assert [r["employer"] for r in rows] == ["PT Tunas Baja", "CV Lentera Karya Teknik Mandiri"]
+    assert rows[1]["start_date"] == "2022-08-15" and rows[1]["end_date"] == "2024-12-31"
+
+
+def test_a_table_whose_dates_found_no_title_has_no_dated_records_for_a_line_to_end():
+    # `Terhitung`/`Berakhir` are not what the schema's `awal`/`akhir` are called: no title, so no
+    # date column in this table - and a capitalised line of text is a record of its own, as it is
+    # in any table of text
+    schema = {"jobs": [{"employer": "string", "awal": "date", "akhir": "date", "posisi": "string"}]}
+    rows = read(
+        [(0.06, "Employer"), (0.40, "Terhitung"), (0.56, "Berakhir"), (0.74, "Posisi")],
+        [(0.06, "PT Tunas Baja"), (0.40, "03/02/2019"), (0.56, "30/06/2022"), (0.74, "Operator")],
+        [(0.06, "Teknik Mandiri")],
+        schema=schema,
+        name="jobs",
+    )
+
+    assert [r["employer"] for r in rows] == ["PT Tunas Baja", "Teknik Mandiri"]

@@ -26,7 +26,21 @@ GROUPS: tuple[tuple[str, ...], ...] = (
     ("umur", "usia", "age"),
     ("alamat", "address", "addr"),
     ("nomor", "no", "num", "number", "nr", "nmr", "nomer"),
-    ("telepon", "telp", "tel", "phone", "telephone", "hp", "handphone", "ponsel", "mobile"),
+    (
+        "telepon",
+        "telp",
+        "tel",
+        "phone",
+        "telephone",
+        "hp",
+        "handphone",
+        "ponsel",
+        "mobile",
+        "whatsapp",
+        "wa",
+        "faks",
+        "fax",
+    ),  # fmt: skip
     ("email", "surel", "mail"),
     ("jumlah", "qty", "quantity", "kuantitas", "kuantiti", "jml", "banyaknya"),
     ("total", "jumlah", "jml"),
@@ -58,8 +72,8 @@ GROUPS: tuple[tuple[str, ...], ...] = (
     ("jenis", "type", "kind", "tipe"),
     ("kode", "code"),
     ("penandatangan", "signer", "signatory"),
-    ("penerima", "recipient", "receiver", "consignee"),
-    ("pengirim", "sender", "shipper", "consignor"),
+    ("penerima", "recipient", "receiver", "consignee", "to"),
+    ("pengirim", "sender", "shipper", "consignor", "from"),
     ("pengiriman", "delivery", "shipping", "shipment"),
     ("pembayaran", "payment"),
     ("pesanan", "order"),
@@ -68,8 +82,8 @@ GROUPS: tuple[tuple[str, ...], ...] = (
     ("panjang", "length"),
     ("lebar", "width"),
     ("tinggi", "height"),
-    ("mulai", "start", "begin"),
-    ("selesai", "end", "finish"),
+    ("mulai", "start", "begin", "from", "awal"),
+    ("selesai", "end", "finish", "to", "until", "sampai", "hingga", "akhir"),
     ("kota", "city"),
     ("provinsi", "province"),
     ("negara", "country"),
@@ -126,7 +140,12 @@ for _group in GROUPS:
 _PREPARE = (
     (re.compile(r"sub[\s\-_]+total", re.I), "subtotal"),
     (re.compile(r"e[\s\-]+mail", re.I), "email"),
+    # `Service 5%`, `PB1 (10%)`: a rate is what the charge is computed at, not part of its name.
+    (re.compile(r"\(?\s*\d+(?:[.,]\d+)?\s*%\s*\)?"), " "),
 )
+#: `Company / Instansi`: one label said in two languages. A slash set apart by spaces; a slash
+#: between words (`Tempat/Tgl Lahir`) is a combined label and is not cut here.
+_ALTERNATIVES = re.compile(r"\s+/\s+")
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _WORD = re.compile(r"[a-z0-9]+")
 
@@ -213,7 +232,19 @@ def _pairs(field: list[Token], label: list[Token]) -> tuple[float, float]:
     return field_weight, label_weight
 
 
-def similarity(field_phrase: str, label_text: str) -> float:
+def is_telephone_field(field_name: str) -> bool:
+    """Is the field named for a telephone number: `phone`, `no_hp`, `receiver_phone`, `whatsapp`?"""
+    return any("telepon" in token.concepts for token in phrase_tokens(field_name.replace("_", " ")))
+
+
+def alternatives(label_text: str) -> list[str]:
+    """The label as written, and each half of it if it is one label in two languages."""
+    parts = [p.strip() for p in _ALTERNATIVES.split(label_text) if p.strip()]
+
+    return [label_text, *parts] if len(parts) > 1 else [label_text]
+
+
+def _similarity(field_phrase: str, label_text: str) -> float:
     field, label = phrase_tokens(field_phrase), phrase_tokens(label_text)
     if not field or not label:
         return 0.0
@@ -222,6 +253,10 @@ def similarity(field_phrase: str, label_text: str) -> float:
     total = sum(t.weight for t in field) + sum(t.weight for t in label)
 
     return (shared_field + shared_label) / total
+
+
+def similarity(field_phrase: str, label_text: str) -> float:
+    return max(_similarity(field_phrase, alt) for alt in alternatives(label_text))
 
 
 def coverage(field_phrase: str, text: str) -> float:
@@ -238,10 +273,31 @@ def coverage(field_phrase: str, text: str) -> float:
 def label_coverage(field_phrase: str, label_text: str) -> float:
     """The share of the *label's* words the field name also has: 1.0 when the label says
     nothing the field does not (`Tanggal` for `invoice_date`), less when it says more."""
+
+    def one(text: str) -> float:
+        field, label = phrase_tokens(field_phrase), phrase_tokens(text)
+        if not field or not label:
+            return 0.0
+
+        _, shared = _pairs(field, label)
+
+        return shared / sum(t.weight for t in label)
+
+    return max(one(alt) for alt in alternatives(label_text))
+
+
+def remainder(field_phrase: str, label_text: str) -> str:
+    """The words of the field name that the label does not say: `sender` of `sender name` for the
+    label `Name`. What is left is what the label's surroundings have to supply."""
     field, label = phrase_tokens(field_phrase), phrase_tokens(label_text)
-    if not field or not label:
-        return 0.0
+    used: set[int] = set()
+    left: list[str] = []
+    for token in field:
+        for position, other in enumerate(label):
+            if position not in used and _match(token, other):
+                used.add(position)
+                break
+        else:
+            left.append(token.text)
 
-    _, shared = _pairs(field, label)
-
-    return shared / sum(t.weight for t in label)
+    return " ".join(left)

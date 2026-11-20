@@ -130,3 +130,12 @@ def test_the_slope_found_is_the_one_the_page_was_written_with():
 
     assert doc.slope(1) == pytest.approx(-0.02, abs=0.004)
     assert len(doc.rows(1)) == len(ORDER)
+
+
+def test_a_lean_too_small_to_matter_is_not_corrected():
+    # 0.0015 across a page moves the ends of a row by a tenth of a line: what a font, a box and a
+    # scanner's noise account for. A slope is believed only for what it saves, and this saves less
+    doc = DocumentModel.from_pages([crooked(ORDER, tilt=0.0015)])
+
+    assert doc.slope(1) == 0.0
+    assert len(doc.rows(1)) == len(ORDER)

@@ -72,3 +72,47 @@ def test_coverage_is_the_share_of_the_fields_words_found_in_a_text():
     assert coverage("tanggal_lahir", "lahir di Bandung pada tanggal") == 1.0
     assert coverage("tanggal_lahir", "lahir di Bandung") == 0.5
     assert coverage("tanggal_lahir", "tidak ada hubungannya") == 0.0
+
+
+@pytest.mark.parametrize(
+    ("field", "label"),
+    [
+        ("service", "Service 5%"),
+        ("tax", "Tax (11%)"),
+        ("pb1", "PB1 10 %"),
+        ("ppn", "PPN 11,5%"),
+    ],
+)
+def test_a_rate_written_in_a_label_is_not_part_of_what_it_names(field, label):
+    assert similarity(field, label) == 1.0
+
+
+def test_a_number_that_is_not_a_rate_stays_in_the_label():
+    assert similarity("alamat", "Alamat 2") < 1.0
+
+
+@pytest.mark.parametrize(
+    ("field", "label"),
+    [
+        ("company", "Company / Instansi"),
+        ("ticket_number", "Ticket No. / No. Tiket"),
+        ("attendee", "Attendee / Peserta"),
+    ],
+)
+def test_either_half_of_a_label_in_two_languages_names_the_field(field, label):
+    assert similarity(field, label) == 1.0
+
+
+def test_a_slash_between_words_is_a_combined_label_and_is_not_cut():
+    from app.services.ocr.fields.lexicon import alternatives
+
+    assert alternatives("Tempat/Tgl Lahir") == ["Tempat/Tgl Lahir"]
+    assert alternatives("Company / Instansi") == ["Company / Instansi", "Company", "Instansi"]
+
+
+def test_what_the_label_leaves_unsaid_is_what_the_heading_has_to_say():
+    from app.services.ocr.fields.lexicon import remainder
+
+    assert remainder("sender name", "Name") == "sender"
+    assert remainder("receiver phone", "Phone") == "receiver"
+    assert remainder("name", "Name") == ""

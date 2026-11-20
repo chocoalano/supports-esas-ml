@@ -23,9 +23,10 @@ from typing import Any
 from app.core.errors import InvalidSchemaError
 from app.services.ocr import glyphs as shapes
 from app.services.ocr.fields.document import DocumentModel, Label, Ref
-from app.services.ocr.fields.lexicon import coverage
+from app.services.ocr.fields.lexicon import coverage, phrase_tokens, remainder
 from app.services.ocr.fields.matcher import (
     ACCEPT,
+    QUALIFIED_SCORE,
     RIVAL_MARGIN,
     Matcher,
     Score,
@@ -34,6 +35,8 @@ from app.services.ocr.fields.matcher import (
 from app.services.ocr.fields.normalize import (
     Context,
     ValueRejected,
+    date_order_of,
+    date_spans,
     find_dates,
     normalize,
     number_style_of,
@@ -74,6 +77,10 @@ MIN_IDENTIFYING_WIDTH = 8
 #: What may cling to a word without being part of it when the pattern is tried on it.
 _WORD_EDGES = ".,;:()<>[]{}\"'"
 _SEPARATORS = " \t,;/|:-–—"
+#: A field named for one of these wants a percentage, and may be given one.
+_RATE_WORDS = frozenset(
+    {"rate", "persen", "percent", "percentage", "pct", "tarif", "bunga", "interest", "diskon"}
+)
 _NUMBER_TOKEN = re.compile(r"(?<![\w.,])[-+]?\d[\d.,]*")
 _NUMBER_STYLE_TOKEN = re.compile(r"\d{1,3}(?:[.,]\d{3})+(?:[.,]\d+)?|\d+[.,]\d+")
 
@@ -131,6 +138,9 @@ class Outcome:
     semantic_partial: bool = False
     #: What reading values again did: `rereads` asked of the page, and how each check ended.
     verification: dict[str, int] = field(default_factory=dict)
+    #: Table cell -> where on the page it came from (table, record, column, page, spans). Never
+    #: serialised: it is how a cell is shown to belong to its row, and how a test can see it did.
+    provenance: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass
@@ -157,6 +167,8 @@ class _Run:
     results: dict[str, FieldResult] = field(default_factory=dict)
     ranks: dict[tuple[str, int], tuple[Score, float]] = field(default_factory=dict)
     title_scores: dict[tuple[str, str], float] = field(default_factory=dict)
+    #: Where each cell of a table came from: its table, record, column, page and spans. Internal.
+    provenance: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 class FieldEngine:
@@ -235,6 +247,7 @@ class FieldEngine:
             semantic_used=matcher.semantic_used,
             semantic_partial=matcher.semantic_partial,
             verification=dict(state.stats),
+            provenance=state.provenance,
         )
 
     # -- structure -----------------------------------------------------------------------------
@@ -578,7 +591,11 @@ class FieldEngine:
     def _read(self, spec: FieldSpec, cand: Cand, st: _Run) -> Read:
         refs, text, steps = list(cand.refs), cand.text, []
 
-        if spec.type == "string" and cand.siblings and len(refs) == 1:
+        if (
+            spec.type == "string"
+            and len(refs) == 1
+            and (cand.siblings or _label_adds_a_date(spec, cand.label))
+        ):
             carved = _carve(spec, st, refs[0], text, cand.siblings)
             if isinstance(carved, str):
                 return Read(cand, reason=carved, refs=refs)
@@ -606,6 +623,8 @@ class FieldEngine:
         key = (spec.path, id(label))
         if key not in st.ranks:
             score = st.matcher.score(spec, label.text)
+            if score.combined < ACCEPT and st.matcher.qualified(st.doc, label, spec):
+                score = Score(score.lexical, score.semantic, QUALIFIED_SCORE, "section")
             parent = st.parents.get(spec.path)
             ctx = (
                 st.matcher.context(st.doc, label, parent)
@@ -720,6 +739,11 @@ class FieldEngine:
         """A date or a number written inside a sentence, with the field's words just before it."""
         found: list[Cand] = []
         taken = [(r.page, r.line, r.start, r.end) for c in existing for r in c.refs]
+        asks_for_a_rate = any(
+            token.text in _RATE_WORDS or "persen" in token.concepts
+            for phrase in phrases(spec)
+            for token in phrase_tokens(phrase)
+        )
 
         for line in st.doc.lines:
             if family(spec) == "date":
@@ -733,6 +757,12 @@ class FieldEngine:
                     for p, ln, s, e in taken
                 ):
                     continue
+                if (
+                    family(spec) == "number"
+                    and line.text[end : end + 1] == "%"
+                    and not asks_for_a_rate
+                ):
+                    continue  # `Government Tax 11%`: 11 is what the tax is computed at, not the tax
 
                 window = " ".join(line.text[:start].split()[-NARRATIVE_WINDOW_WORDS:])
                 if not any(coverage(phrase, window) >= 0.99 for phrase in phrases(spec)):
@@ -987,6 +1017,24 @@ def _infer_style(doc: DocumentModel) -> str | None:
     return styles.pop() if len(styles) == 1 else None
 
 
+@dataclass(frozen=True)
+class _Span:
+    start: int
+    end: int
+
+
+def _label_adds_a_date(spec: FieldSpec, label: Label | None) -> bool:
+    """Does the label ask for a date besides what the field is: `Tempat/Tgl Lahir` for a place?"""
+    if label is None or family(spec) == "date":
+        return False
+
+    return any(
+        "tanggal" in token.concepts
+        for phrase in phrases(spec)
+        for token in phrase_tokens(remainder(label.text, phrase))
+    )
+
+
 def _carve(
     spec: FieldSpec,
     st: _Run,
@@ -994,14 +1042,19 @@ def _carve(
     text: str,
     siblings: list[FieldSpec],
 ) -> Ref | str:
-    """`Bandung, 14 Mei 1990` for a place field: what is left once the date is taken out."""
-    if not any(family(s) == "date" for s in siblings):
-        return ref
-    hits = find_dates(text, st.ctx.date_order)
-    if len(hits) != 1:
+    """`Bandung, 14 Mei 1990` for a place field: what is left once the date is taken out.
+
+    The date is cut out by where it stands, whether or not it can be read: `02-11-1990` is a date
+    to leave out of a place even where nothing says which is the month. Whether the schema also
+    asks for it as a field of its own is not the question - the label asked for both.
+    """
+    dates = [s for s in siblings if family(s) == "date"]
+    order = date_order_of(dates[0], st.ctx) if dates else st.ctx.date_order
+    spans = date_spans(text, order)
+    if len(spans) != 1:
         return ref
 
-    hit = hits[0]
+    hit = _Span(*spans[0])
     before, after = text[: hit.start], text[hit.end :]
     lead = len(before) - len(before.lstrip(_SEPARATORS))
     keep_before = before.strip(_SEPARATORS)

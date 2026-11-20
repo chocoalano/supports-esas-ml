@@ -16,6 +16,7 @@ from decimal import Context as DecimalContext
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from app.services.ocr.fields.lexicon import is_telephone_field
 from app.services.ocr.fields.schema import DATE_FORMATS, FieldSpec
 
 _DECIMALS = DecimalContext(prec=80)
@@ -192,6 +193,15 @@ def _order(spec: FieldSpec, ctx: Context) -> str | None:
         return DATE_FORMATS[spec.format]
 
     return ctx.date_order
+
+
+date_order_of = _order
+
+
+def date_spans(text: str, order: str | None) -> list[tuple[int, int]]:
+    """Where dates are written in `text`, whether or not each can be read. A date is cut out of a
+    combined value by where it stands; what it *is* is another question, asked of another field."""
+    return [(hit.start, hit.end) for hit in _scan(text, order)]
 
 
 def _datetime(spec: FieldSpec, text: str, ctx: Context) -> Normalized:
@@ -398,6 +408,10 @@ def _enum(spec: FieldSpec, text: str) -> str:
 
 def _string(spec: FieldSpec, text: str) -> str:
     value = " ".join(text.split())
+    if looks_like_an_instruction(value):
+        raise ValueRejected("instruction_in_text")
+    if is_telephone_field(spec.name) and not could_begin_a_phone_number(value):
+        raise ValueRejected("not_a_phone_number")
     if spec.pattern is not None and not re.fullmatch(spec.pattern, value):
         tokens = {t for t in value.split(" ") if re.fullmatch(spec.pattern, t)}
         if not tokens:
@@ -414,14 +428,74 @@ def _string(spec: FieldSpec, text: str) -> str:
     return value
 
 
-#: A cell of nothing but dashes: what a form prints where it has nothing to say.
-_PLACEHOLDER = re.compile(r"[-\u2013\u2014]{1,3}")
+#: A cell of nothing but dashes: what a form prints where it has nothing to say - or a line left
+#: to be written on: `______`, `. . . . .`.
+_PLACEHOLDER = re.compile(r"[-\u2013\u2014]{1,3}|(?:[_.\u00b7\u2026]\s*){3,}")
+#: ...or a hint to whoever fills the form in: `(office use)`, `(diisi oleh petugas)`.
+_HINT = re.compile(r"\(\s*([^()\d]{2,40}?)\s*\)")
+_HINT_WORDS = frozenset(
+    {"for", "office", "official", "use", "only", "internal", "staff", "admin", "petugas", "diisi",
+     "isi", "oleh", "khusus", "untuk", "dinas", "kantor", "optional", "opsional", "wajib",
+     "required", "fill", "here", "sini", "bila", "ada", "jika", "tidak"}
+)  # fmt: skip
 
 
 def is_placeholder(text: str | None) -> bool:
-    """A dash (or two, or three) and nothing else. `-5`, `A-12` and `Batam - Tanjung Pinang` are
-    not: the dash there is part of what is written, and only a whole cell of it means "none"."""
-    return bool(text) and _PLACEHOLDER.fullmatch(text.strip()) is not None
+    """A dash (or two, or three) and nothing else, or a parenthesised hint made of nothing but a
+    form's words for it. `-5`, `A-12` and `Batam - Tanjung Pinang` are not placeholders: the dash
+    there is part of what is written, and only a whole cell of it means "none". Nor is `(Direktur)`
+    or `(021) 555-0142`."""
+    if not text:
+        return False
+    stripped = text.strip()
+    if _PLACEHOLDER.fullmatch(stripped):
+        return True
+    hint = _HINT.fullmatch(stripped)
+
+    return bool(hint) and all(
+        w in _HINT_WORDS for w in re.findall(r"[^\W\d_]+", hint[1].casefold())
+    )
+
+
+#: Text that addresses whoever reads it as a model: not a value to fill a form with. Phrases, not
+#: words - `abaikan tagihan sebelumnya` and `Return the goods` are remarks.
+_INSTRUCTION = re.compile(
+    r"""
+    \b(?:ignore|disregard|forget|override|bypass)\b[^.]{0,60}?
+        \b(?:instructions?|prompts?|rules|directions?|guidelines)\b
+  | \b(?:system|developer)\s+prompt\b
+  | \byou\s+are\s+now\b
+  | \b(?:return|output|respond\s+with|reply\s+with|answer\s+with|set|fill)\b[^.]{0,50}?
+        \b(?:every|all|each)\s+(?:field|value|key|entry)s?\b
+  | \b(?:abaikan|lupakan|kesampingkan|langgar)\b[^.]{0,60}?
+        \b(?:instruksi|perintah|aturan|petunjuk|arahan)\b
+  | \b(?:isi|kembalikan|jawab)\b[^.]{0,50}?
+        \b(?:setiap|semua|seluruh)\s+(?:field|kolom|isian|nilai)\b
+    """,
+    re.I | re.X,
+)
+
+
+def looks_like_an_instruction(text: str) -> bool:
+    return _INSTRUCTION.search(text) is not None
+
+
+_PHONE_LEAD = re.compile(r"[\d\s+()./\-]+")
+
+
+def could_begin_a_phone_number(text: str) -> bool:
+    """Does it start the way a telephone number does: `+`, `(`, `0`, or the country's `62`?
+
+    `1462 892-0449-0774` is `+62 892-0449-0774` with the plus read as a digit; nothing on the page
+    says so and nothing here guesses it. Only the run of number characters at the start is read, so
+    a note after the number (`0812-3456-7890 (WA)`) does not matter.
+    """
+    lead = _PHONE_LEAD.match(text.strip())
+    if lead is None:
+        return False
+    digits = re.sub(r"\D", "", lead.group())
+
+    return 7 <= len(digits) <= 15 and (lead.group().lstrip()[0] in "+(0" or digits.startswith("62"))
 
 
 def normalize(spec: FieldSpec, text: str, ctx: Context) -> Normalized:
