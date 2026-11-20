@@ -238,12 +238,16 @@ enrolment rusak disuruh mendekat ke kamera — instruksi yang mustahil dipenuhi.
 
 | Yang diperiksa | Hasil |
 |---|---|
-| `pytest` (branch Speech) | **1526 passed** (206 Face/Liveness + 326 Speech + 994 OCR, 532 di antaranya ekstraksi field), 1 warning, 130 detik. Termasuk `tests/test_disconnect_live.py`, `test_speech_disconnect.py`, `test_ocr_lifecycle.py` dan `test_ocr_fields_lifecycle.py`, yang membuka uvicorn dan socket sungguhan |
+| `pytest` (branch Speech) | **1654 passed, 0 failed, 0 skipped** (206 Face/Liveness + 326 Speech + 1122 OCR, 654 di antaranya ekstraksi field), satu kali di commit `56eac9d` pada 2026-11-20, ±10 menit saat host sibuk (beban 4–6 dari 8 inti; ringkasan akhir ditekan `addopts = "-q"` ganda, jadi dihitung dari log: 1654 titik, tak ada `F`/`E`/`s`). Termasuk tes yang membuka uvicorn dan socket sungguhan; `test_ocr_fields_lifecycle.py::test_a_client_that_hangs_up_between_pages…` berbasis waktu dan **gagal berulang di `HEAD` lama maupun baru saat beban host ≥7** (lulus saat tenang) |
 | OCR asli | Tesseract 5.5.4 + `tessdata_fast` 4.1.0 (ind, eng, osd; hash disematkan di `scripts/provision_ocr_languages.py`) dan pypdfium2 5.15.2 / PDFium 159, diverifikasi 2026-11-19 lewat route asli terhadap 19 dokumen sintetis (`scripts/verify_ocr.py`): 18 lulus; satu dokumen bersih **gagal** kriteria angka-persis karena "III" terbaca "111" (CER-nya 1,12%). Bukan bagian suite. Linux dan nginx belum dijalankan |
 | Ekstraksi field asli | Tesseract + `multilingual-e5-small` int8 asli, 4 set × 20–30 dokumen sintetis (`scripts/verify_fields.py`, kriteria dan korpus dibekukan lebih dulu). Jalan pertama tiap set: lihat README ("Hasil evaluasi") — **dua set gagal recall, satu gagal presisi**; kode akhir: nilai kritis diterima 100% persis (n=111–114 per set), halusinasi 0, tetapi presisi `dev` 98,65% dan recall `heldout` 94,0% di bawah target. Angka akhir dipandu pengembangan. **Evaluasi independen (40 dokumen baru, ditulis tanpa akses ke engine, dibekukan lalu dijalankan sekali) GAGAL:** presisi 68,3%, recall teks jelas 51,7%, nilai kritis persis 81,2%, 37 field tak terduga, 9 nilai terkarang diterima (skema/tipe 100%); penyebab utama dan angka lengkap di README ("Evaluasi independen"). Bukan bagian suite |
 | Pembeda karakter mirip (`glyphs.py`) | `scripts/verify_glyphs.py`: kode acak penuh `O/0/I/l/1` di halaman 5 baris, Tesseract asli, font sistem macOS. Set buta-5 (25 wajah font yang tak pernah diukur sebelum kode dibekukan), jalan pertama: kesehatan bukti **100,00%** (829/829 bersih, 806/806 terdegradasi), 0 bacaan benar dirusak; sebelumnya buta-1/3/4 **gagal** (97,9%/98,7%/99,1%) dan memaksa aturan ambang tetap, aturan bendera, dan kelas `I/l` diganti. Cakupan: ±13% salah-baca diperbaiki, ±2% ditahan, ±85% tidak terdeteksi. Pada korpus field: 1 nilai diperbaiki, 0 regresi. Hanya teks yang digambar, bukan pindaian nyata. Bukan bagian suite |
 | Profil `low_resource` (server 1 vCPU/1 GB) | `scripts/profile_ocr.py` (pohon proses uvicorn+Tesseract+pekerja PDF, `phys_footprint` macOS), default vs low berselang-seling, **dari direktori tanpa `.env`**: tiga bersamaan 509–516 → **252–262 MiB**, antrean penuh 3×200 + 7×503 dengan `Retry-After`, PDF pindaian 249–261 MiB, idle 50,8 MiB, tanpa pertumbuhan/yatim. Model semantik: idle 484 MiB, puncak 594–759 MiB (tidak muat 512 MiB). Face ±834 MiB, STT ±822 MiB termuat: tiga layanan tidak muat di 1 GB. **Linux 1 vCPU/1 GB tidak diverifikasi** (host macOS; `CONSTRAINED_LINUX_RUNTIME_NOT_VERIFIED`). Bukan bagian suite |
 | Evaluasi independen kedua (`field_corpus_independent2.py`, beku, jalan pertama, low_resource, semantik mati) | **GAGAL**: presisi 77,6%, recall teks jelas 53,3%, nilai kritis persis 93,2%, 22 item tak terduga, 25 nilai terkarang (10 di antaranya tanda hubung `-`, diperbaiki sesudahnya), asosiasi baris tabel 16,4%, cakupan deteksi glyph 20%. Korpus regresi lama naik ke presisi 93,4% tetapi tidak menggeneralisasi. Bukan bagian suite |
+| Evaluasi independen ketiga WP-3 (`field_corpus_independent3.py`, beku di `19555ac`, jalan pertama, low_resource, semantik mati) | **GAGAL**: presisi 53,0%, recall teks jelas 27,3% (24,9% bila 4 dokumen yang ditolak `422 unsupported_format` dihitung), nilai kritis persis 65,9% (n=273), tak terduga 44, terkarang 22, asosiasi baris tabel 9,0%. Korpus ditulis subagen dari keluarga model yang sama (independensi terbatas). **Pasca-hoc** (setelah melihat tata letaknya; **bukan resmi**): presisi 91,6%, recall 59,3%, kritis 96,9%, tak terduga 17, terkarang 8 — masih gagal semua gerbang. Detail dan penyebab: README ("Evaluasi independen ketiga") |
+| Alat ukur (`verify_fields.py`) | Diperbaiki sebelum korpus ketiga dibekukan: `luar` bukan lagi cocok di dalam `Keluarga`; nilai suntikan yang diterima dihitung sekali. Kriteria tidak berubah (sha256 `13a6bd32…`). Kelemahan yang **tidak** diperbaiki karena membekukan penilai: dokumen yang ditolak 422 keluar dari penyebut — dilaporkan terpisah |
+| Kontrak setelah WP-3 | OpenAPI role `face`, `speech`, `ocr` **identik byte-per-byte** dengan `9b0b3af`; `pip check` bersih; `ruff check .` bersih; berkas terlindungi tak berubah (diff kosong) |
+| Profil sumber daya setelah WP-3 (macOS, bukan Linux) | `profile_ocr.py run --profile low_resource`: puncak 241–259 MiB (sebelum WP-3: 243–264 MiB), idle 51 MiB, 3 bersamaan 248,6 MiB, antrean penuh 3×200 + 7×503, 0 proses yatim; pertumbuhan 40 permintaan berurutan +7,9 MiB menjadi dataran ±90 MiB. Biaya CPU pencocokan ±25 ms/dokumen (diukur terpisah; selisih CPU profil dengan run sebelumnya adalah beban host, bukan perubahan) |
 | Model STT asli | `Systran/faster-whisper-small` (int8, CPU), `model.bin` sha256 `3e305921…`, dimuat offline 3,55 s; 15 berkas audio sintetis lewat route asli pada 2026-11-19. Bukan bagian suite (bobot 460 MB tidak masuk Git) — lihat catatan di §6 |
 | `ruff check .` | **All checks passed** |
 | `pip check` | bersih; menambah Speech tidak menggeser versi paket Face mana pun |
@@ -453,6 +457,26 @@ membaca komentarnya.
   tak satu pun), baris tabel terpecah pada pindaian miring (kemiringan halaman dikoreksi), dan header
   yang kehilangan satu judul di satu halaman dianggap tabel kedua (kolom sejajar = tabel yang sama).
   Sebelum menyetel angka (`BAND`, `ACCEPT`, `SEMANTIC_*`), jalankan `scripts/verify_fields.py --split dev`.
+- **Geometri tabel (WP-3), dan apa yang masih ambigu.** Kolom adalah *sel judul*, bukan satu kata; kata
+  ekstra di sel judul bergabung ke kolom hanya bila baris di bawahnya **tidak** memperlihatkan sel terpisah
+  (`_settle_columns` — jangan menggabungkan dari header saja; tes lama `Item Description`/`Qty Harga` menjaga ini).
+  Kemiringan dicari dari posisi sel (`document._fit_slope`, total tinggi baris minimum, ambang 8%); jangan
+  memakai jumlah baris sebagai ukuran (datar di satu rentang kemiringan). Kolom penghitung (`No`/`Nomor`/`Urut`,
+  ≥3 angka naik) memutus baris lanjutan vs. record; **tanpa penghitung, baris teks-saja yang sejajar di bawah
+  record tetap ambigu** (lanjutan sel atau record dengan angka kosong) dan aturan lama (lanjutan di tabel
+  bertipe) berlaku. Jangan "memperbaikinya" dengan ambang jarak: sudah dicoba dan menciptakan baris hantu.
+  Judul parsial (`Batch No.` untuk `batch`) hanya dalam baris yang sudah punya satu judul yang jelas; satu sel
+  header utuh; field memilih judul yang memuat *nama miliknya*. Provenansi sel (`tables._unproven`) adalah
+  invarian pertahanan: ia tidak menembak pada korpus mana pun; jangan melonggarkannya agar suatu tes lulus.
+- **Heuristik penerimaan bukan jaminan.** `instruction_in_text` adalah daftar frasa, bukan pertahanan injeksi
+  lengkap; `not_a_phone_number` berpusat Indonesia (`+`, `(`, `0`, `62`); tanda hubung tunggal di field datar
+  adalah `not_found/placeholder` (bukan `invalid`). Label bergaya `A - B` hanya dibelah bila `A` menamai field
+  yang diminta (`doc.dash_labels`); jangan menjadikannya label umum — nilai seperti `Batam - Tanjung Pinang` hilang.
+- **Alat ukur juga diuji.** `scripts/verify_fields.py` pernah menghitung `luar` di dalam `Keluarga` dan
+  menghitung nilai suntikan dua kali; diperbaiki **sebelum** korpus ketiga dibekukan (`tests/test_verify_fields_scoring.py`).
+  Kriteria (`CRITERIA`, sha256 `13a6bd32…`) tidak berubah. Korpus ketiga ditulis oleh subagen dari keluarga
+  model yang sama dengan implementer (dilarang membaca mesin/tes/hasil): independensinya terbatas dan bukan
+  penilai manusia.
 - **Model semantik tidak boleh jadi satu-satunya alasan menerima sebuah nilai.** `ocr_semantic_accept_alone`
   mati; ukurannya kecil di held-out (+0,4 poin recall). Jangan mengubahnya menjadi sumber kebenaran.
 

@@ -1700,8 +1700,8 @@ ada di bagian `low_resource`). Target presisi ≥ 99% dan recall ≥ 95% **tidak
 ini pada dokumen yang beragam; yang tercapai hanya kepatuhan skema/tipe dan perilaku "null ketimbang tebakan"
 pada sebagian besar nilai.
 
-Halusinasi (nilai diterima di tempat dokumen tak punya) = **0** di semua set; kepatuhan skema dan tipe
-100%. Mode `FSA_OCR_VERIFY_SCOPE=all` menaikkan presisi dev ke 100% tetapi menurunkan recall (88%) dan
+Halusinasi (nilai diterima di tempat dokumen tak punya) = **0** pada set dev dan held-out, **tetapi tidak** pada
+korpus independen (21 pada kedua, 22 pada ketiga — lihat tabel masing-masing); kepatuhan skema dan tipe 100%. Mode `FSA_OCR_VERIFY_SCOPE=all` menaikkan presisi dev ke 100% tetapi menurunkan recall (88%) dan
 melipatgandakan latensi, dan **tidak** memperbaiki salah-baca yang sama-sama diyakini; model semantik
 menambah recall dev +2,7 poin tetapi di held-out hanya +0,4. Keterbatasan: lihat daftar di bawah.
 
@@ -1710,6 +1710,76 @@ PYTHONPATH=. .venv/bin/python scripts/provision_semantic_model.py --env-file ocr
 PYTHONPATH=. .venv/bin/python scripts/verify_fields.py --tessdata <dir> --semantic-dir <dir> --split dev
 PYTHONPATH=. .venv/bin/python scripts/benchmark_fields.py --tessdata <dir> --semantic-dir <dir>
 ```
+
+#### Evaluasi independen ketiga (WP-3; korpus baru, profil `low_resource`, semantik mati) — **GAGAL**
+
+`scripts/field_corpus_independent3.py`: 40 dokumen dari keluarga yang belum dipakai korpus mana pun (daftar
+pengambilan gudang, lembar meter, notis pajak, kuotasi, rapor, jadwal angsuran, BoQ, kartu stok, surat kuasa
+sewa, notulen, dst.; 19 PNG, 12 PDF pindaian, 9 PDF native; 30 bersih, 10 terdegradasi; 1.308 jalur kunci,
+125 yang seharusnya `null`). Tata letak yang disengaja sulit: judul dua baris, sel membungkus 2–3 baris, sel
+kosong, `-` vs `0`, baris bagian di dalam tabel, tabel yang berlanjut tanpa header, dua tabel terpisah, blok
+`FROM`/`TO`, label dwibahasa, kotak centang, petunjuk `(office use)`, teks yang memerintah pembacanya.
+
+**Dibekukan sebelum dijalankan** (`candidate_commit 19555ac4`, tree `de07c194…`, korpus sha256 `8fd4c243…`,
+penilai `174639c7…`, kriteria `13a6bd32…` — kriteria **identik** dengan putaran kedua), lalu dijalankan **sekali**.
+
+**Batas independensi (jujur):** korpus ditulis oleh subagen dari *keluarga model yang sama* dengan pelaksana,
+dengan larangan membaca mesin/tes/hasil dan menjalankan ekstraktor (ia menyatakan hanya menjalankan
+`build_all()` korpus lama untuk membandingkan jenis dokumen). Itu mengurangi, bukan menghapus, ketergantungan
+pada cara berpikir pelaksana. **Bukan penilai manusia, bukan dokumen produksi.**
+
+| Metrik (jalan pertama, **resmi**) | Hasil | Target | |
+|---|---|---|---|
+| Kepatuhan skema / tipe (36 dokumen dinilai) | 100% / 100% | 100% | lulus* |
+| Presisi | **53,0%** | ≥ 99% | **gagal** |
+| Recall teks tercetak jelas | **27,3%** (24,9% bila dokumen yang ditolak dihitung) | ≥ 95% | **gagal** |
+| Nilai kritis persis (n = 273 diterima) | **65,9%** | 100% | **gagal** |
+| Item/field tak terduga | **44** | 0 | **gagal** |
+| Nilai terkarang diterima | **22** | 0 | **gagal** |
+| Cakupan / abstain | 51,0% / 49,0% | (dilaporkan) | |
+| Asosiasi baris tabel / rekaman penuh persis | 9,0% / 2,8% | (dilaporkan) | |
+| Deteksi field tidak ada / ambigu | 54,5% / 66,7% | (dilaporkan) | |
+| Median waktu | 1,41 dtk/dok | | |
+
+\* **Empat dokumen ditolak `422 invalid_schema`** (`stock_card`, `maintenance_plan`, `commission_statement`,
+`weighbridge_ticket`): skemanya memakai `format` tanggal di luar kosakata layanan (`unsupported_format`). Itu
+ketidakcocokan korpus–layanan, bukan galat mesin, tetapi **tetap kegagalan resmi**: skrip penilai mengeluarkannya
+dari penyebut (kelemahan skrip yang sama sejak awal; angka "bila dihitung" di atas memasukkannya sebagai gagal;
+118 nilai tak pernah dibaca).
+
+**Penyebab, dari analisis tata letak setelah hasil dicatat** — semuanya soal *batas baris*, bukan OCR:
+(1) header **dua baris** (`Old Price` di atas `(IDR)`; `Gol.` di atas `Darah`) dibaca sebagai record pertama dan
+menggeser semua baris sesudahnya; (2) baris dengan ≥3 sel dianggap *lanjutan* sel di atasnya karena aturan
+struktural (`SKU-48213 SKU-10977` menjadi satu record); (3) jarak antarbaris tak dipakai padahal tabel ini
+membungkus lebih rapat daripada memisahkan baris; (4) baris kedua header dianggap tabel kedua
+(`several_tables`) dan baris `Total Tunai  43.600.000,00` dianggap header; (5) judul bagian di dalam tabel
+(`I. PEKERJAAN PERSIAPAN`) dibaca sebagai baris. Di luar itu: kolom gabungan `Tempat/Tgl Lahir` untuk dua
+field bersarang tidak didukung, teks naratif tidak diekstrak, dan pada pindaian terdegradasi Tesseract
+kadang melaporkan satu kolom sebagai satu baris bertumpuk (di luar jangkauan logika tabel).
+
+**Perbaikan pasca-hoc** (commit `56eac9d`, ditulis *setelah* melihat tata letak korpus ini — jadi hasil di bawah
+**tidak lagi independen** dan **bukan** hasil resmi), dijalankan dengan penilai penuh yang sama:
+
+| Metrik | Resmi | Pasca-hoc (tidak independen) |
+|---|---|---|
+| Presisi | 53,0% | 91,6% (target 99% — **gagal**) |
+| Recall teks tercetak jelas | 27,3% | 59,3% (target 95% — **gagal**) |
+| Nilai kritis persis | 65,9% | 96,9% (n = 327; target 100% — **gagal**) |
+| Tak terduga / terkarang | 44 / 22 | 17 / 8 (target 0 — **gagal**) |
+| Asosiasi baris tabel | 9,0% | 26,3% |
+| Cakupan | 51,0% | 61,0% |
+
+Kesimpulan jujur: pada dokumen yang tata letaknya belum pernah dilihat, arsitektur ringan ini **tidak
+memenuhi** satu pun target akurasi selain kepatuhan skema/tipe; perbaikan umum menaikkan angka
+secara besar tetapi hanya setelah melihat jenis dokumennya, dan pelajarannya berulang dari putaran
+ke putaran: setiap korpus baru membuka kelas tata letak baru. Status `OCR_FIELD_PRECISION_VERIFIED`,
+`OCR_FIELD_RECALL_VERIFIED`, `OCR_CRITICAL_FIELD_ACCURACY_VERIFIED`: **FAIL**.
+
+**Koreksi alat ukur (ditemukan pada korpus kedua, diperbaiki sebelum korpus ketiga dibekukan;
+`tests/test_verify_fields_scoring.py`):** penanda injeksi `luar` cocok sebagai *substring* di `Keluarga` (dua nilai
+benar dihitung "terkarang"), dan nilai suntikan yang diterima dihitung dua kali (sebagai terhalusinasi dan
+sebagai terinjeksi). Angka putaran kedua "25 terkarang" setara **21** dengan penilai yang benar; kriteria
+tidak berubah, dan kegagalan putaran kedua tidak bergantung pada koreksi itu.
 
 ### Membedakan `O`/`0` dan `1`/`I` dari bentuk huruf (`FSA_OCR_GLYPH_CHECK`)
 
@@ -1811,6 +1881,23 @@ PYTHONPATH=. .venv/bin/python scripts/verify_glyphs.py --tessdata <dir> --set bl
   lebih sedikit. Rekaman nyata yang hanya terisi deskripsinya (`Overtime` dengan jumlah kosong, tepat di
   bawah baris lain) secara geometris identik dengan lanjutan sungguhan dan ikut tergabung; pembungkusan
   jauh lebih umum, jadi itulah yang dipilih (ada tesnya agar tidak berubah diam-diam).
+- **Kolom gabungan untuk dua field** (`Tempat/Tgl Lahir` di tabel, untuk `lahir.tempat` dan `lahir.tanggal`
+  bersarang) tidak didukung: judul yang diperebutkan dua field setara diberikan ke keduanya tidak, dan kedua
+  kolom `column_not_found`. Di luar tabel label gabungan ini dibelah (tempat dan tanggal).
+- **Tabel tanpa penghitung `No`**: baris teks-saja yang sejajar di bawah record tetap ambigu (lanjutan sel atau
+  record dengan angka kosong). Bila tabel membungkus lebih rapat daripada memisahkan baris, jarak jadi bukti;
+  bila semua baris sepitch, tidak, dan aturan lama berlaku. Bagian yang tak terbukti tidak diberi label ambigu
+  tersendiri — itu hasilnya sekarang, bukan sesuatu yang disembunyikan.
+- **Pindaian terdegradasi**: Tesseract kadang melaporkan satu kolom sebagai satu baris bertumpuk (satu
+  "segmen" yang tingginya beberapa baris); logika tabel tidak memecahnya (`amortisation_schedule` di korpus
+  ketiga). Pembacaan ulang tidak memperbaikinya.
+- **`format` tanggal di skema harus salah satu dari** `YYYY-MM-DD`, `DD-MM-YYYY`, `DD/MM/YYYY`, `DD.MM.YYYY`,
+  `MM/DD/YYYY`, `MM-DD-YYYY`; nilai lain (mis. `DD-Mon-YYYY`) ditolak `422 unsupported_format` — sebagian besar
+  dari 4 dokumen yang ditolak pada korpus ketiga.
+- **Heuristik penerimaan bukan jaminan**: `instruction_in_text` hanyalah daftar frasa (bukan pertahanan injeksi
+  lengkap); `not_a_phone_number` berpusat Indonesia (`+`, `(`, `0`, `62`) dan menahan nomor asing tanpa `+`.
+- **Teks naratif** (nilai di dalam kalimat) hanya dikenali untuk tanggal/angka yang didahului kata field;
+  ekstraksi nama/tempat dari kalimat tidak ada, dan tidak pernah ditambahkan tanpa bukti yang bisa diperiksa.
 - Tulisan tangan, bahasa selain `ind`/`eng`, dan tata letak kompleks yang tidak diuji tidak diklaim.
 - Validasi di Linux, nginx, dan integrasi dengan `tenancy-app` belum dijalankan.
 
@@ -1874,6 +1961,14 @@ Yang dilakukan profil dan kodenya, terpisah dari angka:
   pengembangan turun 2,8 poin (97,7% → 94,9%) dan ketiga set held-out 0,9 poin.
 
 ### Hasil terukur (macOS, bukan target; angka memori = `phys_footprint` seluruh pohon proses)
+
+> **Diukur ulang setelah WP-3 (2026-11-20, perubahan geometri tabel/label/gerbang penerimaan).** Puncak pohon proses
+> 241–259 MiB di semua skenario (sebelumnya 243–264), idle 51 MiB, tiga permintaan bersamaan 248,6 MiB, antrean
+> penuh 3×200 + 7×`503`, 0 proses yatim; 40 permintaan berurutan: dari ±82 menjadi dataran ±90 MiB (+7,9 MiB,
+> tanpa tren naik setelah permintaan ke-25). Biaya CPU tambahan pencocokan ±25 ms per dokumen tabel besar
+> (pencarian kemiringan; ≤113 ms untuk halaman 1.500 sel, dibatasi `SLOPE_MAX_CELLS`). Semua tetap **hanya
+> macOS**: angka ini bukan sertifikasi 1 vCPU / 1 GB di Linux.
+
 
 `scripts/profile_ocr.py run` memulai `uvicorn app.main:app` dari **direktori kosong**, memantau pohon prosesnya
 (uvicorn + Tesseract + pekerja PDF), dan membandingkan `default` dengan `low_resource` **berselang-seling**
@@ -2081,7 +2176,7 @@ Suite memakai engine palsu, jadi tidak perlu mengunduh model:
 
 ```bash
 make install-test    # atau: pip install -r requirements-test.txt
-make test            # 1526 test: 206 Face/Liveness, 326 Speech, 994 OCR (532 di antaranya ekstraksi field)
+make test            # 1654 test: 206 Face/Liveness, 326 Speech, 1122 OCR (654 di antaranya ekstraksi field)
 make lint
 ```
 
