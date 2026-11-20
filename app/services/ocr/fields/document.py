@@ -33,10 +33,22 @@ SLOPE_MIN_SPAN = 0.25
 SLOPE_MIN_LINES = 2
 SLOPE_NOISE = 0.004
 SLOPE_MAX = 0.1
+#: Without lines long enough to show the tilt, it is looked for in where the cells stand: every
+#: slope on this grid is tried, and one is believed only if the rows it makes are this much
+#: shorter, in all, than the rows of a straight page.
+SLOPE_STEP = 0.002
+SLOPE_MIN_CELLS = 8
+#: ...and not at all on a page with more cells than this: the search is a hundred groupings.
+SLOPE_MAX_CELLS = 1500
+SLOPE_MIN_SAVING_SHARE = 0.08
 _MARKS = "[:：=]"
 _ROW_OVERLAP = 0.5
 #: A value under a label may be this many row pitches away, no more.
 BELOW_PITCHES = 2.5
+#: A wrapped line is within this many row pitches, and this many heights of its own line, of the
+#: line it continues.
+WRAP_PITCHES = 1.8
+WRAP_HEIGHTS = 2.4
 _HAS_LETTER = re.compile(r"[^\W\d_]")
 
 
@@ -206,38 +218,25 @@ class DocumentModel:
                 covariance = sum((x - mean_x) * (y - mean_y) for x, y in points)
                 found.append(covariance / variance)
 
-            median = statistics.median(found) if len(found) >= SLOPE_MIN_LINES else 0.0
-            self._slopes[page] = (
-                0.0 if abs(median) < SLOPE_NOISE else max(-SLOPE_MAX, min(SLOPE_MAX, median))
-            )
+            if len(found) >= SLOPE_MIN_LINES:
+                median = statistics.median(found)
+                self._slopes[page] = (
+                    0.0 if abs(median) < SLOPE_NOISE else max(-SLOPE_MAX, min(SLOPE_MAX, median))
+                )
+            else:
+                # A table's cells are reported one line each: no line is long enough to show the
+                # tilt. The cells themselves still say it, by how few rows they fall into.
+                self._slopes[page] = _fit_slope(
+                    [s for line in self._by_page.get(page, ()) for s in line.segments if s.box]
+                )
 
         return self._slopes[page]
 
     def _build_rows(self, page: int) -> list[Row]:
-        tilt = self.slope(page)
-
-        def level(segment: Segment) -> tuple[float, float]:
-            """Top and bottom of the segment as if the page were straight."""
-            lift = tilt * (segment.box.x + segment.box.width / 2 - 0.5)
-
-            return segment.box.y - lift, segment.box.y + segment.box.height - lift
-
         segments = [
             s for line in self._by_page.get(page, ()) for s in line.segments if s.box is not None
         ]
-        segments.sort(key=lambda s: (sum(level(s)) / 2, s.box.x))
-
-        rows: list[Row] = []
-        for segment in segments:
-            top, bottom = level(segment)
-            if rows:
-                row = rows[-1]
-                overlap = min(bottom, row.bottom) - max(top, row.top)
-                if overlap >= _ROW_OVERLAP * min(bottom - top, row.bottom - row.top):
-                    row.segments.append(segment)
-                    row.top, row.bottom = min(row.top, top), max(row.bottom, bottom)
-                    continue
-            rows.append(Row(page, len(rows), [segment], top, bottom))
+        rows = _group_rows(segments, self.slope(page), page)
 
         for row in rows:
             row.segments.sort(key=lambda s: s.box.x)
@@ -357,7 +356,12 @@ class DocumentModel:
                 break
             row = rows[current + 1]
             first = row.segments[0]
-            if row.center - last > 1.8 * pitch or abs(first.box.x - box.x) > 0.03:
+            # Close enough to be the same text: by the page's own spacing, and by the height of
+            # the line it would wrap from - a block set a paragraph further down is not a wrap
+            # on a page whose spacing between blocks is what the median says a line is.
+            height = rows[current].bottom - rows[current].top
+            reach = min(WRAP_PITCHES * pitch, WRAP_HEIGHTS * height)
+            if row.center - last > reach or abs(first.box.x - box.x) > 0.03:
                 break
             if _label_of(first) is not None or is_label(first.text):
                 break
@@ -431,6 +435,66 @@ class DocumentModel:
                 out.append(value)
 
         return out
+
+
+# --- rows ------------------------------------------------------------------------------------
+
+
+def _group_rows(segments: list[Segment], tilt: float, page: int) -> list[Row]:
+    """Segments at one height are one row, the page taken as if it were straight."""
+
+    def level(segment: Segment) -> tuple[float, float]:
+        lift = tilt * (segment.box.x + segment.box.width / 2 - 0.5)
+
+        return segment.box.y - lift, segment.box.y + segment.box.height - lift
+
+    ordered = sorted(segments, key=lambda s: (sum(level(s)) / 2, s.box.x))
+    rows: list[Row] = []
+    for segment in ordered:
+        top, bottom = level(segment)
+        if rows:
+            row = rows[-1]
+            overlap = min(bottom, row.bottom) - max(top, row.top)
+            if overlap >= _ROW_OVERLAP * min(bottom - top, row.bottom - row.top):
+                row.segments.append(segment)
+                row.top, row.bottom = min(row.top, top), max(row.bottom, bottom)
+                continue
+        rows.append(Row(page, len(rows), [segment], top, bottom))
+
+    return rows
+
+
+def _fit_slope(segments: list[Segment]) -> float:
+    """The tilt under which the cells of a page stand tightest in their rows; 0.0 if none is proved.
+
+    On the right slope the cells of one printed row line up, so the rows are as short as a line of
+    text is. Any other slope either splits a row (more rows, each as tall as a line) or leaves its
+    cells staggered (a taller row): the *total height of the rows* is least at the tilt the page
+    was scanned with, and - unlike the count of rows, which is the same over a whole range of
+    slopes - it has one least value. A tilt is only believed for what it saves: a page with few
+    cells, or a straight one, saves next to nothing and is left exactly as it is.
+    """
+    if not SLOPE_MIN_CELLS <= len(segments) <= SLOPE_MAX_CELLS:
+        return 0.0
+
+    steps = round(SLOPE_MAX / SLOPE_STEP)
+
+    def height(step: int) -> float:
+        rows = _group_rows(segments, step * SLOPE_STEP, 0)
+
+        return round(sum(r.bottom - r.top for r in rows), 6)
+
+    straight = height(0)
+    best, least = 0, straight
+    for step in sorted(range(-steps, steps + 1), key=abs):
+        total = height(step)
+        if total < least:
+            best, least = step, total
+
+    if straight - least < SLOPE_MIN_SAVING_SHARE * straight:
+        return 0.0
+
+    return best * SLOPE_STEP
 
 
 # --- building blocks -------------------------------------------------------------------------

@@ -81,6 +81,12 @@ class Column:
     spec: FieldSpec | None
     x0: float
     x1: float
+    #: A header word no field asked about that shares its header cell with exactly one title. It
+    #: is part of that title's column unless the rows below show cells of its own under it
+    #: (`_settle_columns`); until then it is a column, as every unasked-for word always was.
+    joins: Column | None = None
+    #: The header words, as written: what `_counter_column` reads to tell `No` from a quantity.
+    title: str = ""
 
 
 @dataclass
@@ -156,7 +162,16 @@ def _could_be_misread(spec: FieldSpec, text: str) -> bool:
     word = text.casefold()
     if len(word) < MISREAD_MIN_LENGTH:
         return False
-    names = {w for token in phrase_tokens(spec.name.replace("_", " ")) for w in token.words}
+
+    def words_of(name: str) -> set[str]:
+        return {w for token in phrase_tokens(name.replace("_", " ")) for w in token.words}
+
+    names = words_of(spec.name)
+    # `lahir_umur` is `umur` of the object `lahir`, flattened into a column name. A page title
+    # that is only the parent's word (`Lahir` of `Tempat Lahir`) is not a title of `umur`.
+    own = words_of(spec.path.rsplit(".", 1)[-1])
+    if word in names - own:
+        return False
 
     return any(len(w) >= MISREAD_MIN_LENGTH and _within_one(w, word) for w in names)
 
@@ -265,7 +280,11 @@ def _header_of(row: Row, fields: list[FieldSpec], st: Any) -> Table | None:
         i: (next(f for f in fields if f.name == name), j) for name, (i, j) in assigned.items()
     }
     columns: list[Column] = []
+    #: The index of the last word of each column, so that a word can tell what ends just before it.
+    ends: list[int] = []
     index = 0
+    #: A column of words that precede a title in its header cell, waiting to be tied to it.
+    leading: Column | None = None
     while index < len(words):
         if index in by_first:
             spec, last = by_first[index]
@@ -280,7 +299,16 @@ def _header_of(row: Row, fields: list[FieldSpec], st: Any) -> Table | None:
             ):
                 last += 1
             boxes = [w.box for _, w in words[index : last + 1]]
-            columns.append(Column(spec, min(b.x for b in boxes), max(b.x + b.width for b in boxes)))
+            title = Column(
+                spec,
+                min(b.x for b in boxes),
+                max(b.x + b.width for b in boxes),
+                title=" ".join(w.text for _, w in words[index : last + 1]),
+            )
+            if leading is not None:
+                leading.joins, leading = title, None
+            columns.append(title)
+            ends.append(last)
             index = last + 1
             continue
         run = [index]
@@ -290,11 +318,79 @@ def _header_of(row: Row, fields: list[FieldSpec], st: Any) -> Table | None:
             and words[run[-1] + 1][0] is words[index][0]
         ):
             run.append(run[-1] + 1)
-        boxes = [words[k][1].box for k in run]
-        columns.append(Column(None, min(b.x for b in boxes), max(b.x + b.width for b in boxes)))
         index = run[-1] + 1
 
+        # `Nama Barang`, `Book Title`: the field is named by one word of a header cell and the page
+        # spells the rest. Words that share the cell with exactly one title may be part of its
+        # column; whether they are is for the rows to say. Between two titles of one cell
+        # (`Qty  Unit  Harga` set close) there is no telling whose they are: a column of their own.
+        in_cell = words[run[0]][0]
+        after = (
+            columns[-1]
+            if columns
+            and columns[-1].spec is not None
+            and ends[-1] == run[0] - 1
+            and words[run[0] - 1][0] is in_cell
+            else None
+        )
+        before = index < len(words) and index in by_first and words[index][0] is in_cell
+        boxes = [words[k][1].box for k in run]
+        extra = Column(
+            None,
+            min(b.x for b in boxes),
+            max(b.x + b.width for b in boxes),
+            title=" ".join(words[k][1].text for k in run),
+        )
+        if after is not None and not before:
+            extra.joins = after
+        elif before and after is None:
+            leading = extra
+        columns.append(extra)
+        ends.append(run[-1])
+
     return Table(row.page, row.index, columns)
+
+
+#: How many rows below a header the columns of one header cell are told apart by.
+SETTLE_ROWS = 12
+
+
+def _settle_columns(table: Table, st: Any) -> None:
+    """Decide, from the rows under the header, which header words are columns of their own.
+
+    `Nama Barang` is one column: a description runs under both words as one piece of text.
+    `Item Description` set a space apart is two: the rows have `1` under one and `Stapler Besar`
+    under the other, with a gap between them. A gap *in the rows* is the proof - the header's
+    own spacing cannot be, since titles are set as close as words. Where no row shows the two
+    apart, the extra word belongs to the title it shares a cell with, and so do its cells.
+    """
+    extras = [c for c in table.columns if c.joins is not None]
+    if not extras:
+        return
+
+    rows = st.doc.rows(table.page)[table.row + 1 : table.row + 1 + SETTLE_ROWS]
+    for extra in extras:
+        owner = extra.joins
+        if owner is None or _split_proved(extra, owner, rows):
+            continue
+        owner.x0, owner.x1 = min(owner.x0, extra.x0), max(owner.x1, extra.x1)
+        table.columns.remove(extra)
+
+
+def _split_proved(a: Column, b: Column, rows: list[Row]) -> bool:
+    """Is there a row with one separate cell under `a` and another under `b`?"""
+    low = min(a.x0, b.x0) - COLUMN_TOLERANCE
+    high = max(a.x1, b.x1) + COLUMN_TOLERANCE
+    for row in rows:
+        under = {
+            id(_column_for(seg.box, [a, b]))
+            for seg in row.segments
+            if seg.box is not None and seg.box.x + seg.box.width >= low and seg.box.x <= high
+        }
+        if len(under) == 2:
+            return True
+
+    return False
 
 
 def _coverage(box: Box, column: Column) -> float:
@@ -386,14 +482,36 @@ def _find_table(engine: Any, spec: FieldSpec, st: Any) -> Table | str | None:
     return Table(first.page, first.row, fullest.columns)
 
 
-def _cells_of(row: Row, table: Table) -> dict[str, list[Ref]]:
-    """The row's text, cell by cell. A segment across two titles is cut at the word where the
-    text passes from one column to the next: the engine saw one run, the page has two cells."""
-    cells: dict[str, list[Ref]] = {}
+def _is_a_note(row: Row, table: Table) -> bool:
+    """Is this row one run of words wider than a cell, with no figure in it and nothing beside it?
+
+    `Fines are charged per day after the due date.` under a table, `bersambung ke halaman
+    berikutnya` at the foot of a page. Cut at the titles it passes under, it would hand a book
+    title, a due date and a fine their words. A row is cells in columns; this is a line of prose.
+    A line with a digit in it is not decided here: that is a sentence the layout cannot judge.
+    """
+    if len(row.segments) != 1 or row.segments[0].box is None:
+        return False
+
+    segment = row.segments[0]
+    spanned = [c for c in table.columns if _coverage(segment.box, c) >= FULL_TITLE_COVER]
+
+    return len(spanned) >= 2 and not any(ch.isdigit() for ch in segment.text)
+
+
+def _assign(row: Row, table: Table) -> list[tuple[int, Ref]]:
+    """The row's text, cell by cell, each with the position of its column in the table.
+
+    A segment across two titles is cut at the word where the text passes from one column to the
+    next: the engine saw one run, the page has two cells. Columns nothing asked about are here
+    too - `_counter_column` reads them - and `_cells_of` leaves them out.
+    """
+    out: list[tuple[int, Ref]] = []
+    position = {id(column): index for index, column in enumerate(table.columns)}
 
     def put(column: Column | None, ref: Ref) -> None:
-        if column is not None and column.spec is not None:
-            cells.setdefault(column.spec.name, []).append(ref)
+        if column is not None:
+            out.append((position[id(column)], ref))
 
     for seg in row.segments:
         if seg.box is None:
@@ -414,6 +532,17 @@ def _cells_of(row: Row, table: Table) -> dict[str, list[Ref]]:
                 runs.append((column, [word]))
         for column, members in runs:
             put(column, Ref(seg.page, seg.line, members[0].start, members[-1].end))
+
+    return out
+
+
+def _cells_of(row: Row, table: Table) -> dict[str, list[Ref]]:
+    """The row's cells of the columns the schema asked for, by field name."""
+    cells: dict[str, list[Ref]] = {}
+    for position, ref in _assign(row, table):
+        column = table.columns[position]
+        if column.spec is not None:
+            cells.setdefault(column.spec.name, []).append(ref)
 
     return cells
 
@@ -439,11 +568,23 @@ def _continues_the_cell(
     return last.box is not None and word.box.x - (last.box.x + last.box.width) <= WORD_GAP
 
 
+@dataclass
+class _Line:
+    """One line of the table as read: what it holds and how it stands to the line above."""
+
+    cells: dict[str, list[Ref]]
+    #: Every column's cell on this line, the unasked-for ones too, by the column's position.
+    by_column: dict[int, list[Ref]]
+    #: Close enough under the line before it to be its wrapped end.
+    near: bool
+    only_text: bool
+
+
 def _table_rows(spec: FieldSpec, table: Table, st: Any) -> list[dict[str, list[Ref]]]:
     fields = _leaves(spec.item)
     string_fields = {f.name for f in fields if f.type == "string"}
     typed = _carries_non_text(spec.item)
-    records: list[dict[str, list[Ref]]] = []
+    lines: list[_Line] = []
     last_center: dict[int, float] = {}
     closed = False
 
@@ -460,7 +601,7 @@ def _table_rows(spec: FieldSpec, table: Table, st: Any) -> list[dict[str, list[R
                     (index, repeated)
                     for index, row in enumerate(rows[:CONTINUATION_SEARCH_ROWS])
                     if (repeated := _header_of(row, fields, st)) is not None
-                    or _lines_up(row, table)
+                    or _reads_as_the_table(row, table, fields, lines, st)
                 ),
                 None,
             )
@@ -475,25 +616,128 @@ def _table_rows(spec: FieldSpec, table: Table, st: Any) -> list[dict[str, list[R
             seen = last_center.get(page)
             if seen is not None and row.center - seen > TABLE_GAP_PITCHES * pitch:
                 closed = True
-            if closed or any(_is_outside_label(seg, st) for seg in row.segments):
+            if (
+                closed
+                or _is_a_total(row)
+                or any(_is_outside_label(seg, st) for seg in row.segments)
+            ):
                 closed = True
                 break
 
+            if _is_a_note(row, table):
+                continue  # words across the table, not a row of it: skipped, and the table goes on
+
+            assigned = _assign(row, table)
             cells = _cells_of(row, table)
+            if not cells and not assigned:
+                continue
             if not cells:
+                # only columns nothing asked about: the count, a stamp. Not a record of the array,
+                # but a line the counter has to see - it may be the number of the next record.
+                by_column = _by_column(assigned)
+                lines.append(_Line({}, by_column, False, True))
+                last_center[page] = row.center
                 continue
 
             near = seen is not None and row.center - seen <= WRAP_GAP_PITCHES * pitch
-            only_text = set(cells) <= string_fields
-            if records and near and only_text and _continues(cells, records[-1], typed, st):
-                for name, refs in cells.items():
-                    records[-1].setdefault(name, []).extend(refs)
-            else:
-                records.append(cells)
+            lines.append(_Line(cells, _by_column(assigned), near, set(cells) <= string_fields))
             last_center[page] = row.center
 
         if closed:
             break
+
+    return _records(lines, table, typed, st)
+
+
+def _by_column(assigned: list[tuple[int, Ref]]) -> dict[int, list[Ref]]:
+    out: dict[int, list[Ref]] = {}
+    for position, ref in assigned:
+        out.setdefault(position, []).append(ref)
+
+    return out
+
+
+#: What a column that counts the records is headed with. A quantity is not.
+_COUNTER_TITLE = re.compile(r"(?:no|nomor|nr|num|number|urut|ke|item|seq|sl|sr|s/n|#|[.\s])+", re.I)
+_COUNTER_CELL = re.compile(r"\d{1,3}[.)]?")
+COUNTER_MIN_ROWS = 3
+
+
+@dataclass(frozen=True)
+class _Counter:
+    position: int
+    #: The leftmost field that every numbered record has a cell in - a name - which a wrapped line,
+    #: being the end of some other cell, does not have. None if no field is filled in all of them.
+    lead: str | None
+
+
+def _counter_column(lines: list[_Line], table: Table, st: Any) -> _Counter | None:
+    """The column that numbers the records 1, 2, 3 ... - if the page has one and it counts.
+
+    Headed `No`, `Nomor`, `No. Urut` (a column of numbers under any other title is a quantity or
+    a code and says nothing about records), at least three numbers, whole, each larger than the
+    one before. Not each one more: the engine misses a lone digit now and then, and a count with a
+    hole in it still counts. What it does not do is go back down.
+    """
+    for position, column in enumerate(table.columns):
+        if not column.title or not _COUNTER_TITLE.fullmatch(column.title.strip()):
+            continue
+
+        numbers: list[int] = []
+        numbered: list[_Line] = []
+        for line in lines:
+            refs = line.by_column.get(position)
+            if not refs:
+                continue
+            text = " ".join(st.doc.text_of(r) or "" for r in refs).strip()
+            if not _COUNTER_CELL.fullmatch(text):
+                numbers = []
+                break
+            numbers.append(int(text.rstrip(".)")))
+            numbered.append(line)
+
+        rising = all(b > a for a, b in zip(numbers, numbers[1:], strict=False))
+        if len(numbers) >= COUNTER_MIN_ROWS and rising:
+            filled = frozenset.intersection(*(frozenset(line.cells) for line in numbered))
+            lead = next(
+                (c.spec.name for c in table.columns if c.spec and c.spec.name in filled), None
+            )
+
+            return _Counter(position, lead)
+
+    return None
+
+
+def _records(lines: list[_Line], table: Table, typed: bool, st: Any) -> list[dict[str, list[Ref]]]:
+    """The lines as records: a numbered line starts one, an unnumbered text line ends the one above.
+
+    Unless it has what every numbered record has - the engine may have missed its number. Without
+    a counter, a line is the wrapped end of the record above by `_continues`.
+    """
+    counter = _counter_column(lines, table, st)
+    records: list[dict[str, list[Ref]]] = []
+
+    for line in lines:
+        if not line.cells:
+            continue
+
+        if counter is not None:
+            numbered = bool(line.by_column.get(counter.position))
+            has_the_key = counter.lead is not None and counter.lead in line.cells
+            continues = bool(records) and line.only_text and not numbered and not has_the_key
+        else:
+            continues = (
+                bool(records)
+                and line.near
+                and line.only_text
+                and _continues(line.cells, records[-1], typed, st)
+            )
+
+        if continues:
+            for name, refs in line.cells.items():
+                records[-1].setdefault(name, []).extend(refs)
+        else:
+            records.append(dict(line.cells))
 
     return records
 
@@ -550,6 +794,90 @@ def _continues(
             return False
 
     return True
+
+
+#: The words a total row is written with: it begins with one of the first, and says nothing but
+#: these. `Total Station Survey` is a job; `Total Tagihan` is a sum.
+_TOTAL_FIRST = frozenset({"total", "subtotal", "jumlah", "grand"})
+_TOTAL_TAIL = frozenset(
+    {"total", "bayar", "tagihan", "akhir", "harga", "amount", "due", "payment", "biaya", "sewa",
+     "nilai", "keseluruhan", "semua", "all", "items", "item", "barang", "gross", "net", "neto",
+     "bruto", "sum", "balance", "saldo", "sub", "idr", "rp", "usd"}
+)  # fmt: skip
+
+
+def _is_a_total(row: Row) -> bool:
+    """Is the row's label a way of writing a sum - `Total`, `Sub Total`, `Grand Total`, `Jumlah`?
+
+    A total ends the table whether or not the schema has a field for it. The caller asked for the
+    lines, and the sum under them is not one more. What it says must be nothing but that: a
+    description that merely begins with the word is a line.
+    """
+    for segment in row.segments[:2]:
+        written = re.sub(r"sub[\s\-]+total", "subtotal", segment.text.casefold())
+        words = re.findall(r"[a-z]+", written)
+        if not words or words[0] not in _TOTAL_FIRST:
+            continue
+        if segment.text.strip().endswith(":") or all(w in _TOTAL_TAIL for w in words[1:]):
+            return True
+
+    return False
+
+
+#: A figure continues a column if one of its edges is where an edge of a figure of that column was.
+ALIGNMENT = 0.025
+
+
+def _reads_as_the_table(
+    row: Row, table: Table, fields: list[FieldSpec], lines: list[_Line], st: Any
+) -> bool:
+    """Does this row, on a page that has no header of this table, read as a row of it?
+
+    It lines up with the columns; what stands in the columns of numbers and dates *is* a number
+    or a date - the header of another table can line up, titles being short words set in columns,
+    but `Nilai Perolehan (Rp)` is not an amount; and it stands where that column's figures stood,
+    by their left edge or their right (a number aligned to the right keeps its right edge).
+    """
+    from app.services.ocr.fields.normalize import ValueRejected, is_placeholder, normalize
+
+    if not _lines_up(row, table):
+        return False
+
+    by_name = {f.name: f for f in fields}
+    for position, ref in _assign(row, table):
+        field = by_name.get(
+            table.columns[position].spec.name if table.columns[position].spec else ""
+        )
+        if field is None or field.type == "string":
+            continue
+        text = st.doc.text_of(ref) or ""
+        if is_placeholder(text):
+            continue
+        try:
+            normalize(field, text, st.ctx)
+        except ValueRejected:
+            return False
+        if not _stands_where_it_stood(ref, position, lines, st):
+            return False
+
+    return True
+
+
+def _stands_where_it_stood(ref: Ref, position: int, lines: list[_Line], st: Any) -> bool:
+    box = st.doc.box_of(ref)
+    seen = [
+        b
+        for line in lines
+        for other in line.by_column.get(position, ())
+        if (b := st.doc.box_of(other)) is not None
+    ]
+    if box is None or not seen:
+        return True  # nothing to compare with: the column has had no figure yet
+
+    return any(
+        abs(box.x - b.x) <= ALIGNMENT or abs(box.x + box.width - (b.x + b.width)) <= ALIGNMENT
+        for b in seen
+    )
 
 
 def _lines_up(row: Row, table: Table) -> bool:
@@ -698,6 +1026,7 @@ def _object_array(engine: Any, spec: FieldSpec, st: Any) -> Any:
         return _unavailable(spec, st, "several_tables", "ambiguous")
 
     if isinstance(found, Table):
+        _settle_columns(found, st)
         rows = _table_rows(spec, found, st)
         if len(rows) > engine.max_array_items:
             return _unavailable(spec, st, "too_many_rows", INVALID)

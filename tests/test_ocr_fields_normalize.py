@@ -404,3 +404,27 @@ def test_the_derivation_records_what_it_was_computed_from():
 
     assert out.steps == ("derived:age_in_years",)
     assert out.reference_date == date(2026, 11, 19)
+
+
+def test_a_product_of_two_decimals_is_written_with_the_digits_it_needs_and_no_more():
+    # 15.850,00 x 25.658,00: four decimal places of arithmetic, the value of two. Written out with
+    # the extra zeros it is the same number and not the same answer to a caller that compares.
+    out = compute(
+        derive("product", "rate", "total"),
+        spec("decimal"),
+        {"rate": Decimal("15850.00"), "total": Decimal("25658.00")},
+        None,
+    )
+
+    assert format(out.value, "f") == "406679300.00"
+
+
+def test_decimals_that_really_have_more_places_keep_them():
+    out = compute(
+        derive("product", "a", "b"),
+        spec("decimal"),
+        {"a": Decimal("1.25"), "b": Decimal("0.75")},
+        None,
+    )
+
+    assert format(out.value, "f") == "0.9375"

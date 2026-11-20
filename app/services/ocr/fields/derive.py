@@ -9,11 +9,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Context, Decimal
 from typing import Any
 
 from app.services.ocr.fields.normalize import ValueRejected, coerce_number
 from app.services.ocr.fields.schema import Derive, FieldSpec
+
+_PRECISE = Context(prec=80)
 
 
 @dataclass(frozen=True)
@@ -84,4 +86,20 @@ def compute(
         for operand in operands:
             result *= operand
 
-    return Derived(coerce_number(spec, result), (f"derived:{operation}",))
+    return Derived(_tidy(coerce_number(spec, result)), (f"derived:{operation}",))
+
+
+def _tidy(value: Any) -> Any:
+    """A computed decimal without the zeros its arithmetic left on it - never fewer than two places.
+
+    A product of two prices has four places of arithmetic and, as often as not, two places of value.
+    What a document *wrote* keeps every place it wrote (`1.500` is three places of precision); what
+    was *computed* has no written precision, only a scale the operation happened to produce. Nothing
+    is rounded: trailing zeros are the only thing taken away.
+    """
+    if not isinstance(value, Decimal):
+        return value
+
+    reduced = value.normalize(_PRECISE)
+
+    return reduced if reduced.as_tuple().exponent <= -2 else reduced.quantize(Decimal("0.01"))
