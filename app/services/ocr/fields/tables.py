@@ -26,7 +26,7 @@ from typing import Any
 
 from app.services.ocr.fields.document import DocWord, Label, Ref, Row, Segment
 from app.services.ocr.fields.engine import Cand
-from app.services.ocr.fields.lexicon import coverage, phrase_tokens
+from app.services.ocr.fields.lexicon import coverage, covered_by, phrase_tokens
 from app.services.ocr.fields.matcher import ACCEPT, Score, phrases
 from app.services.ocr.fields.results import (
     AMBIGUOUS,
@@ -58,6 +58,11 @@ SAME_COLUMN_OVERLAP = 0.3
 CLASH_OVERLAP = 0.5
 #: Two scores this close are a tie.
 ROUND_TIE = 0.02
+#: A title that is only part of what the field is called - or the field only part of what the title
+#: says - counts, in a row that already has a plain title, down to this score.
+PARTIAL_TITLE = 0.5
+#: Two titles in one header cell are at most this many words apart: a sentence is not a header.
+MAX_WORDS_BETWEEN_TITLES = 1
 #: A segment that covers this much of two titles is two cells, not one.
 FULL_TITLE_COVER = 0.9
 #: `(IDR)`, `(Rp)`, `(%)`, `[kg]`: a unit or a note in brackets, which is not a title of its own.
@@ -256,6 +261,9 @@ def _assign_header(
             for o in best.values():
                 contested |= _span(o)
 
+    if assigned:
+        _assign_partial(fields, words, assigned, used | contested, st)
+
     if len(assigned) >= 2:
         left = [f for f in fields if f.name not in assigned]
         free_words = [i for i in range(n) if i not in used and i not in contested]
@@ -272,13 +280,105 @@ def _assign_header(
     return assigned
 
 
-def _header_of(row: Row, fields: list[FieldSpec], st: Any) -> Table | None:
+def _own_name(spec: FieldSpec) -> str:
+    """The field's own name: `dose` of `vaccine_dose`, which is `dose` of the object `vaccine`."""
+    return (
+        spec.path.rsplit(".", 1)[-1].split("[")[0].replace("_", " ")
+        if "." in spec.path
+        else (spec.name.replace("_", " "))
+    )
+
+
+def _assign_partial(
+    fields: list[FieldSpec],
+    words: list[tuple[Segment, DocWord]],
+    assigned: dict[str, tuple[int, int]],
+    taken: set[int],
+    st: Any,
+) -> None:
+    """Titles that say a little more or a little less than a field's name - `Batch No.` for `batch`,
+    `Date Given` for `date`, `Dose` for `vaccine.dose` - in a row that already has a plain title.
+
+    The title is a whole header cell (a word out of `Tempat Lahir` is not a title of `umur`), it is
+    part of what the field is called or the field's own name is part of it, and it scores at least
+    `PARTIAL_TITLE`. A field takes the title that holds its *own* name over one that only holds its
+    object's (`Dose` over `Vaccine` for `vaccine.dose`), and a title two fields want equally is
+    given to neither. The plain title in the row is what says this is a header at all; a row of
+    nothing but partial titles is left alone.
+    """
+    cells: list[tuple[int, int]] = []
+    start = 0
+    for index in range(1, len(words) + 1):
+        if index == len(words) or words[index][0] is not words[start][0]:
+            cells.append((start, index - 1))
+            start = index
+
+    #: field -> [(covers its own name, score, cell)]
+    wants: dict[str, list[tuple[int, float, tuple[int, int]]]] = {}
+    for spec in fields:
+        if spec.name in assigned:
+            continue
+        own, whole = _own_name(spec), spec.name.replace("_", " ")
+        for first, last in cells:
+            if any(k in taken for k in range(first, last + 1)):
+                continue
+            text = " ".join(w.text for _, w in words[first : last + 1])
+            score = _title_score(spec, text, st)
+            if score < PARTIAL_TITLE:
+                continue
+            holds_own = covered_by(own, text)
+            if holds_own or covered_by(text, whole):
+                wants.setdefault(spec.name, []).append((int(holds_own), score, (first, last)))
+
+    best: dict[str, tuple[int, float, tuple[int, int]]] = {}
+    for name, options in wants.items():
+        ranked = sorted(options, key=lambda o: (-o[0], -o[1]))
+        if len(ranked) > 1 and ranked[0][:2] == ranked[1][:2]:
+            continue  # two cells equally its own: neither
+        best[name] = ranked[0]
+
+    for name, (holds_own, score, cell) in best.items():
+        rivals = [
+            o
+            for other, o in best.items()
+            if other != name and o[2] == cell and o[:2] >= (holds_own, score)
+        ]
+        if not rivals:
+            assigned[name] = cell
+
+
+def _sentence_between_titles(
+    words: list[tuple[Segment, DocWord]], assigned: dict[str, tuple[int, int]]
+) -> bool:
+    """Do two titles in one header cell have a phrase between them? Then it is a sentence that has
+    the words, not a row of titles: `Bulan pertama tanpa cicilan` is not `Bulan` and `Cicilan`."""
+    runs = sorted(assigned.values())
+    for (_, last), (first, _) in zip(runs, runs[1:], strict=False):
+        if words[last][0] is words[first][0] and first - last - 1 > MAX_WORDS_BETWEEN_TITLES:
+            return True
+
+    return False
+
+
+def _header_of(
+    row: Row, fields: list[FieldSpec], st: Any, *, sentences: bool = False
+) -> Table | None:
+    """The row as the header of a table of `fields`, or None.
+
+    With `sentences`, a run of words that only *has* two titles in it - `Bulan pertama tanpa
+    cicilan` - still reads as one: inside a table it is skipped like a repeated header, which is
+    what such a line is worth there. It never starts a table."""
     words = _row_words(row)
     if len(words) < 2 or len(words) > MAX_HEADER_WORDS:
         return None
 
+    if _is_a_total(row) and any(ch.isdigit() for seg in row.segments for ch in seg.text):
+        return None  # `Total Liters 284.79` names two fields in one breath: a sum, not titles
+
     assigned = _assign_header(fields, words, st)
     if len(assigned) < min(2, len(fields)):
+        return None
+    if not sentences and _sentence_between_titles(words, assigned):
         return None
 
     by_first = {
@@ -633,7 +733,7 @@ def _table_rows(spec: FieldSpec, table: Table, st: Any) -> list[_Record]:
                 (
                     (index, repeated)
                     for index, row in enumerate(rows[:CONTINUATION_SEARCH_ROWS])
-                    if (repeated := _header_of(row, fields, st)) is not None
+                    if (repeated := _header_of(row, fields, st, sentences=True)) is not None
                     or _reads_as_the_table(row, table, fields, lines, st)
                 ),
                 None,
@@ -643,7 +743,7 @@ def _table_rows(spec: FieldSpec, table: Table, st: Any) -> list[_Record]:
             start = first[0] + (1 if first[1] is not None else 0)
 
         for row in rows[start:]:
-            if _header_of(row, fields, st) is not None:
+            if _header_of(row, fields, st, sentences=True) is not None:
                 continue
 
             seen = last_center.get(page)
@@ -850,7 +950,9 @@ _TOTAL_FIRST = frozenset({"total", "subtotal", "jumlah", "grand"})
 _TOTAL_TAIL = frozenset(
     {"total", "bayar", "tagihan", "akhir", "harga", "amount", "due", "payment", "biaya", "sewa",
      "nilai", "keseluruhan", "semua", "all", "items", "item", "barang", "gross", "net", "neto",
-     "bruto", "sum", "balance", "saldo", "sub", "idr", "rp", "usd"}
+     "bruto", "sum", "balance", "saldo", "sub", "idr", "rp", "usd", "liter", "liters", "litre",
+     "litres", "qty", "quantity", "kg", "pcs", "unit", "units", "hours", "jam", "days", "hari",
+     "orang", "pax", "km", "meter", "ton"}
 )  # fmt: skip
 
 

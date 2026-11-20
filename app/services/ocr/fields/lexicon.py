@@ -286,6 +286,17 @@ def label_coverage(field_phrase: str, label_text: str) -> float:
     return max(one(alt) for alt in alternatives(label_text))
 
 
+def covered_by(small: str, big: str) -> bool:
+    """Is every word of `small` somewhere in `big` (or a synonym of one)? `Dose` in `vaccine dose`,
+    `batch` in `Batch No.`: one says a part of what the other says."""
+    first, second = phrase_tokens(small), phrase_tokens(big)
+    if not first or not second:
+        return False
+    shared, _ = _pairs(first, second)
+
+    return shared >= sum(t.weight for t in first)
+
+
 def remainder(field_phrase: str, label_text: str) -> str:
     """The words of the field name that the label does not say: `sender` of `sender name` for the
     label `Name`. What is left is what the label's surroundings have to supply."""
