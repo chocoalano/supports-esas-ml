@@ -75,7 +75,9 @@ def test_a_value_is_in_the_data_if_and_only_if_its_field_is_extracted_or_derived
 def test_the_document_exercises_every_way_a_field_can_end():
     out = run()
 
-    assert {r.status for r in out.results.values()} >= {"extracted", "derived", "conflict", "invalid"}
+    statuses = {r.status for r in out.results.values()}
+
+    assert statuses >= {"extracted", "derived", "conflict", "invalid"}
     assert out.results["tidak_ada"].status == "not_found"
     assert out.results["alamat"].status == "not_found"
 
