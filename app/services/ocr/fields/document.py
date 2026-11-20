@@ -56,6 +56,8 @@ MAX_CAPTION_WORDS = 4
 WRAP_PITCHES = 1.8
 WRAP_HEIGHTS = 2.4
 _HAS_LETTER = re.compile(r"[^\W\d_]")
+#: A dash with a space on each side, the first in a run of text: `Telepon - +62 842-2265-8565`.
+_DASH_LABEL = re.compile(r"(?P<left>.+?)\s+[-\u2013\u2014]{1,2}\s+(?P<right>\S.*)", re.S)
 
 
 @dataclass(frozen=True)
@@ -313,6 +315,33 @@ class DocumentModel:
                     found.append(label)
                 elif include_bare and _plausible_label(_clean_label(segment.text)):
                     found.append(Label(_clean_label(segment.text), segment, None, "bare"))
+
+        return found
+
+    def dash_labels(self, names_a_field) -> list[Label]:  # noqa: ANN001
+        """`Rute - Batam - Tanjung Pinang`: a label and its value in one run of text, set apart by a
+        dash that has a space on each side - at the first such dash, and only if what stands before
+        it names a field that was asked for (`names_a_field(text)`).
+
+        A dash does not make a label of anything: `Batam - Tanjung Pinang` is a route, and it stays
+        a value. These labels exist only for a word the schema is looking for, and the value is
+        whatever follows the dash, dashes of its own included."""
+        found: list[Label] = []
+        for line in self.lines:
+            for segment in line.segments:
+                match = _DASH_LABEL.match(segment.text)
+                if match is None:
+                    continue
+                left = _clean_label(match["left"])
+                if (
+                    not _plausible_label(left)
+                    or any(ch.isdigit() for ch in left)
+                    or not names_a_field(left)
+                ):
+                    continue
+                start = segment.start + match.start("right")
+                inline = Ref(segment.page, segment.line, start, segment.end)
+                found.append(Label(left, segment, inline, "colon"))
 
         return found
 

@@ -23,7 +23,7 @@ from typing import Any
 from app.core.errors import InvalidSchemaError
 from app.services.ocr import glyphs as shapes
 from app.services.ocr.fields.document import DocumentModel, Label, Ref
-from app.services.ocr.fields.lexicon import coverage, phrase_tokens, remainder
+from app.services.ocr.fields.lexicon import coverage, phrase_tokens, remainder, similarity
 from app.services.ocr.fields.matcher import (
     ACCEPT,
     QUALIFIED_SCORE,
@@ -221,6 +221,13 @@ class FieldEngine:
         _collect(schema.root, leaves, objects, parents, table_fields)
 
         labels = doc.labels(include_bare=True)
+        # `Rute - Batam - Tanjung Pinang`: a dash makes a label only of a word a field is asked for.
+        labels += doc.dash_labels(
+            lambda text: any(
+                max((similarity(p, text) for p in phrases(leaf)), default=0.0) >= ACCEPT
+                for leaf in leaves
+            )
+        )
         scorer = self._scorer if options.semantic != "off" else None
         matcher = Matcher(
             leaves=leaves,
@@ -307,6 +314,9 @@ class FieldEngine:
 
         if not valid:
             first = reads[0]
+            if first.reason == "placeholder":
+                # The form says "none": nothing to fill in, which is not a mistake to review.
+                return self._fail(spec, st, NOT_FOUND, "placeholder", first.cand, band)
             return self._fail(spec, st, INVALID, first.reason, first.cand, band)
 
         distinct: dict[Any, list[Read]] = {}

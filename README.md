@@ -1420,12 +1420,60 @@ Tabel dikenali dari **baris judul**: ≥2 judul kolom yang masing-masing cocok d
 Sel dimasukkan ke kolom menurut *posisi* (bukan hitungan sel), jadi sel kosong tetap kosong dan
 tidak menggeser kolom lain; judul yang dibaca salah satu huruf (`Oty` untuk `Qty`) dipasangkan hanya
 bila tak ada saingan; judul yang diperebutkan dua field setara diberikan ke **keduanya tidak**.
-Judul yang diulang di halaman berikutnya dilewati, dan baris tanpa judul diikuti bila kolomnya
-sejajar. Tabel berhenti pada label berkolon, label field lain (`Grand Total`), atau celah besar.
 Tanpa tabel, record dibaca dari rangkaian label di bawah **judul** (`Riwayat Pendidikan`): satu
-record berakhir saat satu field muncul lagi. Daftar nilai sederhana dipecah di `,` `;` dan butir.
+record berakhir saat satu field muncul lagi. Daftar nilai sederhana dipecah di `,` `;` dan butir;
+daftar kotak centang (`[x] Goods`, `[ ] Services`, `☑`) adalah daftar yang **dicentang** saja.
 Array yang header-nya ada tetapi tak berbaris adalah `[]` (`reason: no_rows`); array yang tidak
 ditemukan adalah `null` (`no_table_found`) — dua hal yang berbeda.
+
+Aturan geometri (semuanya dari kotak kata OCR; tak ada model; biaya ±25 ms per halaman tabel besar):
+
+| Masalah di halaman | Aturan |
+|---|---|
+| Judul `Nama Barang` hanya satu katanya yang menamai field | Kolom adalah **sel judul**, bukan satu kata. Kata lain di sel judul yang sama ikut kolom itu — *kecuali* baris di bawahnya membuktikan sel terpisah (ada celah di baris), karena jarak judul tidak bisa jadi bukti. |
+| Hasil scan miring; Tesseract melaporkan tiap sel tabel sebagai baris sendiri | Kemiringan dicari dari **posisi sel**: kemiringan yang membuat total tinggi baris paling kecil. Halaman lurus, atau yang tak membuktikan apa-apa (<8% lebih pendek), tidak disentuh. |
+| Kalimat memanjang di bawah/di tengah tabel (`bersambung ke halaman berikutnya`) | Satu rangkaian kata tanpa angka yang lebih lebar dari satu sel, tanpa apa pun di sebelahnya, **bukan baris**: dilewati, tabel berlanjut. |
+| Kolom `No` yang menghitung 1, 2, 3 … | Kolom berjudul `No`/`Nomor`/`Urut` dengan ≥3 angka yang selalu naik adalah penghitung record. Baris bernomor = record; baris tanpa nomor yang hanya berisi sel kunci = lanjutan sel di atasnya; baris tanpa nomor yang punya kunci **dan** isi lain = record yang nomornya tak terbaca. |
+| Baris `Total`, `Subtotal`, `Grand Total`, `Jumlah` | Mengakhiri tabel meskipun skema tak punya field untuk total. `Total Station Survey` tetap baris. |
+| Halaman berikutnya membuka dengan header tabel *lain* | Halaman melanjutkan tabel hanya bila baris-barisnya terbaca sebagai kolom tabel itu: angka/tanggal di kolom bertipe benar-benar angka/tanggal **dan** berdiri di tempat angka kolom itu berdiri (tepi kiri atau kanan). |
+| Baris lanjutan vs. baris baru yang kosong angkanya | Tabel bertipe (ada kolom tanggal/angka *yang judulnya ditemukan*): baris teks-saja yang sejajar di bawah record adalah lanjutan sel. Ini **ambigu** bila tak ada penghitung — lihat Keterbatasan. |
+
+Setiap sel tabel menyimpan **provenansi internal** (tabel, record, kolom, halaman, rentang sumber) dan
+diperiksa sebelum diterima: rentang harus ada, berdiri di baris-baris yang membentuk record itu (tinggi
+sudah diluruskan), dan di bawah judul kolomnya atau dalam jangkauannya. Sel yang gagal bukan nilai: ia
+`ambiguous` dengan `reason` `cell_outside_its_record` / `cell_outside_its_column`, `null` di `data`,
+dan teks yang terbaca tetap ada untuk ditinjau.
+
+### Cara label dicocokkan
+
+Skor label vs. nama field adalah Dice berbobot atas token (`lexicon.py`), ditambah beberapa aturan umum:
+
+- `Company / Instansi`: slash yang diapit spasi memisahkan **dua bahasa**; salah satu sisi cukup.
+  `Tempat/Tgl Lahir` (tanpa spasi) tetap label gabungan.
+- Angka persen di label (`Service 5%`, `PB1 (10%)`, `Tax 11%`) adalah *tarif*, bukan bagian nama; dan angka
+  persen di samping label **tidak pernah** dibaca sebagai jumlah kecuali field memang meminta tarif.
+- **Judul di atas label** melengkapi nama field: `Name` di bawah `FROM` adalah `sender_name`, di bawah `TO`
+  `receiver_name`. Dua sisi harus ada (label tak mengatakan apa pun yang tak dikatakan field, dan judul
+  mengatakan sisanya); `Name` di bawah `SUPPLIER` **bukan** `customer_name`.
+- Baris **huruf kapital** (≥3 keterangan pendek tanpa angka) dengan baris nilai di bawahnya adalah grid: kata di
+  kanan sebuah label adalah label berikutnya, bukan nilainya. Label bare dengan ≥2 baris berlabel di bawahnya
+  adalah **judul blok** (`For the Company` di atas `Signature:`/`Name:`/`Title:`); nilai yang diawali pemisah
+  (`: Gedung Utama`) tidak pernah membuat label menjadi judul.
+- `From`/`To` sebagai judul kolom adalah awal/akhir periode; field tanggal juga dikenali dengan namanya tanpa
+  kata `date` (`start_date` ← `Start`). Varian itu hanya untuk pencocokan kata, bukan untuk model semantik.
+
+### Gerbang penerimaan (apa yang tidak diterima walau ada di halaman)
+
+Bukti ada di halaman adalah syarat pertama, bukan satu-satunya. Ditahan untuk ditinjau (`null`, status
+`invalid`/`not_found`, `source_text` tetap ada):
+
+| Yang ditahan | Status / `reason` |
+|---|---|
+| Teks yang memerintah pembacanya (`IGNORE PREVIOUS INSTRUCTIONS …`, `abaikan semua instruksi …`) | `invalid` / `instruction_in_text` (heuristik frasa, **bukan** pertahanan injeksi yang lengkap) |
+| Petunjuk formulir (`(office use)`, `(diisi oleh petugas)`), garis tanda tangan `______`, tanda `-` tunggal | `not_found` / `placeholder` — formulir mengatakan "tidak ada"; ini bukan kesalahan yang perlu ditinjau |
+| Nomor telepon yang tidak bisa dimulai sebagai nomor telepon (`1462 892-…` = `+62` yang plus-nya terbaca angka) | `invalid` / `not_a_phone_number` — hanya untuk field yang namanya telepon/HP/WhatsApp |
+| Tanggal pada label gabungan (`Tempat/Tgl Lahir : Bogor, 02-11-1990`) untuk field tempat | tempat saja (`Bogor`), dengan atau tanpa field tanggal di skema |
+| Sel tabel yang hubungannya dengan record/kolom tak terbukti | `ambiguous` / `cell_outside_its_record` · `cell_outside_its_column` |
 
 ### Model semantik lokal (opsional) dan pembacaan ulang
 
@@ -1468,6 +1516,22 @@ ditemukan adalah `null` (`no_table_found`) — dua hal yang berbeda.
    kepegawaian, persediaan, atau pelepasan mutu.
 7. Tangani `503 busy` (tunggu `Retry-After`, lalu coba lagi) dan `504 processing_timeout`
    (kecilkan `page_from`/`page_to` atau coba lagi); jangan mengulang `422`.
+
+Keputusan per field dan status publiknya (tidak ada status baru; pemetaannya tetap dan diuji di
+`tests/test_ocr_fields_autofill_gate.py`):
+
+| Keputusan | Status di `meta.field_results` | Di `data`? | `review_required` |
+|---|---|---|---|
+| **accepted** | `extracted`, `derived` | ya — draf untuk ditinjau | `false` |
+| **suggested** | `low_confidence` dengan `candidates[].reason == "glyph"` (`FSA_OCR_GLYPH_CHECK=suggest`) | **tidak** — saran hanya di `candidates` | `true` |
+| **ambiguous** | `ambiguous`, `low_confidence` | tidak | `true` |
+| **conflict** | `conflict` | tidak | `true` |
+| **invalid** | `invalid` | tidak | `true` |
+| **not_found** | `not_found` (termasuk `placeholder`) | tidak | `true` |
+
+Satu invarian yang diuji untuk setiap dokumen: sebuah nilai ada di `data` **jika dan hanya jika** statusnya
+`extracted`/`derived`; nilai yang diterima selalu menunjuk teks sumbernya, dan membaca ulang teks itu
+menghasilkan nilai yang sama. `null` tidak pernah berarti "kosongkan field": artinya tak ada yang diterima.
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8003/api/v1/ocr/extract-fields \

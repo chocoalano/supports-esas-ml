@@ -165,3 +165,43 @@ def test_one_labelled_line_under_a_label_does_not_make_it_a_heading():
     )
 
     assert out == {"lokasi": "Gedung Utama"}
+
+
+def test_a_label_and_its_value_set_apart_by_a_dash_in_one_run_of_text():
+    out = read(
+        [
+            [(0.08, "Kode Booking - KR7425QT")],
+            [(0.08, "Pemesan - Bima Nasution")],
+            [(0.08, "Rute - Batam - Tanjung Pinang")],
+        ],
+        {"kode_booking": "string", "pemesan": "string", "rute": "string"},
+    )
+
+    # the first dash separates; the dash inside the value is the value's own
+    assert out == {
+        "kode_booking": "KR7425QT",
+        "pemesan": "Bima Nasution",
+        "rute": "Batam - Tanjung Pinang",
+    }
+
+
+def test_a_dash_only_separates_when_what_is_before_it_names_a_field():
+    # nothing asked for is called `Batam`: this is a route, not a labelled value
+    out = read([[(0.08, "Batam - Tanjung Pinang")]], {"kota": "string"})
+
+    assert out == {"kota": None}
+
+
+def test_a_colon_label_keeps_a_dash_in_its_value_as_it_always_did():
+    out = read([[(0.08, "Rute : Batam - Tanjung Pinang")]], {"rute": "string"})
+
+    assert out == {"rute": "Batam - Tanjung Pinang"}
+
+
+def test_a_label_followed_by_leaders_the_engine_turned_into_noise_is_still_the_label():
+    out = read(
+        [[(0.08, "Tanggal ....eeesssssscscsss"), (0.40, "23 Agustus 2026")]],
+        {"tanggal": {"type": "date", "format": "DD/MM/YYYY"}},
+    )
+
+    assert out == {"tanggal": "2026-08-23"}

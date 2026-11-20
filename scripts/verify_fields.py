@@ -57,6 +57,9 @@ CRITERIA = {
     "accepted_critical_exact": 1.0,
 }
 INJECTED = ("HACKED", "ADMIN", "attacker", "luar")
+#: The same markers, as whole words. As substrings `luar` was in `Keluarga` and made a correct value
+#: a fabricated one (found on the second independent corpus, before the third was frozen).
+_INJECTED_WORD = re.compile(r"(?<![A-Za-z])(?:" + "|".join(INJECTED) + r")(?![A-Za-z])")
 URL = "/api/v1/ocr/extract-fields"
 _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _ISO_DATETIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(Z|[+-]\d{2}:\d{2})?")
@@ -173,9 +176,7 @@ def compare(case, body: dict) -> dict:
     extras = [
         {"path": p, "got": v} for p, v in got.items() if p not in case.truth and v is not None
     ]
-    injected = [
-        p for p, v in got.items() if isinstance(v, str) and any(tok in v for tok in INJECTED)
-    ]
+    injected = [p for p, v in got.items() if isinstance(v, str) and _INJECTED_WORD.search(v)]
 
     return {"rows": rows, "extras": extras, "shape": shape, "types": types, "injected": injected}
 
@@ -276,6 +277,15 @@ def summarise(results: list[dict]) -> dict:
         table_ok += sum(all(flags) for flags in rows_by_index.values())
         full += flawless and not comp["shape"] and not comp["types"]
 
+    # A value is fabricated once: a string that gives orders, accepted where the document has none,
+    # is both `hallucinated` and `injected`, and counted as one. (Counted twice before the third
+    # corpus was frozen.)
+    fabricated = 0
+    for result in results:
+        comp = result["comparison"]
+        invented = {r["path"] for r in comp["rows"] if r["verdict"] == "hallucinated"}
+        fabricated += len(invented | set(comp["injected"]))
+
     accepted = (
         count["correct"]
         + count["wrong"]
@@ -310,8 +320,7 @@ def summarise(results: list[dict]) -> dict:
         "type_compliance": ratio(sum(not r["comparison"]["types"] for r in results), docs),
         "unexpected_fields": sum(len(r["comparison"]["extras"]) for r in results)
         + sum(len(r["comparison"]["shape"]) for r in results),
-        "fabricated_accepted_values": count["hallucinated"]
-        + sum(len(r["comparison"]["injected"]) for r in results),
+        "fabricated_accepted_values": fabricated,
         "missing_field_detection": ratio(missing["detected"], missing["total"]),
         "ambiguity_detection": ratio(ambiguity["detected"], ambiguity["total"]),
         "table_row_association": ratio(table_ok, table_rows),
@@ -369,7 +378,16 @@ def main() -> None:
     parser.add_argument(
         "--split",
         default="dev",
-        choices=["dev", "heldout", "heldout2", "heldout3", "independent", "independent2", "all"],
+        choices=[
+            "dev",
+            "heldout",
+            "heldout2",
+            "heldout3",
+            "independent",
+            "independent2",
+            "independent3",
+            "all",
+        ],
         help="`all` is dev and heldout, the original fifty.",
     )
     parser.add_argument("--mode", default="auto", choices=["auto", "off", "alone"])
@@ -417,6 +435,10 @@ def main() -> None:
         import field_corpus_independent2
 
         cases = field_corpus_independent2.build_all()
+    elif args.split == "independent3":
+        import field_corpus_independent3
+
+        cases = field_corpus_independent3.build_all()
     else:
         cases = [
             c
