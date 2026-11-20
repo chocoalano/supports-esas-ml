@@ -5,7 +5,8 @@ video rekaman, plus **liveness challenge** untuk memastikan yang direkam adalah 
 di depan kamera. Stateless sepenuhnya: tidak ada database, tidak ada penyimpanan file, tidak
 ada antrean. Satu request masuk → skor keluar, semua file sementara dihapus.
 
-- Deteksi + embedding wajah: **InsightFace ArcFace (`buffalo_l`)** via ONNX Runtime.
+- Deteksi + embedding wajah: **OpenCV YuNet + SFace** (128-d, cosine) dari dua berkas ONNX lokal;
+  `buffalo_l` hanya provider lama — lihat "Face engine".
 - Video di-sample beberapa frame, tiap wajah dibandingkan ke seluruh foto referensi.
 - Liveness: server memberi aksi acak (menoleh, mendongak, buka mulut, berkedip) yang
   ditandatangani HMAC, lalu memeriksa aksi itu benar dilakukan **dan berurutan**.
@@ -66,7 +67,7 @@ Semua angka di atas bisa diubah lewat `.env` (lihat `.env.example`).
 
 ## Instalasi
 
-Butuh **Python 3.10, 3.11, atau 3.12** — batasan wheel `onnxruntime` + `insightface`,
+Butuh **Python 3.10, 3.11, atau 3.12** — batasan wheel `onnxruntime` (OCR) dan, bila dipakai, `insightface`,
 dan 3.13+ belum termasuk. Versi mana pun dari ketiganya boleh; tidak ada yang wajib 3.11.
 
 ```bash
@@ -95,7 +96,7 @@ Tanpa `make` (isinya persis sama):
 PY=$(command -v python3.12 || command -v python3.11 || command -v python3.10)
 "$PY" -m venv .venv
 source .venv/bin/activate
-pip install --upgrade pip "cython<3.1" "numpy<2.3"   # insightface dibuild dari sdist
+pip install --upgrade pip "cython<3.1" "numpy<2.3"   # hanya provider lama: insightface dibuild dari sdist
 pip install -r requirements-dev.txt
 
 uvicorn app.main:app --reload --port 8001
@@ -124,10 +125,11 @@ bisa menghindarinya, dan membangun ulang venv tidak mengubah apa pun karena sumb
 di template Python itu sendiri. `make install` merapikannya sendiri lewat target
 `normalise-prompt`, yang tidak melakukan apa-apa pada venv yang templatenya sudah benar.
 
-Saat pertama kali dipakai, InsightFace mengunduh model pack `buffalo_l` ke
-`~/.insightface` — ±325 MB setelah diekstrak. Set `FSA_MODEL_ROOT` untuk memindahkannya. Dengan
-`FSA_WARM_UP_ON_STARTUP=true` (default) model dimuat saat startup, jadi request pertama
-tidak kena cold start ±10–30 detik.
+Model Face (YuNet + SFace, ±39 MB) **tidak diunduh oleh request**: sediakan sekali dengan
+`scripts/provision_face_models.py --dir <dir>` lalu isi `FSA_FACE_MODEL_DIR` (dan keputusan lisensi
+di `FSA_FACE_MODEL_LICENSE_ACK`) — lihat "Face engine". Dengan `FSA_WARM_UP_ON_STARTUP=true`
+(default) model dimuat saat startup. Provider lama `buffalo_l` (InsightFace, ±325 MB di
+`~/.insightface`) hanya bila `FSA_FACE_PROVIDER=insightface` dan `requirements-legacy-insightface.txt`.
 
 Buka:
 
@@ -282,7 +284,7 @@ Respons (dipangkas):
   },
   "liveness": null,
   "warnings": [],
-  "model": "buffalo_l",
+  "model": "yunet-2023mar+sface-2021dec",
   "processing_ms": 1874
 }
 ```
@@ -412,7 +414,7 @@ curl -s http://127.0.0.1:8001/api/v1/health | jq
 ```
 
 ```json
-{ "status": "ok", "version": "0.1.0", "model": "buffalo_l", "model_loaded": true }
+{ "status": "ok", "version": "0.1.0", "model": "yunet-2023mar+sface-2021dec", "model_loaded": true }
 ```
 
 `model_loaded: false` berarti worker masih memuat model atau gagal memuatnya — bedanya ada
@@ -451,24 +453,28 @@ Semua env var berprefix `FSA_`, daftar lengkap ada di `.env.example`. Yang palin
 |---|---|---|
 | `FSA_API_KEYS` | — | **Wajib di produksi.** Kosong berarti servis menolak semua permintaan dengan 503 |
 | `FSA_RATE_LIMIT_PER_MINUTE` | `60` | Permintaan per kunci per menit, dihitung per proses; `0` mematikannya |
-| `FSA_MATCH_THRESHOLD` | `0.38` | Ambang keputusan match |
+| `FSA_FACE_PROVIDER` | `opencv_sface` | `opencv_sface` (YuNet + SFace) atau `insightface` (lama). Tanpa fallback otomatis |
+| `FSA_FACE_MODEL_DIR` / `FSA_FACE_MODEL_LICENSE_ACK` | kosong | Direktori model (dipin SHA-256) dan gerbang lisensi: kosong = 503 `model_license_unverified` |
+| `FSA_MATCH_THRESHOLD` | provider: `0.35` (SFace) / `0.38` (lama) | Ambang keputusan match; bawaan SFace hasil kalibrasi LFW, nilai eksplisit mengalahkannya |
+| `FSA_MIN_MATCH_THRESHOLD` | provider: `0.285` / kosong | Batas bawah ambang yang boleh diminta per-request |
 | `FSA_MIN_MATCH_RATIO` | `0.6` | Porsi frame yang harus cocok |
 | `FSA_MAX_SAMPLED_FRAMES` | `24` | Frame yang dianalisis — naikkan untuk akurasi, turunkan untuk kecepatan |
 | `FSA_BEST_FRAME_MAX_SIDE` | `640` | Sisi terpanjang frame yang dikembalikan lewat `include_best_frame` |
-| `FSA_MODEL_PACK` | `buffalo_l` | Ganti `buffalo_s` untuk CPU lemah (lebih cepat, sedikit kurang akurat) |
-| `FSA_CTX_ID` | `-1` | `-1` CPU, `0` GPU pertama (butuh `onnxruntime-gpu`) |
+| `FSA_FACE_ENGINE_THREADS` | `0` | Thread OpenCV untuk Face (`0` = bawaan pustaka; isi `1` di 1 vCPU) |
+| `FSA_MODEL_PACK`, `FSA_CTX_ID` | `buffalo_l`, `-1` | **Hanya provider `insightface`** |
 | `FSA_MAX_CONCURRENT_INFERENCES` | `2` | Batas request berat yang jalan bersamaan |
 | `FSA_INFERENCE_QUEUE_TIMEOUT_SECONDS` | `20` | Lama maksimum menunggu slot di atas; lewat itu `503 busy`. Jaga di bawah timeout pemanggil (Laravel 45 detik). `0` = tanpa batas |
 | `FSA_IMAGE_MAX_PIXELS` | `100000000` | Foto yang header-nya menyatakan lebih dari ini ditolak `413` sebelum didecode. `0` mematikan |
 | `FSA_CHALLENGE_SECRET` | — | **Wajib diisi di produksi**, sama di semua worker |
 | `FSA_CHALLENGE_TTL_SECONDS` | `120` | Umur token; makin pendek makin sempit peluang replay |
-| `FSA_CHALLENGE_ACTIONS` | 5 aksi | Kolam aksi yang diundi |
+| `FSA_CHALLENGE_ACTIONS` | 4 gerakan kepala (SFace) / 5 aksi (lama) | Kolam aksi yang diundi |
 | `FSA_LIVENESS_MAX_SAMPLED_FRAMES` | `60` | Frame untuk liveness; `blink` butuh angka tinggi |
 | `FSA_LIVENESS_YAW_DELTA` | `0.30` | Seberapa jauh kepala harus menoleh |
 
 ### Menyetel threshold
 
-`0.38` adalah titik aman umum untuk ArcFace `buffalo_l`, tapi ambang yang benar bergantung
+Bawaan SFace (`0.35`, band `0.02`, lantai `0.285`) hasil kalibrasi LFW — lihat "Face engine" untuk
+cara dan batasnya; `0.38` milik skala `buffalo_l`. Ambang yang benar bergantung
 pada populasi dan kualitas kamera kamu. Cara menyetelnya: kumpulkan pasangan yang kamu tahu
 jawabannya, panggil endpoint, catat `score`, lalu pilih ambang sesuai toleransi
 false-accept vs false-reject. Endpoint ini mengembalikan skor mentah justru supaya kalibrasi
@@ -531,6 +537,161 @@ if ($result['passed']) {
     // wajah cocok dan aksi liveness terpenuhi
 }
 ```
+
+---
+
+## Face engine: YuNet + SFace (OpenCV), pengganti `buffalo_l`
+
+Mesin Face bawaan sekarang **OpenCV YuNet (deteksi + 5 titik wajah) + SFace (embedding 128-d)**,
+dijalankan lewat `cv2.FaceDetectorYN` / `cv2.FaceRecognizerSF` dari dua berkas ONNX lokal.
+InsightFace `buffalo_l` tetap ada **hanya** sebagai provider lama (`FSA_FACE_PROVIDER=insightface`,
+`pip install -r requirements-legacy-insightface.txt`); tidak ada fallback otomatis dari yang satu
+ke yang lain, dan embedding keduanya **tidak boleh dibandingkan** (dimensi dan skala skor berbeda).
+
+Kontrak API tidak berubah: OpenAPI role `face`, `speech`, dan `ocr` identik byte-per-byte dengan
+commit sebelum perubahan. Yang berubah hanya isi field `model` pada respons
+(`yunet-2023mar+sface-2021dec`), angka bawaan keputusan, dan pool aksi liveness.
+
+### Status lisensi komersial: **TIDAK TERVERIFIKASI** (`FACE_COMMERCIAL_LICENSE_VERIFIED` = FAIL)
+
+| Berkas | Sumber | Lisensi yang tertulis | Yang tidak dapat dipastikan |
+|---|---|---|---|
+| `face_detection_yunet_2023mar.onnx` | OpenCV Zoo, revisi `48b10fa5…` | kode BSD-3-Clause, direktori zoo MIT | dilatih pada WIDER FACE, yang halaman datasetnya menyatakan CC BY-NC-ND |
+| `face_recognition_sface_2021dec.onnx` | OpenCV Zoo, revisi `48b10fa5…` | direktori zoo Apache-2.0 | repositori asal (`zhongyy/SFace`) **tidak punya berkas lisensi**; makalahnya melatih pada CASIA-WebFace, VGGFace2, dan MS-Celeb-1M; **tidak ada sumber yang menyebut dataset mana yang menghasilkan berkas ini** (pertanyaan terbuka di `opencv/opencv_zoo#313` dan `#318`, belum dijawab) |
+
+Lisensi kode bukan lisensi bobot. Karena itu pasangan ini **tidak dimuat** sampai operator mengisi
+`FSA_FACE_MODEL_LICENSE_ACK` dengan kalimat tetap dari `app/services/face_models.py`
+(`LICENSE_ACK`). Kosong → `503 engine_unavailable`, `details.reason = model_license_unverified`.
+Mengisinya **mencatat keputusan menerima risiko; itu bukan lisensi.** Jangan diisi di deployment
+komersial sebelum ada pernyataan dari pemilik bobot atau tinjauan hukum. Blocker persisnya:
+*tidak ada pernyataan primer yang menutup hak pakai komersial untuk berkas model persis ini.*
+`buffalo_l` punya blocker yang sama (bobot non-komersial), jadi penggantian ini memindahkan
+masalah dari "dilarang dengan jelas" ke "tidak dapat dipastikan", bukan menghapusnya.
+
+### Menyediakan model (sekali, dengan jaringan) dan menjalankan (tanpa jaringan)
+
+```bash
+.venv/bin/python scripts/provision_face_models.py --dir /opt/face-api/models/face --check-load
+# .env
+FSA_FACE_PROVIDER=opencv_sface
+FSA_FACE_MODEL_DIR=/opt/face-api/models/face
+FSA_FACE_MODEL_LICENSE_ACK=<kalimat tetap; lihat peringatan di atas>
+FSA_FACE_ENGINE_THREADS=1      # server 1 vCPU
+```
+
+Skrip itu satu-satunya kode yang menjangkau jaringan: ia mengunduh dari revisi OpenCV Zoo yang
+dipin (commit, bukan cabang), memeriksa SHA-256 dan ukuran, menulis atomik, lalu mencatat
+`model_manifest.json`. Saat berjalan, kedua berkas dicocokkan lagi dengan pin **sebelum** OpenCV
+membukanya; direktori kosong, terpotong, atau tertukar → 503 dengan alasan
+(`detector_file_missing`, `recognizer_hash_mismatch`, …). Request tidak pernah mengunduh apa pun.
+
+| Berkas | SHA-256 | Ukuran |
+|---|---|---|
+| `face_detection_yunet_2023mar.onnx` | `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4` | 232.589 B |
+| `face_recognition_sface_2021dec.onnx` | `0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79` | 38.696.353 B |
+
+Bukti offline (`scripts/verify_face_offline.py`, macOS `sandbox-exec` yang menolak semua koneksi
+keluar selain localhost, dengan audit hook): kontrol negatif terbukti (tanpa sandbox 5/5 tujuan
+terjangkau, dengan sandbox 5/5 diblokir); 8 skenario lulus di dalam sandbox (model termuat dari
+berkas lokal, pemilik cocok, orang lain tidak, klip diverifikasi, challenge terbit, dan tiga cara
+"tidak punya model" ditolak dengan alasan); **0 percobaan jaringan eksternal tercatat**. Kode native
+(OpenCV DNN) ditolak sandbox tetapi tidak tercatat oleh hook Python. Linux (`unshare -rn`) belum dijalankan.
+
+### Kalibrasi pada LFW — dan apa yang tidak dibuktikannya
+
+`scripts/evaluate_face_lfw.py`; aturan dibekukan di docstring sebelum jalan pertama (hash skrip
+yang menjalankannya tercatat di hasilnya: `e7b3a95e…`), dan **jalan pertama adalah yang resmi**.
+Data: LFW (13.233 foto, 5.749 orang; arsip dicocokkan dengan checksum yang dipin scikit-learn),
+tidak ada data produksi.
+
+| Ukuran | Hasil |
+|---|---|
+| Wajah ditemukan | 13.232 dari 13.233 foto |
+| Protokol pair resmi (10 fold) | akurasi **99,33% ± 0,14%**, EER 0,82% pada 0,300 |
+| FAR per foto, semua pasangan lintas-identitas (87,3 juta) | 0,108% @0,363 · 0,058% @0,38 · 0,0276% @0,40 · 0,0044% @0,45 |
+| Tingkat sistem (5 referensi, mean top-3, ≥3 referensi setuju, band simetris) | aturan pilih pada split `dev` (145 identitas): level terima A = 0,37, band 0,02 (minimum), `match_threshold` 0,35, lantai 0,285 |
+| **Held-out `test` (166 identitas, 249.000 percobaan impostor)** | **false accept 0,0317%** (79; batas atas 95% 0,038%), genuine diterima 99,41%, `inconclusive` 0,45%, ditolak 0,14% |
+| Lantai 0,285 pada `test` | false accept 0,47% (target ≤1%) |
+| Angka lama (0,38 / 0,03) pada SFace, `test` | false accept 0,0072%, genuine diterima 99,00% — **lebih ketat**; operator boleh memilihnya lewat env |
+
+Degradasi pada fold 0 (600 pair, satu referensi): blur, JPEG kualitas 15, dan penggelapan menurunkan
+rerata skor genuine dari 0,659 ke 0,60–0,64 dengan 97–98% genuine tetap di atas level terima dan
+**0 dari 300 impostor** di atas level terima pada semua kondisi. Gambar yang diperkecil ke 0,4×
+hanya terdeteksi wajahnya pada 31,3% — itu batas deteksi (`FSA_MIN_FACE_PIXELS`), berakhir
+`no_face_detected`, tidak pernah lolos diam-diam.
+
+Perbandingan dengan `buffalo_l` pada 600 pair yang sama (fold 0): `buffalo_l` **lebih akurat**
+(d′ 8,25 vs 5,61; akurasi terbaik 99,83% vs 99,50%). SFace dipilih karena lebih kecil dan lisensinya
+lebih terang untuk diperiksa, bukan karena lebih akurat. LFW bisa tumpang-tindih dengan data latih
+`buffalo_l`; 600 pair hanya angka kasar.
+
+**Batas yang jujur.** LFW adalah foto pers tokoh publik, bukan karyawan: usia, kamera, pencahayaan,
+dan komposisi demografi berbeda, dan sisi genuine-nya optimistis (foto referensi dan probe dari
+sumber yang mirip). Tidak ada data video, jadi **aturan klip** (`min_match_ratio`, top-K frame,
+`frame_match_threshold` pada klip) dan semua ukuran liveness **tidak dikalibrasi**. Interval
+kepercayaan menganggap percobaan independen padahal berbagi himpunan referensi, jadi optimistis.
+Ini kalibrasi pengembangan (`FACE_THRESHOLD_CALIBRATED` = NOT_VERIFIED untuk produksi): ulangi pada
+tangkapan deployment sendiri sebelum dipercaya. Lantai `FSA_MIN_MATCH_THRESHOLD` menjaga agar
+`match_threshold` per-request tidak bisa lebih longgar dari 0,285; respons melaporkan ambang yang
+dipakai.
+
+### Liveness: apa yang berubah (penurunan kekuatan, dicatat)
+
+YuNet hanya memberi **5 titik**, bukan 68. Aksi yang dihitung dari titik mata dan mulut
+(`blink`, `open_mouth`) tidak dapat diukur — `landmarks_unavailable` — jadi provider ini menolak
+pool yang memuatnya saat boot (bukan memendekkannya diam-diam) dan pool bawaan menjadi
+`turn_left, turn_right, look_up, look_down`. Ruang tantangan menyusut dari tiga sumbu ke dua
+(pasangan aksi berbeda sumbu: 16 → 8). Gerakan kepala dari 5 titik diuji: terdeteksi berurutan;
+klip wajah diam (foto diangkat) ditolak dengan peringatan "seperti foto"; titik 0 selalu mata kiri
+gambar, cermin membalik tanda yaw dan menjaga pitch (foto nyata). **Tidak ada rekaman gerakan
+kepala nyata di repositori**, jadi akurasi liveness dan anti-spoofing (`FACE_ANTI_SPOOFING_VERIFIED`)
+**tidak terverifikasi**. YuNet bukan detektor liveness. Aturan lama tetap: `/face/verify-image`
+tidak melaporkan liveness; bukan pertahanan terhadap deepfake real-time.
+
+### Embedding, migrasi, dan serah terima ke aplikasi pemanggil
+
+Service ini **tidak menyimpan embedding** (stateless): aplikasi pemanggil menyimpan foto referensi
+dan mengirimnya lagi tiap request; embedding dihitung ulang dengan mesin yang sedang aktif. Maka
+tidak ada data embedding lama yang bisa dibandingkan keliru di sisi service, dan tidak ada migrasi
+data yang destruktif. Yang perlu ditinjau pemanggil (belum diverifikasi terhadap kode `tenancy-app`,
+yang sengaja tidak disentuh):
+
+1. Kolom/field `model` yang dicatat per verifikasi berganti nilai; skor lama dan baru tidak sebanding.
+2. Foto referensi yang tidak terdeteksi YuNet akan menjawab `reference_faces_unusable` (kode terpisah
+   dari `no_face_detected`): karyawan itu perlu mengambil ulang foto — tidak ada re-enrollment massal.
+3. `match_threshold` per-workspace yang disetel untuk skala `buffalo_l` (mis. 0,38) tetap dihormati
+   (lebih ketat dari bawaan 0,35) tetapi harus ditinjau; nilai di bawah 0,285 dinaikkan ke lantai.
+4. Challenge tak lagi memuat `open_mouth`; instruksi datang dari server sehingga klien tak perlu ubah.
+5. Jangan menjalankan dua versi mesin pada satu deployment sambil membandingkan skor lintas-mesin.
+
+### Sumber daya (macOS, host tenang; bukan Linux 1 vCPU/1 GB)
+
+`scripts/profile_face.py`, satu engine per proses, seluruh pohon proses, 1 slot, `FSA_FACE_ENGINE_THREADS=1`:
+
+| | YuNet + SFace | `buffalo_l` |
+|---|---|---|
+| Memori idle sesudah warm-up | **157 MiB** | 648 MiB |
+| Puncak seluruh profil | **180 MiB** | 681 MiB |
+| Pertumbuhan, 60 request berurutan | +0,3 MiB | +0,9 MiB |
+| `verify-image` (5 referensi + 1 capture) | p50 139 ms, p95 203 ms, 0,145 CPU-detik | tidak sebanding\* |
+| `verify` klip 36 frame | p50 0,67 dtk, 0,65 CPU-detik | tidak sebanding\* |
+| Burst 12 request, 1 slot, antrean 0,5 dtk | 4×200 + 8×`503 busy`, semua dengan `Retry-After` | 1×200 + 11×503, semua dengan `Retry-After` |
+
+\* Profil `buffalo_l` bertabrakan dengan lonjakan beban host dari proses lain (load 1,6 → 18), jadi
+latensi dan CPU-detiknya tidak dipakai sebagai pembanding; hanya memori yang stabil. `buffalo_l`
+tidak punya setelan thread, jadi diukur dengan bawaan pustaka. Target ≤512 MiB untuk pohon proses
+Face: **tercapai pada macOS (180 MiB)**; `FACE_LOW_RESOURCE_VERIFIED` tetap NOT_VERIFIED karena
+Linux 1 vCPU/1 GB tidak dijalankan.
+
+### Rencana deprecasi `buffalo_l`
+
+1. (perubahan ini) default pindah ke `opencv_sface`; provider lama hanya lewat
+   `requirements-legacy-insightface.txt` dan `FSA_FACE_PROVIDER=insightface` eksplisit.
+2. Jalankan paralel di staging dengan tangkapan nyata deployment dan kalibrasi ulang ambang.
+3. Setelah itu, dengan otorisasi (berkas `face_engine.py` terlindungi), hapus `InsightFaceEngine`,
+   `requirements-legacy-insightface.txt`, dan bagian provider lama di `.env.example`.
+Sampai langkah 3, pesan galat `InsightFaceEngine` yang menyuruh `pip install -r requirements.txt`
+sudah tidak tepat (harus `requirements-legacy-insightface.txt`); berkasnya tidak diubah.
 
 ---
 
@@ -2007,7 +2168,8 @@ dibaca); tidak terulang pada 4 putaran valid, 150 permintaan berurutan, dan tes 
 
 | Model | Termuat | Puncak | Muat | Beban |
 |---|---|---|---|---|
-| Face `buffalo_l` (bobot 325 MiB) | **±834 MiB** | 852 MiB | 7 dtk | deteksi 0,38 dtk (0,98 dtk CPU) per gambar 640×480 |
+| Face `buffalo_l` (bobot 325 MiB; provider lama) | **±834 MiB** | 852 MiB | 7 dtk | deteksi 0,38 dtk (0,98 dtk CPU) per gambar 640×480 |
+| Face YuNet + SFace (bawaan sekarang; 1 thread, 1 slot) | **±157–180 MiB** | 180 MiB | 0,8 dtk | `verify-image` p50 139 ms; lihat "Face engine" |
 | STT `faster-whisper-small` int8 | **±822 MiB** | 903 MiB | 3,4 dtk | satu klip: 21,7 dtk CPU |
 | TTS Edge | tidak ada bobot lokal | — | — | layanan online Microsoft |
 | OCR `low_resource` (referensi) | 51 MiB idle | ≈ 260 MiB | — | — |
@@ -2138,7 +2300,8 @@ semantik tidak tersedia: lapangan itu `null` dengan status.
 
 ### Temuan pada layanan lain (audit baca-saja; Face dan Speech tidak diubah)
 
-- **Face — `COMMERCIAL_MODEL_LICENSE_BLOCKER`.** `FaceAnalysis` memakai `buffalo_l`. README InsightFace
+- **Face — (pembaruan: bawaan sekarang YuNet + SFace; status lisensinya TIDAK TERVERIFIKASI, lihat "Face engine").**
+  Temuan audit untuk provider lama `buffalo_l`: `FaceAnalysis` memakai `buffalo_l`. README InsightFace
   menyatakan: "The pretrained models provided with this library are for non-commercial research only,
   whether downloaded automatically or manually", "Model licenses apply separately from the library's MIT
   license", dan untuk paket `buffalo_l` "please contact recognition-oss-pack@insightface.ai for licensing".
@@ -2219,7 +2382,8 @@ app/
     errors.py              error domain → JSON konsisten
   schemas/                 model respons
   services/
-    face_engine.py         wrapper InsightFace + cosine similarity
+    face_engine.py         Protocol FaceEngine + InsightFaceEngine (provider lama)
+    face_opencv.py         OpenCvFaceEngine: YuNet + SFace (bawaan); face_models.py pin SHA-256; face_guard.py lantai ambang
     challenge.py           token HMAC + katalog aksi
     liveness.py            metrik pose/mata/mulut + analisis aksi
     media.py               baca upload dengan batas ukuran, decode gambar, file sementara
@@ -2272,7 +2436,7 @@ sudo apt install -y python3.12 python3.12-venv python3.12-dev \
 sudo apt install -y ffmpeg
 ```
 
-`build-essential` diperlukan karena `insightface` dibuild dari sdist. `libglib2.0-0` dan
+`build-essential` hanya diperlukan bila provider lama `insightface` dipasang (dibuild dari sdist). `libglib2.0-0` dan
 `libgomp1` adalah dependensi runtime OpenCV dan ONNX Runtime.
 
 **Ukuran mesin.** Tiap worker memuat salinan modelnya sendiri: ±600 MB RAM dengan landmark
@@ -2294,7 +2458,7 @@ sudo -u faceapi /opt/face-api/venv/bin/pip install -r requirements.txt
 `requirements.txt`, bukan `requirements-dev.txt`: yang pertama adalah runtime saja, yang
 kedua menambahkan pytest dan ruff yang tidak ada gunanya di server.
 
-`cython` dan `numpy` dipasang lebih dulu dan dipatok karena `insightface` dibuild dari
+`cython` dan `numpy` (hanya provider lama) dipasang lebih dulu dan dipatok karena `insightface` dibuild dari
 sdist saat pip menemuinya — tanpa keduanya build-nya gagal di tengah dengan pesan yang
 tidak menyebut sebabnya.
 
@@ -2340,7 +2504,9 @@ cocok; kalau tidak, setiap absensi wajah berakhir dengan `503 face_service_unava
 > dan tanda `#` di tengah baris ikut terbaca sebagai nilai. Taruh komentar di barisnya
 > sendiri.
 
-Unduh model lebih dulu supaya permintaan pertama tidak menunggu ±30 detik:
+Sediakan model Face dengan `scripts/provision_face_models.py --dir /opt/face-api/models/face --check-load`
+(bawaan, YuNet + SFace; lihat "Face engine"). Untuk provider lama `buffalo_l`, unduh lebih dulu supaya
+permintaan pertama tidak menunggu ±30 detik:
 
 ```bash
 sudo -u faceapi FSA_MODEL_ROOT=/opt/face-api/models /opt/face-api/venv/bin/python -c \
@@ -2349,8 +2515,9 @@ FaceAnalysis(name='buffalo_l', root='/opt/face-api/models', \
 allowed_modules=['detection','recognition','landmark_3d_68']).prepare(ctx_id=-1)"
 ```
 
-`landmark_3d_68` tidak opsional kalau liveness dipakai: metrik yaw, pitch, mata, dan mulut
-semuanya dibaca dari 68 titik itu.
+Provider lama saja: `landmark_3d_68` tidak opsional kalau liveness dipakai (metrik mata dan mulut dibaca
+dari 68 titik itu). Provider bawaan (YuNet) hanya punya 5 titik, sehingga liveness terbatas pada gerakan
+kepala — lihat "Face engine".
 
 ### 4. systemd
 
@@ -2531,7 +2698,7 @@ membuat permintaan tanpa kunci dilayani.
 - [ ] `client_max_body_size` minimal `128m`
 - [ ] `/demo` dan `/docs` menjawab 404
 - [ ] TLS aktif — yang lewat di sini adalah foto wajah orang
-- [ ] Lisensi `buffalo_l` sudah diputuskan (lihat **Batasan**) — bobotnya non-komersial
+- [ ] Lisensi model Face sudah diputuskan: `FSA_FACE_MODEL_LICENSE_ACK` hanya diisi setelah tinjauan (lihat "Face engine" — hak komersial SFace/YuNet tidak terverifikasi; `buffalo_l` non-komersial)
 
 ### 8. Operasi harian
 
@@ -2592,8 +2759,8 @@ membuat permintaan tanpa kunci dilayani.
   `FSA_LIVENESS_MAX_SAMPLED_FRAMES` dinaikkan dan klipnya pendek.
 - Akurasi turun pada wajah kecil (< 40 px), backlight kuat, masker, atau sudut ekstrem.
   `warnings` di respons memberi tahu kondisi ini.
-- Model `buffalo_l` dan bobotnya memakai lisensi non-komersial dari InsightFace — cek
-  lisensinya sebelum dipakai di produk komersial.
+- Bobot Face: YuNet + SFace (bawaan) berstatus lisensi **tidak terverifikasi** untuk komersial; `buffalo_l`
+  (provider lama) non-komersial dari InsightFace. Keduanya perlu tinjauan sebelum produk komersial.
 - Data biometrik: meski tidak ada yang disimpan di sini, log akses dan aturan retensi tetap
   jadi tanggung jawab aplikasi pemanggil.
 - **Speech sinkron.** Satu transkripsi dijawab dalam request yang sama; panjangnya dibatasi

@@ -35,9 +35,13 @@ Peran dalam sistem yang lebih besar: **dipanggil oleh aplikasi Laravel**, bukan 
 Integrasinya ada di `../tenancy-app` sebagai `App\Support\Hrms\FaceApiClient`, dipakai untuk
 verifikasi wajah pada absensi (`attendance_face_verifications`). Lihat `README.md:477`.
 
-Model: **InsightFace ArcFace** (`buffalo_l`) via ONNX Runtime, embedding 512-d ternormalisasi,
-dibandingkan dengan cosine similarity. Bobot diunduh saat pertama kali dipakai ke
-`~/.insightface` (tidak ada di repo; `models/` masuk `.gitignore`).
+Model (bawaan): **OpenCV YuNet + SFace** (`FSA_FACE_PROVIDER=opencv_sface`), embedding 128-d
+ternormalisasi, cosine similarity, dari dua berkas ONNX lokal yang dipin SHA-256
+(`app/services/face_models.py`, `scripts/provision_face_models.py`); tidak diunduh oleh request, bobot
+tidak ada di repo. **Lisensi komersial bobotnya TIDAK TERVERIFIKASI**: pasangan ini tidak dimuat sebelum
+`FSA_FACE_MODEL_LICENSE_ACK` diisi (mencatat risiko, bukan lisensi). Provider lama **`buffalo_l`** (InsightFace,
+512-d, non-komersial) hanya bila dipilih eksplisit; tanpa fallback otomatis, embedding keduanya tidak sebanding.
+Rincian, kalibrasi LFW, batas, dan serah terima ke pemanggil: `README.md` ("Face engine").
 
 ### Modul Speech
 
@@ -122,7 +126,8 @@ app/
     logging.py
   schemas/{verification,liveness}.py
   services/
-    face_engine.py       Protocol FaceEngine + InsightFaceEngine (import lazy)
+    face_engine.py       Protocol FaceEngine + InsightFaceEngine (provider lama; import lazy)
+    face_opencv.py       OpenCvFaceEngine: YuNet + SFace; face_models.py (pin SHA-256), face_guard.py (lantai ambang)
     video.py             Protocol FrameSampler + OpenCVFrameSampler
     media.py             baca upload berbatas ukuran, decode, temp file, encode JPEG
     challenge.py         token HMAC + ACTION_CATALOGUE + ACTION_AXES
@@ -239,6 +244,11 @@ enrolment rusak disuruh mendekat ke kamera — instruksi yang mustahil dipenuhi.
 | Yang diperiksa | Hasil |
 |---|---|
 | `pytest` (branch Speech) | **1654 passed, 0 failed, 0 skipped** (206 Face/Liveness + 326 Speech + 1122 OCR, 654 di antaranya ekstraksi field), satu kali di commit `56eac9d` pada 2026-11-20, ±10 menit saat host sibuk (beban 4–6 dari 8 inti; ringkasan akhir ditekan `addopts = "-q"` ganda, jadi dihitung dari log: 1654 titik, tak ada `F`/`E`/`s`). Termasuk tes yang membuka uvicorn dan socket sungguhan; `test_ocr_fields_lifecycle.py::test_a_client_that_hangs_up_between_pages…` berbasis waktu dan **gagal berulang di `HEAD` lama maupun baru saat beban host ≥7** (lulus saat tenang) |
+| Penggantian mesin Face (YuNet + SFace; belum di-commit saat ini ditulis, lihat git) | `pytest` penuh, satu kali, 2026-11-20: **1763 terkumpul, 1760 lulus, 3 gagal**, 336 dtk, beban host 14. Ketiga yang gagal adalah tes live berbasis waktu (`test_ocr_fields_lifecycle`, `test_ocr_lifecycle`, `test_speech_disconnect`; `started == 0`/panggilan kurang) pada kode yang **tidak** diubah; satu di antaranya dijalankan A/B berselang-seling: **gagal 5/5 di `HEAD` dan 5/5 di tree ini** pada beban 8–13, jadi bukan regresi, tetapi **belum pernah lulus bersih di host sibuk** — jalankan ulang di host tenang sebelum menyebutnya lulus. Tes Face baru: 109 (termasuk 22 dengan bobot nyata via `FSA_TEST_FACE_MODEL_DIR`) |
+| Kalibrasi/akurasi Face (`scripts/evaluate_face_lfw.py`, LFW, aturan beku, jalan pertama) | SFace: pair 10-fold **99,33% ± 0,14%**; tingkat sistem pada split `test` (166 identitas): false accept **0,0317%** (batas atas 95% 0,038%), genuine diterima 99,41%; default `0.35/0.35/0.02`, lantai `0.285`. `buffalo_l` pada fold 0: lebih akurat (d′ 8,25 vs 5,61). **LFW, bukan karyawan, tanpa video**: aturan klip dan liveness tidak terkalibrasi. Bukan bagian suite |
+| Sumber daya Face (`scripts/profile_face.py`, macOS, 1 thread/1 slot) | SFace idle 157 MiB, puncak 180 MiB, +0,3 MiB/60 request, `verify-image` p50 139 ms; `buffalo_l` idle 648 MiB, puncak 681 MiB (latensinya tidak sebanding: bertabrakan dengan beban host). Burst 12: 4×200 + 8×503 `Retry-After`. Linux 1 vCPU/1 GB **tidak diverifikasi** |
+| Offline Face (`scripts/verify_face_offline.py`) | sandbox macOS, kontrol negatif terbukti, 8 skenario lulus, **0 percobaan eksternal tercatat**; Linux belum |
+| Kontrak setelah penggantian Face | OpenAPI role `face`, `speech`, `ocr` identik byte-per-byte dengan `HEAD`; berkas terlindungi §B.3 diff kosong; `ruff check .` dan `pip check` bersih |
 | OCR asli | Tesseract 5.5.4 + `tessdata_fast` 4.1.0 (ind, eng, osd; hash disematkan di `scripts/provision_ocr_languages.py`) dan pypdfium2 5.15.2 / PDFium 159, diverifikasi 2026-11-19 lewat route asli terhadap 19 dokumen sintetis (`scripts/verify_ocr.py`): 18 lulus; satu dokumen bersih **gagal** kriteria angka-persis karena "III" terbaca "111" (CER-nya 1,12%). Bukan bagian suite. Linux dan nginx belum dijalankan |
 | Ekstraksi field asli | Tesseract + `multilingual-e5-small` int8 asli, 4 set × 20–30 dokumen sintetis (`scripts/verify_fields.py`, kriteria dan korpus dibekukan lebih dulu). Jalan pertama tiap set: lihat README ("Hasil evaluasi") — **dua set gagal recall, satu gagal presisi**; kode akhir: nilai kritis diterima 100% persis (n=111–114 per set), halusinasi 0, tetapi presisi `dev` 98,65% dan recall `heldout` 94,0% di bawah target. Angka akhir dipandu pengembangan. **Evaluasi independen (40 dokumen baru, ditulis tanpa akses ke engine, dibekukan lalu dijalankan sekali) GAGAL:** presisi 68,3%, recall teks jelas 51,7%, nilai kritis persis 81,2%, 37 field tak terduga, 9 nilai terkarang diterima (skema/tipe 100%); penyebab utama dan angka lengkap di README ("Evaluasi independen"). Bukan bagian suite |
 | Pembeda karakter mirip (`glyphs.py`) | `scripts/verify_glyphs.py`: kode acak penuh `O/0/I/l/1` di halaman 5 baris, Tesseract asli, font sistem macOS. Set buta-5 (25 wajah font yang tak pernah diukur sebelum kode dibekukan), jalan pertama: kesehatan bukti **100,00%** (829/829 bersih, 806/806 terdegradasi), 0 bacaan benar dirusak; sebelumnya buta-1/3/4 **gagal** (97,9%/98,7%/99,1%) dan memaksa aturan ambang tetap, aturan bendera, dan kelas `I/l` diganti. Cakupan: ±13% salah-baca diperbaiki, ±2% ditahan, ±85% tidak terdeteksi. Pada korpus field: 1 nilai diperbaiki, 0 regresi. Hanya teks yang digambar, bukan pindaian nyata. Bukan bagian suite |
@@ -255,7 +265,7 @@ enrolment rusak disuruh mendekat ke kamera — instruksi yang mustahil dipenuhi.
 | Python venv | 3.12.13 (rentang didukung: 3.10–3.12, batasan wheel onnxruntime+insightface) |
 | Validasi Linux | **belum dijalankan** — `scripts/linux_validation.sh matrix` di Ubuntu 24.04 x86_64 |
 | `.env` vs `.env.example` | Set key **identik** (dicek 2026-11-19; `.env` lokal, di-gitignore). Sempat tertinggal 26 key Speech — `FSA_RUNTIME_ROLE`, `FSA_STT_*`, `FSA_TTS_*` — karena `.env` dibuat sebelum modul Speech ada; kini diisi dengan nilai bawaan `.env.example`, jadi role tetap `face` dan STT/TTS mati |
-| `.env` terisi | `FSA_API_KEYS` dan `FSA_CHALLENGE_SECRET` keduanya terisi |
+| `.env` terisi | `FSA_API_KEYS` dan `FSA_CHALLENGE_SECRET` keduanya terisi. `.env` lokal **belum** memuat `FSA_FACE_*` dan masih menyebut `open_mouth` serta angka 0,38 secara eksplisit (tidak diubah: gitignored, berisi rahasia); angka eksplisit itu mengalahkan kalibrasi SFace dan `open_mouth` ditolak saat provider OpenCV dipilih eksplisit |
 
 Versi terpasang, semuanya di dalam rentang `requirements.txt`: fastapi 0.141.1, uvicorn 0.52.4,
 pydantic 2.13.5, numpy 2.2.6, opencv-python-headless 4.14.0.94, onnxruntime 1.29.0,
@@ -356,8 +366,16 @@ Ini semua sudah diketahui, terdokumentasi di `README.md:871`, dan dipilih sadar:
   satu kelas. Setiap perubahan aturan harus diukur ulang dengan `scripts/verify_glyphs.py` pada font yang
   belum pernah diukur (set `blind*` yang sudah dipakai bukan bukti lagi) dan tidak boleh merusak satu pun
   bacaan benar. Teks mentah `/ocr/extract` sengaja tidak diubah.
-- **Lisensi `buffalo_l` non-komersial** (InsightFace). Perlu diperiksa sebelum dipakai di
-  produk komersial.
+- **Lisensi bobot Face.** `buffalo_l` non-komersial (InsightFace). YuNet + SFace: hak komersial **tidak
+  terverifikasi** (SFace tanpa berkas lisensi di repo asal dan tanpa pernyataan dataset latih untuk berkas
+  persisnya; YuNet dilatih pada WIDER FACE, CC BY-NC-ND). Jangan mengisi `FSA_FACE_MODEL_LICENSE_ACK` di
+  deployment komersial tanpa tinjauan, dan jangan menghapus gerbangnya.
+- **Angka keputusan Face mengikuti provider** (`FACE_OPENCV_DEFAULTS` di `config.py`; asalnya
+  `scripts/evaluate_face_lfw.py`, aturan beku, jalan pertama resmi). Jangan menyalin 0,38/0,03 milik `buffalo_l` ke
+  SFace dan sebaliknya, dan jangan menurunkan `min_match_threshold` agar suatu tes lulus. Kalibrasi itu
+  **LFW, bukan karyawan, tanpa video**: aturan klip dan liveness tidak terkalibrasi.
+- **Provider OpenCV hanya punya 5 titik wajah**: `blink`/`open_mouth` ditolak saat boot, bukan dipendekkan diam-diam.
+  Ruang tantangan lebih kecil (2 sumbu). Jangan menambahkan titik buatan.
 - **Speech sinkron dan dibatasi.** Panjang audio dibatasi `FSA_STT_MAX_AUDIO_SECONDS` (kebijakan
   API, bukan hardware); bukan platform transkripsi jangka panjang.
 - **Validasi audio: decoder yang berwenang.** Content-Type yang dideklarasikan hanya lapis
