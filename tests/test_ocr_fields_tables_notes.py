@@ -76,3 +76,63 @@ def test_a_note_at_the_foot_of_a_page_does_not_end_the_table_on_the_next():
     )
 
     assert [r["title"] for r in rows] == ["Clean Code", "Bumi Manusia"]
+
+
+WORKS = {"items": [{"uraian": "string", "jumlah": "decimal"}]}
+WORKS_HEADER = [(0.06, "Uraian"), (0.70, "Jumlah")]
+
+
+def test_a_section_heading_inside_a_table_is_not_a_row_and_does_not_end_one():
+    rows = read(
+        [
+            WORKS_HEADER,
+            [(0.06, "I. PEKERJAAN PERSIAPAN")],
+            [(0.06, "Pembersihan lahan"), (0.70, "1.080.000,00")],
+            [(0.06, "II. PEKERJAAN TANAH")],
+            [(0.06, "Galian tanah pondasi"), (0.70, "840.000,00")],
+            [(0.06, "Pasangan batu kali"), (0.70, "6.840.000,00")],
+        ],
+        schema=WORKS,
+        name="items",
+    )
+
+    assert [r["uraian"] for r in rows] == [
+        "Pembersihan lahan",
+        "Galian tanah pondasi",
+        "Pasangan batu kali",
+    ]
+
+
+def test_a_description_in_capitals_that_wraps_is_not_a_section_heading():
+    rows = read(
+        [
+            WORKS_HEADER,
+            [(0.06, "HEAVY DUTY BRACKET"), (0.70, "1.080.000,00")],
+            [(0.06, "GALVANISED STEEL")],
+            [(0.06, "Pembersihan lahan"), (0.70, "840.000,00")],
+        ],
+        schema=WORKS,
+        name="items",
+    )
+
+    assert [r["uraian"] for r in rows] == [
+        "HEAVY DUTY BRACKET GALVANISED STEEL",
+        "Pembersihan lahan",
+    ]
+
+
+def test_a_numbered_line_that_is_not_in_capitals_is_not_taken_for_a_section_heading():
+    # without the capitals nothing says it heads a group: it is read as it always was - text under a
+    # record, in a table of amounts, the end of the line above
+    rows = read(
+        [
+            WORKS_HEADER,
+            [(0.06, "Pembersihan lahan"), (0.70, "1.080.000,00")],
+            [(0.06, "A. Peralatan sewa")],
+            [(0.06, "Galian tanah"), (0.70, "840.000,00")],
+        ],
+        schema=WORKS,
+        name="items",
+    )
+
+    assert [r["uraian"] for r in rows] == ["Pembersihan lahan A. Peralatan sewa", "Galian tanah"]

@@ -21,6 +21,7 @@ nothing is made up.
 from __future__ import annotations
 
 import re
+import statistics
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -347,6 +348,17 @@ def _assign_partial(
             assigned[name] = cell
 
 
+#: A figure with a decimal part or digit groups (`284.79`, `43.600.000,00`, `-15.000,00`, `12%`),
+#: or a date: what a cell of data is. A bare number (`2024`) is a year, and may head a column.
+_AMOUNT = re.compile(
+    r"[-+]?\(?\d{1,3}(?:[.,]\d{3})+(?:[.,]\d+)?\)?|[-+]?\d+[.,]\d+%?|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}"
+)
+
+
+def _is_an_amount(text: str) -> bool:
+    return _AMOUNT.fullmatch(text.strip()) is not None
+
+
 def _sentence_between_titles(
     words: list[tuple[Segment, DocWord]], assigned: dict[str, tuple[int, int]]
 ) -> bool:
@@ -372,8 +384,8 @@ def _header_of(
     if len(words) < 2 or len(words) > MAX_HEADER_WORDS:
         return None
 
-    if _is_a_total(row) and any(ch.isdigit() for seg in row.segments for ch in seg.text):
-        return None  # `Total Liters 284.79` names two fields in one breath: a sum, not titles
+    if any(_is_an_amount(seg.text) for seg in row.segments):
+        return None  # `Total Liters  284.79`: a label and its figure. Titles do not have amounts
 
     assigned = _assign_header(fields, words, st)
     if len(assigned) < min(2, len(fields)):
@@ -569,10 +581,18 @@ def _find_table(engine: Any, spec: FieldSpec, st: Any) -> Table | str | None:
     fields = _leaves(spec.item)
     found: list[Table] = []
     for page in st.doc.page_numbers():
+        last_header = -2
         for row in st.doc.rows(page):
             table = _header_of(row, fields, st)
-            if table is not None:
-                found.append(table)
+            if table is None:
+                continue
+            if row.index == last_header + 1:
+                last_header = (
+                    row.index
+                )  # the second line of a header of two: not a table of its own
+                continue
+            last_header = row.index
+            found.append(table)
 
     if not found:
         return None
@@ -585,6 +605,24 @@ def _find_table(engine: Any, spec: FieldSpec, st: Any) -> Table | str | None:
     fullest = max(same, key=lambda t: len(t.fields))
 
     return Table(first.page, first.row, fullest.columns)
+
+
+#: `I. PEKERJAAN PERSIAPAN`, `B) Peralatan`: a numeral or a letter, a stop, and the group's name.
+_SECTION = re.compile(r"(?:[IVXLC]{1,5}|[A-Z])[.)]\s+(?P<name>\S.*)")
+
+
+def _is_a_section(row: Row) -> bool:
+    """Is this row the heading of a group of rows - `I. PEKERJAAN PERSIAPAN` - and not a row?
+
+    One cell of text, begun by a Roman numeral (or a letter) and a stop, the name in capitals:
+    nothing a record is made of, and nothing that ends the table either - the group's rows follow.
+    A description in capitals that wraps has no numeral in front of it."""
+    if len(row.segments) != 1:
+        return False
+    match = _SECTION.fullmatch(row.segments[0].text.strip())
+    name = match["name"] if match else ""
+
+    return bool(match) and name == name.upper() and sum(c.isalpha() for c in name) >= 3
 
 
 def _is_a_note(row: Row, table: Table) -> bool:
@@ -688,6 +726,10 @@ class _Line:
     top: float = 0.0
     bottom: float = 0.0
 
+    @property
+    def center(self) -> float:
+        return (self.top + self.bottom) / 2
+
 
 @dataclass
 class _Record:
@@ -720,6 +762,9 @@ def _table_rows(spec: FieldSpec, table: Table, st: Any) -> list[_Record]:
     lines: list[_Line] = []
     last_center: dict[int, float] = {}
     closed = False
+    title_words = frozenset(
+        w for c in table.columns for w in re.findall(r"[a-z]+", c.title.casefold())
+    )
 
     for page in [p for p in st.doc.page_numbers() if p >= table.page]:
         rows = st.doc.rows(page)
@@ -751,13 +796,13 @@ def _table_rows(spec: FieldSpec, table: Table, st: Any) -> list[_Record]:
                 closed = True
             if (
                 closed
-                or _is_a_total(row)
+                or _is_a_total(row, title_words)
                 or any(_is_outside_label(seg, st) for seg in row.segments)
             ):
                 closed = True
                 break
 
-            if _is_a_note(row, table):
+            if _is_a_note(row, table) or _is_a_section(row):
                 continue  # words across the table, not a row of it: skipped, and the table goes on
 
             assigned = _assign(row, table)
@@ -789,7 +834,85 @@ def _table_rows(spec: FieldSpec, table: Table, st: Any) -> list[_Record]:
         if closed:
             break
 
+    header_at = st.doc.rows(table.page)[table.row].center
+    lines = _without_the_header_tail(lines, table, header_at, st)
+
     return _records(lines, table, typed, st)
+
+
+def _gaps(lines: list[_Line], header_at: float | None = None, header_page: int = 0) -> list[float]:
+    """How far each line stands below the one before it (the header, for the first)."""
+    gaps: list[float] = []
+    for index, line in enumerate(lines):
+        if index == 0:
+            gaps.append(
+                line.center - header_at
+                if header_at is not None and line.page == header_page
+                else float("inf")
+            )
+        elif lines[index - 1].page == line.page:
+            gaps.append(line.center - lines[index - 1].center)
+        else:
+            gaps.append(float("inf"))  # a new page: no distance to speak of
+
+    return gaps
+
+
+def _tight_limit(lines: list[_Line], gaps: list[float]) -> float | None:
+    """How close a wrapped line stands, in a table that wraps tighter than it separates rows.
+
+    A record is a line of three cells or more; the usual distance between such a line and the one
+    above it is what a record costs. If some line with fewer cells stands visibly closer than that,
+    the table's own spacing tells wrapped lines from records, and the distance below which a line is
+    close is returned. If none does - every line a pitch apart - spacing says nothing: None.
+    """
+    records = [
+        gap for line, gap in zip(lines, gaps, strict=True) if len(line.cells) >= RECORD_MIN_CELLS
+    ]
+    records = [g for g in records if g != float("inf")]
+    if len(records) < TIGHT_MIN_RECORDS:
+        return None
+
+    limit = TIGHT_SHARE * statistics.median(records)
+    closer = [
+        gap
+        for line, gap in zip(lines, gaps, strict=True)
+        if len(line.cells) < RECORD_MIN_CELLS and gap < limit
+    ]
+
+    return limit if closer else None
+
+
+def _without_the_header_tail(
+    lines: list[_Line], table: Table, header_at: float, st: Any
+) -> list[_Line]:
+    """A header of two lines (`Old Price` over `(IDR)`): the lines directly under it, as close as a
+    wrapped line is - closer than a record stands to the line above it - with nothing in them but
+    words, are header still.
+
+    What a record costs is measured on the table's own records (lines of three cells or more, the
+    first lines left out: they are what is being asked about). A table whose rows are all a pitch
+    apart has no line that stands closer, and keeps every one."""
+    gaps = _gaps(lines, header_at, table.page)
+    records = [
+        g
+        for line, g in zip(lines[1:], gaps[1:], strict=True)
+        if len(line.cells) >= RECORD_MIN_CELLS and g != float("inf")
+    ]
+    if len(records) < TIGHT_MIN_RECORDS:
+        return lines
+
+    limit = TIGHT_SHARE * statistics.median(records)
+    kept = 0
+    while kept < len(lines) and lines[kept].page == table.page and gaps[kept] < limit:
+        texts = [
+            st.doc.text_of(ref) or "" for refs in lines[kept].by_column.values() for ref in refs
+        ]
+        if any(ch.isdigit() for text in texts for ch in text.replace("(", "")):
+            break
+        kept += 1
+
+    return lines[kept:]
 
 
 def _by_column(assigned: list[tuple[int, Ref]]) -> dict[int, list[Ref]]:
@@ -858,9 +981,11 @@ def _records(lines: list[_Line], table: Table, typed: bool, st: Any) -> list[_Re
     a counter, a line is the wrapped end of the record above by `_continues`.
     """
     counter = _counter_column(lines, table, st)
+    gaps = _gaps(lines)
+    tight = _tight_limit(lines, gaps)
     records: list[_Record] = []
 
-    for line in lines:
+    for line, gap in zip(lines, gaps, strict=True):
         if not line.cells:
             continue
 
@@ -872,9 +997,12 @@ def _records(lines: list[_Line], table: Table, typed: bool, st: Any) -> list[_Re
             has_the_key = counter.lead in line.cells and len(line.cells) >= 2
             continues = bool(records) and line.only_text and not numbered and not has_the_key
         else:
+            # In a table that wraps tight, closeness is the evidence: at the distance of a record, a
+            # line is a record. Otherwise it is only "near enough", as it always was.
+            near = line.near if tight is None else gap <= tight
             continues = (
                 bool(records)
-                and line.near
+                and near
                 and line.only_text
                 and _continues(line.cells, records[-1].cells, typed, st)
             )
@@ -906,6 +1034,12 @@ def _carries_non_text(spec: FieldSpec | None) -> bool:
     return spec.type != "string"
 
 
+#: A line with this many cells is a record, whatever stands above it.
+RECORD_MIN_CELLS = 3
+#: Lines closer than this share of a record's spacing are tight: where some are, closeness counts.
+TIGHT_SHARE = 0.8
+#: ...and the table needs this many clear records (lines of RECORD_MIN_CELLS) to say what that is.
+TIGHT_MIN_RECORDS = 2
 #: A wrapped line begins where the text it continues begins, give or take this much of the page.
 WRAP_ALIGNMENT = 0.02
 
@@ -924,6 +1058,8 @@ def _continues(
     number): there, a line of nothing but text is not a record. In a table of text alone every row
     is text alone, and standing under the row above proves nothing.
     """
+    if len(cells) >= RECORD_MIN_CELLS:
+        return False  # a wrapped line is the end of a cell; it does not bring a code and a unit
     if len(cells) == 1:
         first = next(iter(cells.values()))[0]
         if (st.doc.text_of(first) or " ")[:1].islower():
@@ -956,19 +1092,22 @@ _TOTAL_TAIL = frozenset(
 )  # fmt: skip
 
 
-def _is_a_total(row: Row) -> bool:
+def _is_a_total(row: Row, titles: frozenset[str] = frozenset()) -> bool:
     """Is the row's label a way of writing a sum - `Total`, `Sub Total`, `Grand Total`, `Jumlah`?
 
     A total ends the table whether or not the schema has a field for it. The caller asked for the
     lines, and the sum under them is not one more. What it says must be nothing but that: a
-    description that merely begins with the word is a line.
+    description that merely begins with the word is a line - unless what follows the word is the
+    title of a column (`Total Tunai`, `Total Liters`): that is the sum of the column.
     """
     for segment in row.segments[:2]:
         written = re.sub(r"sub[\s\-]+total", "subtotal", segment.text.casefold())
         words = re.findall(r"[a-z]+", written)
         if not words or words[0] not in _TOTAL_FIRST:
             continue
-        if segment.text.strip().endswith(":") or all(w in _TOTAL_TAIL for w in words[1:]):
+        if segment.text.strip().endswith(":") or all(
+            w in _TOTAL_TAIL or w in titles for w in words[1:]
+        ):
             return True
 
     return False
