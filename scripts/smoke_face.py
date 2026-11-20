@@ -1,16 +1,19 @@
-"""Face and Liveness for real: buffalo_l on real photographs, through the HTTP API.
+"""Face and Liveness for real: the configured face engine on real photographs, over HTTP.
 
 Speaks only HTTP to `app.main:app`, so it runs unchanged against any revision -
-and its `cases` output, compared between two revisions, is the Face regression
-check: same photographs, same model, same scores, or something moved.
+and its `cases` output, compared between two revisions *of the same engine*, is the
+Face regression check: same photographs, same model, same scores, or something moved.
+Scores of two different engines are not comparable and are not meant to be.
 
-The photographs are the samples that ship inside the insightface package: one
-portrait (the enrolled person) and a group photo (the impostor comes from it).
-Variants stand in for five enrolment shots and a capture.
+The photographs are the two samples that ship inside the insightface package: one
+portrait (the enrolled person) and a group photo (the impostor comes from it). Without
+that package, point `FSA_SMOKE_IMAGES` at a directory holding `Tom_Hanks_54745.png` and
+`t1.jpg`. Variants stand in for five enrolment shots and a capture.
 
-    .venv/bin/python scripts/smoke_face.py --output face.json [--preimport av]
+    FSA_FACE_MODEL_DIR=<dir> FSA_FACE_MODEL_LICENSE_ACK=<sentence> \
+        .venv/bin/python scripts/smoke_face.py --output face.json [--preimport av]
 
-Also measures the Face runtime's memory: idle, buffalo_l loaded, peak while
+Also measures the Face runtime's memory: idle, engine loaded, peak while
 verifying, and after.
 """
 
@@ -100,10 +103,26 @@ def clip(image, frames: int = 40) -> bytes:  # noqa: ANN001
     return path.read_bytes()
 
 
+def get_image(name: str):  # noqa: ANN201
+    """A sample photograph, BGR: from `FSA_SMOKE_IMAGES` if set, else the insightface package."""
+    directory = os.environ.get("FSA_SMOKE_IMAGES")
+    if directory:
+        import cv2
+
+        for extension in (".png", ".jpg"):
+            path = Path(directory) / f"{name}{extension}"
+            image = cv2.imread(str(path)) if path.is_file() else None
+            if image is not None:
+                return image
+        raise SystemExit(f"{name}.png/.jpg not found in FSA_SMOKE_IMAGES={directory}")
+
+    from insightface.data import get_image as shipped
+
+    return shipped(name)
+
+
 def enrolled_person():  # noqa: ANN201
     """(portrait, five enrolment shots, one capture) of the person in the sample photo."""
-    from insightface.data import get_image
-
     person = portrait(get_image("Tom_Hanks_54745"))
     enrolment = [
         variant(person),
@@ -142,7 +161,6 @@ def main() -> None:
     import cv2
     import numpy as np
     from fastapi.testclient import TestClient
-    from insightface.data import get_image
 
     from app.api.deps import get_face_engine
     from app.main import app
@@ -154,7 +172,7 @@ def main() -> None:
     headers = {"X-API-Key": os.environ["FSA_API_KEYS"].split(",")[0].split(":", 1)[-1]}
     results: dict = {}
 
-    with TestClient(app, headers=headers) as client:  # lifespan loads buffalo_l
+    with TestClient(app, headers=headers) as client:  # lifespan loads the engine
         memory["rss_model_loaded_mb"] = round(rss_mb(), 1)
 
         group = get_image("t1")

@@ -229,6 +229,9 @@ def free_port() -> int:
 
 
 class Service:
+    #: What answers 200 once the service can do its work; `profile_face.py` reads another.
+    ready_path = f"{API}/ocr/ready"
+
     def __init__(self, env: dict[str, str]) -> None:
         self.port = free_port()
         self.env = {**os.environ, **env}
@@ -260,7 +263,7 @@ class Service:
             if self.process.poll() is not None:
                 raise RuntimeError(f"service exited: {self.log_path.read_bytes()[-600:]!r}")
             with contextlib.suppress(OSError):
-                if self.get(f"{API}/ocr/ready")[0] == 200:
+                if self.get(self.ready_path)[0] == 200:
                     return time.perf_counter() - started
             time.sleep(0.1)
 
