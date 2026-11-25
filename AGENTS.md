@@ -328,9 +328,12 @@ Ini semua sudah diketahui, terdokumentasi di `README.md:871`, dan dipilih sadar:
 - **Body multipart diparse dan di-spool sebelum API key diperiksa.** FastAPI membaca form
   sebelum dependency apa pun jalan, jadi `GuardDep` tidak melindungi disk/CPU dari upload
   tanpa kunci (terbukti: parser berjalan sekali sebelum 401, di Face dan Speech). Batas yang
-  sebenarnya adalah `client_max_body_size` di nginx (128m Face, 32m Speech) dan `limit_req` —
-  jangan menjalankan aplikasi ini langsung ke jaringan tanpa reverse proxy. Menambah batas
-  ukuran body di aplikasi ditimbang dan **tidak** dipilih.
+  sebenarnya ada di nginx: `client_max_body_size` (128m Face, 32m Speech) untuk ukuran satu body,
+  dan zona **per-pengirim** `fsa_sender` + `limit_conn` (dikunci pada alamat klien,
+  `deploy/nginx/fsa-zones.conf`) untuk jumlahnya. Zona per-workspace (`faceapi`/`speech`/`ocr`)
+  dikunci pada header kiriman pemanggil, jadi **tidak** membatasi pengirim tanpa kunci — jangan
+  menyebutnya sebagai batas itu. Jangan menjalankan aplikasi ini langsung ke jaringan tanpa
+  reverse proxy. Menambah batas ukuran body di aplikasi ditimbang dan **tidak** dipilih.
 - **Token challenge bisa dipakai ulang selama masih berlaku.** Tanda tangan HMAC membuktikan
   token itu asli, bukan bahwa belum pernah dipakai, dan service stateless tidak bisa tahu.
   Sekali-pakai adalah tanggung jawab pemanggil: klaim `challenge_id` **dari payload token**

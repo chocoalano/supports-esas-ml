@@ -23,6 +23,9 @@
 # 250 s; on 503 wait `Retry-After` seconds and try again, at most twice; never retry a 413 or a 422.
 
 location /api/v1/ocr/ {
+    # Per sender first (fsa-zones.conf), then per workspace: a location with a `limit_req` of
+    # its own does not inherit the server's.
+    limit_req zone=fsa_sender burst=100 nodelay;
     limit_req zone=ocr burst=2 nodelay;
 
     client_max_body_size      9m;

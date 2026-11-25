@@ -324,3 +324,156 @@ def test_the_ocr_client_examples_give_up_after_nginx_does():
 
     assert examples, "the OCR sections of the README show no client timeout"
     assert [number for number in examples if number <= proxy] == []
+
+
+# --- a sender with no key is bounded too -------------------------------------------------------
+
+
+def nginx_blocks(path: Path, keyword: str) -> dict[str, str]:
+    """`map $a $b { ... }` / `geo $a { ... }` blocks: their arguments -> their body."""
+    pattern = rf"^\s*{keyword}\s+([^{{;]+?)\s*\{{([^{{}}]*)\}}"
+
+    return {m.group(1): m.group(2) for m in re.finditer(pattern, nginx_text(path), re.MULTILINE)}
+
+
+def nginx_variable_sources(path: Path) -> dict[str, set[str]]:
+    """Variable defined in the file -> the variables its value is computed from."""
+    sources: dict[str, set[str]] = {}
+    for arguments, body in nginx_blocks(path, "map").items():
+        source, target = arguments.split()
+        sources[target] = {source, *re.findall(r"\$\w+", body)}
+    for arguments in nginx_blocks(path, "geo"):
+        # `geo $variable { ... }` looks at the client address; `geo $source $variable` at $source.
+        names = arguments.split()
+        sources[names[-1]] = {names[0]} if len(names) == 2 else {"$remote_addr"}
+
+    return sources
+
+
+def depends_on(variable: str, sources: dict[str, set[str]]) -> set[str]:
+    """Every built-in variable `variable` is ultimately computed from."""
+    if variable not in sources:
+        return {variable}
+    found: set[str] = set()
+    for source in sources[variable]:
+        found |= depends_on(source, sources)
+
+    return found
+
+
+def zones(path: Path, directive: str) -> dict[str, set[str]]:
+    """`limit_req_zone` / `limit_conn_zone`: zone name -> the built-ins its key is made of."""
+    sources = nginx_variable_sources(path)
+    found: dict[str, set[str]] = {}
+    for match in re.finditer(rf"^\s*{directive}\s+(\S+)\s+zone=(\w+):", nginx_text(path), re.M):
+        key = set()
+        for variable in re.findall(r"\$\w+", match.group(1)):
+            key |= depends_on(variable, sources)
+        found[match.group(2)] = key
+
+    return found
+
+
+def keyed_on_the_sender(key: set[str]) -> bool:
+    """The address of the connection and nothing the request says about itself."""
+    return bool(key & {"$binary_remote_addr", "$remote_addr"}) and not any(
+        variable.startswith("$http_") for variable in key
+    )
+
+
+def server_level(path: Path) -> dict[str, list[str]]:
+    """Directives of the `server` block itself, outside every `location`."""
+    text = re.sub(r"location\s+[^{]+\{[^{}]*\}", "", nginx_text(path))
+    body = text[text.index("{") + 1 : text.rindex("}")]
+    directives: dict[str, list[str]] = {}
+    for statement in body.split(";"):
+        words = statement.split()
+        if words:
+            directives.setdefault(words[0], []).append(" ".join(words[1:]))
+
+    return directives
+
+
+def zone_names(arguments: list[str]) -> set[str]:
+    return {m.group(1) for text in arguments for m in [re.search(r"zone=(\w+)", text)] if m}
+
+
+def test_every_request_is_counted_against_its_sender_whatever_key_it_claims():
+    """The per-workspace zones are keyed on `X-API-Key` and `X-Tenant` - what the request says
+    it is. No key was not counted at all and an invented one got a bucket of its own, so the
+    limit never applied to the one sender it was said to stop: somebody with no key, uploading
+    128 MB bodies that nginx buffers and the application parses before it answers 401."""
+    by_sender = {name for name, key in zones(NGINX_ZONES, "limit_req_zone").items()
+                 if keyed_on_the_sender(key)}  # fmt: skip
+    assert by_sender, "no limit_req zone is keyed on the client address alone"
+
+    server = zone_names(server_level(NGINX).get("limit_req", []))
+    assert server & by_sender, "the server block applies no per-address limit"
+
+    # nginx inherits `limit_req` only into a location that has none of its own: a location
+    # with a per-workspace limit has to name the per-address one again.
+    for match, directives in nginx_locations(NGINX).items():
+        own = zone_names(directives.get("limit_req", []))
+        assert not own or own & by_sender, f"location {match} drops the per-address limit"
+
+
+def test_the_per_workspace_zones_are_still_there():
+    by_claim = {name for name, key in zones(NGINX_ZONES, "limit_req_zone").items()
+                if any(variable.startswith("$http_x_api_key") for variable in key)}  # fmt: skip
+
+    assert {"faceapi", "speech", "ocr"} <= by_claim
+    locations = nginx_locations(NGINX)
+    for match, zone in (
+        ("/api/v1/face/", "faceapi"),
+        ("/api/v1/liveness/", "faceapi"),
+        ("/api/v1/speech/", "speech"),
+        ("/api/v1/ocr/", "ocr"),
+    ):
+        assert zone in zone_names(locations[match]["limit_req"])
+
+
+def test_simultaneous_uploads_from_one_sender_are_bounded():
+    by_sender = {name for name, key in zones(NGINX_ZONES, "limit_conn_zone").items()
+                 if keyed_on_the_sender(key)}  # fmt: skip
+    assert by_sender, "no limit_conn zone is keyed on the client address alone"
+
+    applied = {text.split()[0] for text in server_level(NGINX).get("limit_conn", [])}
+    assert applied & by_sender
+    # Inherited by a location only when it has none of its own.
+    for match, directives in nginx_locations(NGINX).items():
+        assert "limit_conn" not in directives, f"location {match} replaces the server's limit"
+
+
+def test_a_refusal_by_nginx_is_a_429_the_caller_already_handles():
+    server = server_level(NGINX)
+
+    assert server.get("limit_req_status") == ["429"]
+    assert server.get("limit_conn_status") == ["429"]
+
+
+def test_the_low_resource_block_keeps_the_per_address_limit():
+    by_sender = {name for name, key in zones(NGINX_ZONES, "limit_req_zone").items()
+                 if keyed_on_the_sender(key)}  # fmt: skip
+    location = nginx_locations(NGINX_LOW_RESOURCE)["/api/v1/ocr/"]
+
+    assert zone_names(location["limit_req"]) & by_sender
+    assert "ocr" in zone_names(location["limit_req"])
+
+
+def test_every_api_path_goes_to_the_runtime_that_serves_it_and_nothing_else_is_served():
+    locations = nginx_locations(NGINX)
+    upstream = {
+        match: directives.get("proxy_pass", [None])[0] for match, directives in locations.items()
+    }
+
+    assert upstream == {
+        "= /api/v1/health": "http://fsa_face",
+        "/api/v1/face/": "http://fsa_face",
+        "/api/v1/liveness/": "http://fsa_face",
+        "/api/v1/speech/": "http://fsa_speech",
+        "= /api/v1/ocr/ready": "http://fsa_ocr",
+        "/api/v1/ocr/": "http://fsa_ocr",
+        "/": None,
+    }
+    # /, /demo, /docs, /redoc, /openapi.json: the application answers them without a key.
+    assert locations["/"]["return"] == ["404"]

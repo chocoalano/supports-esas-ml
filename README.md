@@ -1032,8 +1032,8 @@ Template di `deploy/` — contoh, bukan keputusan sizing:
 | `deploy/systemd/fsa-speech.service` | Runtime Speech: working directory dan env file sendiri (tidak pernah membaca `.env` Face), `HF_HUB_OFFLINE=1`, tanpa jumlah worker atau batas resource |
 | `deploy/systemd/fsa-speech.service.d/limits.conf.example` | **Opsional**: contoh `MemoryMax`, `CPUWeight`, `OOMScoreAdjust` — diisi berdasarkan pengukuran di host itu |
 | `deploy/env/speech.env.example` | Setting runtime Speech, dikelompokkan: mesin, kapasitas, kebijakan API |
-| `deploy/nginx/fsa-zones.conf` | Dua zona `limit_req` (Face dan Speech tidak pernah berbagi jatah), dihitung per kunci dan per workspace; batas agregat per kunci sebagai contoh opsional; upstream |
-| `deploy/nginx/fsa.conf` | Rute ke kedua runtime; `/speech/` dengan `client_max_body_size 32m` dan `proxy_read_timeout 120s`; selain rute API → 404 |
+| `deploy/nginx/fsa-zones.conf` | Satu zona `limit_req` per runtime (Face, Speech, dan OCR tidak pernah berbagi jatah), dihitung per kunci dan per workspace; zona per-pengirim (`fsa_sender`, per alamat klien) yang berlaku untuk setiap permintaan, dengan atau tanpa kunci; batas agregat per kunci sebagai contoh opsional; upstream |
+| `deploy/nginx/fsa.conf` | Rute ke ketiga runtime; `/speech/` dengan `client_max_body_size 32m` dan `proxy_read_timeout 120s`; selain rute API → 404 |
 
 Urutannya: pasang dependency (`requirements.txt`), provision model, isi `speech.env`, pasang
 unit dan konfigurasi nginx, lalu jalankan `scripts/smoke_deploy.py` terhadap deployment itu —
@@ -2732,8 +2732,15 @@ membuat permintaan tanpa kunci dilayani.
 
 - **Jangan jalankan service ini tanpa reverse proxy di depannya.** FastAPI mem-parse dan
   men-spool seluruh body multipart *sebelum* API key diperiksa, jadi permintaan tanpa kunci
-  tetap memakai disk dan CPU sebesar ukuran bodynya. Yang membatasinya adalah nginx:
-  `client_max_body_size` dan `limit_req`. Aplikasi sendiri tidak punya batas ukuran body.
+  tetap memakai disk dan CPU sebesar ukuran bodynya. Aplikasi Face dan Speech sendiri tidak
+  punya batas ukuran body (OCR menolak dari kepala permintaan). Yang membatasinya ada di nginx,
+  dan masing-masing membatasi hal yang berbeda: `client_max_body_size` membatasi **ukuran** satu
+  body; zona per-pengirim (`fsa_sender`, dikunci pada alamat klien) membatasi **berapa banyak**
+  permintaan dan `limit_conn` berapa yang **bersamaan** dari satu alamat. Zona per-workspace
+  (`faceapi`/`speech`/`ocr`) **tidak** membatasi pengirim tanpa kunci: zona itu dikunci pada
+  header `X-API-Key` dan `X-Tenant`, jadi tanpa kunci tidak dihitung dan kunci karangan mendapat
+  ember sendiri. Banjir dari banyak alamat sekaligus tidak dibatasi apa pun di sini — itu sebabnya
+  nama server sebaiknya tidak terbuka ke internet bila pemanggilnya hanya server Laravel.
 - **Klip dengan fps tinggi hanya dibaca sampai batas decode.** `FSA_MAX_VIDEO_SECONDS` (60
   detik) dan `FSA_MAX_DECODED_FRAMES` (1800 frame) hanya sejalan pada 30 fps. Klip 60 fps
   berdurasi 40 detik lolos batas durasi tetapi dibaca hanya 30 detik pertamanya. Sampel
