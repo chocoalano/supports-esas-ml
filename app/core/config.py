@@ -537,6 +537,11 @@ class Settings(BaseSettings):
     #: Off: upgrading must not add memory at boot. The model loads on the first
     #: transcription instead.
     stt_warm_up_on_startup: bool = False
+    #: How long a failed model load is remembered. A request loads the model while it
+    #: holds the STT slot, so a model that cannot load is not loaded again by every
+    #: request: until this has passed they are answered 503 at once. Also how long a
+    #: fixed model takes to be noticed by a running service. 0 tries again every time.
+    stt_load_retry_seconds: float = 30.0
     #: Its own semaphore, never Face's. CPU-bound, so 1 until measured.
     stt_max_concurrent: int = 1
     #: How long a request may wait for that slot before it is refused with a 503
@@ -1009,7 +1014,11 @@ def speech_config_problems(settings: Settings) -> list[str]:
         if not (math.isfinite(value) and value > 0):
             problems.append(f"FSA_{name.upper()} must be a finite number greater than 0")
 
-    for name in ("stt_queue_timeout_seconds", "tts_queue_timeout_seconds"):
+    for name in (
+        "stt_queue_timeout_seconds",
+        "tts_queue_timeout_seconds",
+        "stt_load_retry_seconds",
+    ):
         value = getattr(settings, name)
         # 0 is allowed - it turns the bound off - unlike the limits above.
         if not (math.isfinite(value) and value >= 0):

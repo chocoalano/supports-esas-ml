@@ -43,6 +43,7 @@ from tests.speech_stubs import (
     block_imports,
     install_edge_tts,
     install_faster_whisper,
+    write_model_files,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -276,12 +277,13 @@ def test_a_speech_runtime_serving_audio_never_imports_opencv(tmp_path):
     """
     wav = tmp_path / "clip.wav"
     wav.write_bytes(audio_samples.wav())
+    model = write_model_files(tmp_path / "model")
 
     result = run_python(
         f"""
         import json, sys, types
 
-        # faster-whisper stand-in: the real one would download a model.
+        # faster-whisper stand-in: the real one would need half a gigabyte of weights.
         stub = types.ModuleType("faster_whisper")
         class WhisperModel:
             supported_languages = ["id"]
@@ -291,7 +293,7 @@ def test_a_speech_runtime_serving_audio_never_imports_opencv(tmp_path):
                     types.SimpleNamespace(language="id", language_probability=0.9)
         stub.WhisperModel = WhisperModel
         stub.utils = types.ModuleType("faster_whisper.utils")
-        stub.utils.download_model = lambda name, **kwargs: "/nonexistent/model"
+        stub.utils.download_model = lambda name, **kwargs: {str(model)!r}
         sys.modules["faster_whisper"] = stub
         sys.modules["faster_whisper.utils"] = stub.utils
 

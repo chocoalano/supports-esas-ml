@@ -27,16 +27,31 @@ class WhisperRecord:
     transcribed: list[dict] = field(default_factory=list)
     #: (name, local_files_only, cache_dir) for every model lookup.
     resolved: list[tuple[str, bool, str | None]] = field(default_factory=list)
-    #: Where the stand-in "downloads" models to: one directory holding a model.bin.
+    #: Where the stand-in "downloads" models to: one directory holding a model's files.
     model_dir: str = ""
+    #: Times a model was *built*, whether or not it came up: `constructed` holds the ones
+    #: that did.
+    attempts: int = 0
 
 
 class LocalEntryNotFoundError(Exception):
     """What huggingface_hub raises when a model is not cached and it may not download."""
 
 
+#: What a provisioned CTranslate2 Whisper model directory holds.
+MODEL_FILES = ("model.bin", "config.json", "tokenizer.json", "vocabulary.json")
+
 #: What CTranslate2 reports a CPU-only build supports.
 CPU_COMPUTE_TYPES = {"int8", "int8_float32", "float32"}
+
+
+def write_model_files(directory: Path) -> Path:
+    """Make `directory` look like a provisioned model: every file the engine checks for."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in MODEL_FILES:
+        (directory / name).write_bytes(b"weights")
+
+    return directory
 
 
 def install_faster_whisper(
@@ -45,15 +60,17 @@ def install_faster_whisper(
     load_seconds: float = 0.0,
     text: str = " halo dunia ",
     missing: bool = False,
+    broken: bool = False,
     cuda_devices: int = 0,
 ) -> WhisperRecord:
     """`missing=True`: the model is not provisioned and may not be downloaded.
+    `broken=True`: it is on disk and the library cannot load it.
 
     Installs a matching `ctranslate2` too, reporting a CPU-only host unless
     `cuda_devices` says otherwise.
     """
     record = WhisperRecord(model_dir=tempfile.mkdtemp(prefix="fsa-stub-model-"))
-    (Path(record.model_dir) / "model.bin").write_bytes(b"weights")
+    write_model_files(Path(record.model_dir))
     lock = threading.Lock()
 
     def download_model(name: str, *, local_files_only: bool = False, cache_dir=None, **_):
@@ -69,6 +86,9 @@ def install_faster_whisper(
             if load_seconds:
                 time.sleep(load_seconds)  # widen the window a racing load would use
             with lock:
+                record.attempts += 1
+                if broken:
+                    raise RuntimeError("Unsupported model binary version")
                 record.constructed.append((model_size_or_path, kwargs))
 
         def transcribe(self, audio, **kwargs):  # noqa: ANN001 - the samples, as an array
