@@ -4,8 +4,9 @@ FSA_RUNTIME_ROLE=speech, both engines on, HF_HUB_OFFLINE=1 - so the STT model
 must already be provisioned (scripts/provision_stt_model.py). Through the HTTP
 API it checks:
 
-- TTS: the default voice and another configured alias each come back as MP3
-  that PyAV decodes, with a positive duration;
+- readiness: `/speech/ready` answers 200 without a key;
+- TTS: the configured default voice and one other alias, when there is one, each
+  come back as MP3 that PyAV decodes, with a positive duration;
 - STT: a real Indonesian recording (and the TTS output) is transcribed;
 - network: an audit hook records every socket connection this process makes.
   Synthesis must reach the provider; transcription must reach nothing;
@@ -25,6 +26,33 @@ import os
 import sys
 import time
 from pathlib import Path
+
+# Always this checkout's code: this smoke has no base revision to compare.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+
+def api_key() -> str:
+    """A key this service will accept, read the way the service reads FSA_API_KEYS:
+    `label:key`, a bare key, a comma-separated list or a JSON one."""
+    from app.core.config import get_settings
+
+    keys = get_settings().api_key_map
+    if not keys:
+        raise SystemExit("FSA_API_KEYS holds no usable key")
+
+    return next(iter(keys.values()))
+
+
+def voices_to_try(catalogue: dict) -> list[str]:
+    """The voice requests get when they name none, and one other when there is one.
+
+    From `/speech/voices`, not from the names this repository ships: a deployment's
+    default need not be called `default`, and it need not have a second voice.
+    """
+    default = catalogue["default_voice"]
+    others = [voice["id"] for voice in catalogue["voices"] if voice["id"] != default]
+
+    return [default, *others[:1]]
 
 
 def main() -> None:
@@ -53,8 +81,6 @@ def main() -> None:
 
     sys.addaudithook(audit)
 
-    # Always this checkout's code: this smoke has no base revision to compare.
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     import av
     from fastapi.testclient import TestClient
 
@@ -63,7 +89,7 @@ def main() -> None:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from benchmark_stt import error_rates
 
-    key = os.environ["FSA_API_KEYS"].split(",")[0].split(":", 1)[-1]
+    key = api_key()
     report: dict = {"checks": {}}
 
     def mp3_seconds(data: bytes) -> float:
@@ -72,11 +98,19 @@ def main() -> None:
             return sum(f.samples / f.sample_rate for f in container.decode(stream))
 
     with TestClient(app, headers={"X-API-Key": key}) as client:
+        phase["name"] = "ready"
+        ready = client.get("/api/v1/speech/ready", headers={"X-API-Key": ""})
+        report["checks"]["ready"] = {
+            "status": ready.status_code,
+            "body": ready.json(),
+            "ok": ready.status_code == 200,
+        }
+
         phase["name"] = "tts"
-        voices = client.get("/api/v1/speech/voices").json()["voices"]
-        alternate = next(v["id"] for v in voices if v["id"] != "default")
+        voices = voices_to_try(client.get("/api/v1/speech/voices").json())
+        default_voice = voices[0]
         synthesized = {}
-        for voice in ("default", alternate):
+        for voice in voices:
             response = client.post(
                 "/api/v1/speech/synthesize",
                 json={"text": "Selamat pagi, absensi Anda sudah tercatat.", "voice": voice},
@@ -96,7 +130,7 @@ def main() -> None:
         tts_connections = len(connections)
         for name, data, reference in (
             ("stt_recording", args.audio.read_bytes(), args.reference),
-            ("stt_tts_output", synthesized["default"], None),
+            ("stt_tts_output", synthesized[default_voice], None),
         ):
             started = time.perf_counter()
             response = client.post(
