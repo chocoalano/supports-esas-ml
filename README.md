@@ -1188,7 +1188,7 @@ FSA_RUNTIME_ROLE=ocr FSA_OCR_ENABLED=true FSA_OCR_TESSDATA_DIR=/opt/face-api/mod
 ```
 
 Produksi memakai `deploy/systemd/fsa-ocr.service`, `deploy/env/ocr.env.example`, dan lokasi
-`/api/v1/ocr/` di `deploy/nginx/fsa.conf` (batas body 25 MB, `proxy_read_timeout 120s`). Karena
+`/api/v1/ocr/` di `deploy/nginx/fsa.conf` (batas body 25 MB, `proxy_read_timeout 180s`). Karena
 OCR dan Face berebut CPU di host yang sama (terukur: Face ±1,7× lebih lambat saat dua request OCR
 berjalan), pada host bersama batasi OCR dengan `CPUQuota` (`fsa-ocr.service.d/limits.conf.example`)
 atau beri host sendiri.
@@ -1337,6 +1337,16 @@ kapasitas produksi; semuanya sama dengan nilai awal yang disarankan. Deadline di
 halaman dan sebelum setiap panggilan mesin, dan menghentikan Tesseract seketika; ia **bukan** hard
 timeout untuk PDFium atau konversi gambar, yang tidak bisa diinterupsi dan selesai dulu.
 
+**Siapa menunggu berapa lama.** Yang paling lama boleh dijawab aplikasi adalah satu permintaan
+`/ocr/extract-fields`: antre slot (`FSA_OCR_QUEUE_TIMEOUT_SECONDS`, 15) + membaca dokumen
+(`FSA_OCR_PROCESSING_DEADLINE_SECONDS`, 90) + antre slot pencocokan (15) + mencocokkan
+(`FSA_OCR_EXTRACT_DEADLINE_SECONDS`, 30) + satu pembacaan ulang yang sedang berjalan saat tenggat
+lewat (15) = **165 detik** dengan nilai bawaan. Setiap lapis di depannya harus menunggu lebih lama dari
+lapis di belakangnya: `proxy_read_timeout 180s` di nginx, `TimeoutStopSec=180` di unit systemd, dan
+timeout pemanggil di atas keduanya (contoh di bawah memakai 190 detik). Menaikkan salah satu setting
+tadi berarti menaikkan ketiganya; `tests/test_deploy_artifacts.py` menjumlahkannya dari setting dan
+gagal bila template tertinggal.
+
 ### Keamanan dan privasi
 
 - **Autentikasi dan tenant** memakai `GuardDep` yang sama (`X-API-Key`, `X-Tenant`), tanpa sistem baru.
@@ -1387,7 +1397,7 @@ def extract(path, key, *, retries=3):
         files = {"file": (path, handle)}
         for attempt in range(retries + 1):
             r = httpx.post("https://face-api.example.com/api/v1/ocr/extract",
-                           headers={"X-API-Key": key}, files=files, timeout=120)
+                           headers={"X-API-Key": key}, files=files, timeout=190)
             if r.status_code != 503 or r.json()["error"]["code"] != "busy":
                 break
             time.sleep(int(r.headers.get("Retry-After", 5)))   # antre penuh: tunggu, lalu coba lagi
@@ -1399,7 +1409,7 @@ def extract(path, key, *, retries=3):
 ```php
 // Laravel: kirim, hormati Retry-After pada 503 busy, jangan ulangi 413/422 (isi yang sama akan sama).
 $response = Http::withHeaders(['X-API-Key' => config('services.ocr.key'), 'X-Tenant' => tenant('id')])
-    ->timeout(120)->connectTimeout(10)
+    ->timeout(190)->connectTimeout(10)
     ->attach('file', fopen($path, 'r'), basename($path))
     ->post(config('services.ocr.url').'/api/v1/ocr/extract', ['languages' => 'ind,eng']);
 
@@ -1710,7 +1720,7 @@ schema = {"supplier": {"name": "string"},
           "grand_total": "decimal"}
 with open("faktur.pdf", "rb") as handle:
     r = requests.post(URL, headers={"X-API-Key": KEY, "X-Tenant": TENANT},
-                      files={"file": handle}, data={"schema": json.dumps(schema)}, timeout=130)
+                      files={"file": handle}, data={"schema": json.dumps(schema)}, timeout=190)
 if r.status_code == 503 and r.json()["error"]["code"] == "busy":
     time.sleep(int(r.headers["Retry-After"]))          # lalu ulangi
 body = r.json()
@@ -1722,7 +1732,7 @@ needs_review = {p: i for p, i in body["meta"]["field_results"].items() if i["rev
 ```php
 // Laravel HTTP Client
 $response = Http::withHeaders(['X-API-Key' => config('services.ocr.key'), 'X-Tenant' => $tenant->id])
-    ->timeout(130)
+    ->timeout(190)
     ->attach('file', $upload->get(), 'dokumen.pdf')
     ->post(config('services.ocr.url').'/api/v1/ocr/extract-fields', [
         'schema' => json_encode(['name' => 'string', 'items' => [['product_name' => 'string', 'quantity' => 'int']]]),
@@ -2204,9 +2214,11 @@ kapasitas), `TasksMax=64`, `WEB_CONCURRENCY=1`, `StartLimitBurst=3` dengan jeda 
 dari pengukuran macOS, bukan Linux**; sesuaikan dengan `memory.peak` dan `memory.events` dari
 `scripts/profile_ocr.py run --profile low_resource` di host sebenarnya.
 
-Timeout harus saling bersesuaian: `proxy_read_timeout 150 s` > antre 15 dtk + pemrosesan 120 dtk; timeout klien
-(Laravel) ≥ 160 dtk; pada 503 klien menunggu `Retry-After` dan mencoba lagi paling banyak dua kali; 413 dan 422
-tidak pernah diulang.
+Timeout harus saling bersesuaian, dan pemanggil selalu yang menyerah paling akhir. Permintaan terpanjang adalah
+`/ocr/extract-fields`: antre 15 dtk + membaca 120 dtk + mencocokkan 60 dtk + satu pembacaan ulang yang sedang
+berjalan saat tenggat lewat 15 dtk = **210 dtk**. Maka `proxy_read_timeout 240 s` (blok nginx profil ini),
+`TimeoutStopSec=240` (drop-in), dan timeout klien (Laravel) ≥ 250 dtk. Pada 503 klien menunggu `Retry-After` dan
+mencoba lagi paling banyak dua kali; 413 dan 422 tidak pernah diulang.
 
 ## Kebijakan OCR: self-hosted, offline, tanpa ketergantungan berbayar
 

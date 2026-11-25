@@ -202,3 +202,125 @@ def test_a_feature_switch_is_a_default_the_env_file_may_turn_off(monkeypatch):
 
     assert settings.tts_enabled is False
     assert settings.stt_enabled is True
+
+
+# --- nobody in front of the application gives up before it does --------------------------------
+
+NGINX = DEPLOY / "nginx/fsa.conf"
+NGINX_ZONES = DEPLOY / "nginx/fsa-zones.conf"
+NGINX_LOW_RESOURCE = DEPLOY / "nginx/fsa-ocr-low-resource.conf.example"
+
+
+def nginx_text(path: Path) -> str:
+    """The file without its comments."""
+    return "\n".join(line.split("#", 1)[0] for line in path.read_text().splitlines())
+
+
+def nginx_locations(path: Path) -> dict[str, dict[str, list[str]]]:
+    """`location` blocks by their match (`= /api/v1/health`, `/api/v1/ocr/`), each a map of
+    directive -> the arguments of every occurrence. Locations here hold no nested blocks."""
+    found: dict[str, dict[str, list[str]]] = {}
+    for match in re.finditer(r"location\s+([^{]+?)\s*\{([^{}]*)\}", nginx_text(path)):
+        directives: dict[str, list[str]] = {}
+        for statement in match.group(2).split(";"):
+            words = statement.split()
+            if words:
+                directives.setdefault(words[0], []).append(" ".join(words[1:]))
+        found[match.group(1)] = directives
+
+    return found
+
+
+def seconds(text: str) -> float:
+    match = re.fullmatch(r"(\d+)(s|m|min)?", text.strip())
+    assert match, text
+
+    return float(match.group(1)) * (60 if match.group(2) in ("m", "min") else 1)
+
+
+def longest_ocr_request(settings: Settings) -> float:
+    """The longest the application may itself take to answer one OCR request, in seconds.
+
+    `/ocr/extract-fields` is the long one: it waits for a slot, reads the document under the
+    processing deadline, then (unless one slot covers the whole request) waits for the matching
+    slot and matches under a deadline of its own. A value being read again when that deadline
+    passes is finished first, under `REREAD_SECONDS`. Each term is a setting; none is assumed.
+    """
+    from app.services.ocr.service import REREAD_SECONDS
+
+    second_wait = 0.0 if settings.ocr_single_slot else settings.ocr_queue_timeout_seconds
+
+    return (
+        settings.ocr_queue_timeout_seconds
+        + settings.ocr_processing_deadline_seconds
+        + second_wait
+        + settings.ocr_extract_deadline_seconds
+        + REREAD_SECONDS
+    )
+
+
+def default_ocr_settings(monkeypatch: pytest.MonkeyPatch) -> Settings:
+    return settings_from(effective_environment(UNITS["ocr"], ENV_EXAMPLES["ocr"]), monkeypatch)
+
+
+def low_resource_settings(monkeypatch: pytest.MonkeyPatch) -> Settings:
+    environment = effective_environment(UNITS["ocr"], LOW_RESOURCE_ENV)
+    environment.update(unit_environment(LOW_RESOURCE_DROP_IN))
+
+    return settings_from(environment, monkeypatch)
+
+
+def test_the_low_resource_example_boots_as_the_profile_it_names(monkeypatch):
+    from app.core.config import ocr_profile_overrides
+
+    settings = low_resource_settings(monkeypatch)
+
+    assert settings.ocr_profile == "low_resource"
+    assert settings.ocr_single_slot is True
+    assert ocr_profile_overrides(settings) == {}
+
+
+def test_nginx_waits_longer_than_the_longest_ocr_request(monkeypatch):
+    """A deadline is the application's JSON 504, never nginx's HTML one. The comment in the file
+    promised that and counted only `/ocr/extract`; field extraction adds a second wait and a
+    second deadline, and outlasted the proxy by half a minute."""
+    worst = longest_ocr_request(default_ocr_settings(monkeypatch))
+    location = nginx_locations(NGINX)["/api/v1/ocr/"]
+
+    assert seconds(location["proxy_read_timeout"][0]) > worst
+
+
+def test_the_low_resource_nginx_block_waits_longer_than_its_longest_request(monkeypatch):
+    worst = longest_ocr_request(low_resource_settings(monkeypatch))
+    location = nginx_locations(NGINX_LOW_RESOURCE)["/api/v1/ocr/"]
+
+    assert seconds(location["proxy_read_timeout"][0]) > worst
+
+
+def test_a_stop_gives_a_document_in_hand_the_time_it_is_entitled_to(monkeypatch):
+    """uvicorn drains the requests it holds before it stops; systemd kills what is left at
+    TimeoutStopSec. Shorter than the longest request, a restart cuts a document mid-read."""
+    worst = longest_ocr_request(default_ocr_settings(monkeypatch))
+
+    assert seconds(values(UNITS["ocr"], "TimeoutStopSec")[0]) > worst
+
+
+def test_the_low_resource_drop_in_raises_the_stop_timeout_with_its_longer_deadlines(monkeypatch):
+    worst = longest_ocr_request(low_resource_settings(monkeypatch))
+
+    assert seconds(values(LOW_RESOURCE_DROP_IN, "TimeoutStopSec")[0]) > worst
+
+
+def test_the_ocr_client_examples_give_up_after_nginx_does():
+    """The caller gives up last: its timeout is above the proxy's, or a long answer that was on
+    its way is hung up on and retried - twice the work, for a result nobody waited for."""
+    proxy = seconds(nginx_locations(NGINX)["/api/v1/ocr/"]["proxy_read_timeout"][0])
+    readme = (ROOT / "README.md").read_text()
+    start = readme.index("## Modul OCR")
+    end = readme.index("## Perfil `low_resource`")
+    examples = [
+        float(number) for number in re.findall(r"timeout[=(]\s*(\d+)\)?", readme[start:end])
+    ]
+
+    assert examples, "the OCR sections of the README show no client timeout"
+    assert [number for number in examples if number <= proxy] == []

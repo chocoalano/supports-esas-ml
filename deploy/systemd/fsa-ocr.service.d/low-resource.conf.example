@@ -41,6 +41,10 @@ MemorySwapMax=0
 TasksMax=64
 LimitNOFILE=1024
 
+# The profile's deadlines are longer than the unit's default assumes (reading 120 s, matching
+# 60 s): a stop waits for the longest request in hand, 210 s, before anything is killed.
+TimeoutStopSec=240
+
 # Backoff between restarts (systemd 254 and later; older versions ignore the two lines below
 # and use RestartSec alone).
 Restart=on-failure

@@ -4,8 +4,11 @@
 # the other end of a number in the application or in the caller, and the four must agree:
 #
 #   caller timeout            > proxy_read_timeout            (the caller gives up last)
-#   proxy_read_timeout 150 s  > queue wait 15 s + processing deadline 120 s  (nginx never cuts a
-#                               request the application is still entitled to answer)
+#   proxy_read_timeout 240 s  > the longest answer the application may take, which is
+#                               /ocr/extract-fields under one slot: queue wait 15 s + reading
+#                               120 s + matching 60 s + one value being re-read when that
+#                               deadline passes 15 s = 210 s (nginx never cuts a request the
+#                               application is still entitled to answer)
 #   FSA_OCR_QUEUE_TIMEOUT_SECONDS=15   - a refusal (503 + Retry-After) reaches the caller well
 #                               inside its own timeout, which is what makes retrying possible
 #   client_max_body_size 9m   > FSA_OCR_MAX_UPLOAD_BYTES=8 MiB plus the multipart framing and the
@@ -17,7 +20,7 @@
 # sees a half-sent body. The buffer goes to disk, not RAM.
 #
 # Caller guidance (the Laravel client): one request in flight per document; a timeout of at least
-# 160 s; on 503 wait `Retry-After` seconds and try again, at most twice; never retry a 413 or a 422.
+# 250 s; on 503 wait `Retry-After` seconds and try again, at most twice; never retry a 413 or a 422.
 
 location /api/v1/ocr/ {
     limit_req zone=ocr burst=2 nodelay;
@@ -29,7 +32,7 @@ location /api/v1/ocr/ {
 
     proxy_connect_timeout     5s;
     proxy_send_timeout        60s;
-    proxy_read_timeout        150s;
+    proxy_read_timeout        240s;
 
     proxy_pass http://fsa_ocr;
 }

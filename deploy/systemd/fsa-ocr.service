@@ -43,9 +43,11 @@ ExecStart=/usr/bin/env FSA_RUNTIME_ROLE=ocr \
 Restart=on-failure
 RestartSec=5
 TimeoutStartSec=60
-# uvicorn drains the request in hand before it stops; a document can take up to the processing
-# deadline, so the stop is given that long (plus a margin) before it is killed.
-TimeoutStopSec=100
+# uvicorn drains the requests it holds before it stops, and systemd kills what is left when this
+# runs out. The longest request is /ocr/extract-fields: queue wait 15 s + reading 90 s + wait for
+# the match slot 15 s + matching 30 s + one re-read 15 s = 165 s with the settings of
+# ocr.env.example. Raise it with them (the low-resource drop-in does, for its longer deadlines).
+TimeoutStopSec=180
 
 NoNewPrivileges=true
 PrivateTmp=true
