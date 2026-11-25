@@ -78,3 +78,41 @@ def test_distinct_labels_boot_and_every_key_is_usable(monkeypatch):
 def test_the_same_key_under_two_labels_is_allowed(monkeypatch):
     """Odd, but nothing is lost by it: both labels admit the caller."""
     assert len(boot(monkeypatch, f"old:{SECRET},new:{SECRET}").api_key_map) == 2
+
+
+# -- a list in JSON that is not JSON --------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "api_keys",
+    [
+        pytest.param(f"[laravel:{SECRET}]", id="brackets-without-quotes"),
+        pytest.param(f'["laravel:{SECRET}"', id="unclosed"),
+        pytest.param(f'[["laravel", "{SECRET}"]]', id="a-list-of-lists"),
+        pytest.param(f'[{{"laravel": "{SECRET}"}}]', id="a-list-of-objects"),
+    ],
+)
+def test_a_malformed_json_list_does_not_boot_and_does_not_print_the_key(monkeypatch, api_keys):
+    monkeypatch.setenv("FSA_API_KEYS", api_keys)
+
+    with pytest.raises(Exception) as raised:  # noqa: B017, PT011 - whatever it is, no key in it
+        Settings(_env_file=None)
+
+    assert SECRET not in str(raised.value)
+    assert SECRET not in repr(raised.value)
+    assert isinstance(raised.value, AccessConfigError)
+    assert "FSA_API_KEYS" in str(raised.value)
+
+
+def test_a_well_formed_json_list_still_loads(monkeypatch):
+    settings = boot(monkeypatch, f'["laravel:{SECRET}", "mobile:{OTHER}"]')
+
+    assert settings.api_key_map == {"laravel": SECRET, "mobile": OTHER}
+
+
+def test_a_malformed_list_in_a_setting_that_holds_no_secret_still_says_what_it_was(monkeypatch):
+    """Only the keys are kept out of the message; an origin list is not a secret."""
+    monkeypatch.setenv("FSA_CORS_ORIGINS", "[http://a")
+
+    with pytest.raises(ValueError, match="cors_origins"):
+        Settings(_env_file=None)

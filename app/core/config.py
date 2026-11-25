@@ -6,7 +6,7 @@ import json
 from functools import lru_cache
 from typing import Annotated
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -334,7 +334,7 @@ class Settings(BaseSettings):
         mode="before",
     )
     @classmethod
-    def _split_csv(cls, value: object) -> object:
+    def _split_csv(cls, value: object, info: ValidationInfo) -> object:
         """Allow `FSA_CORS_ORIGINS=a,b` in addition to JSON lists.
 
         The four fields are annotated `NoDecode` because this validator alone
@@ -355,9 +355,36 @@ class Settings(BaseSettings):
         text = value.strip()
 
         if text.startswith("["):
+            if info.field_name == "api_keys":
+                return _api_keys_from_json(text)
+
             return json.loads(text)
 
         return [item.strip() for item in text.split(",") if item.strip()]
+
+
+def _api_keys_from_json(text: str) -> list[str]:
+    """`FSA_API_KEYS` written as a JSON list, or an error that does not repeat it.
+
+    Left to `json.loads` and pydantic, a list that was not valid JSON -
+    `[laravel:the-key]`, a bracket never closed - or not a list of strings was
+    reported with the input in the message: `input_value='[laravel:the-key]'`, in the
+    boot log. For this one setting the input is the secret, so the error says what
+    is wrong with its shape and nothing of what it holds.
+    """
+    try:
+        entries = json.loads(text)
+    except ValueError:
+        entries = None
+
+    if not isinstance(entries, list) or not all(isinstance(entry, str) for entry in entries):
+        raise AccessConfigError(
+            "FSA_API_KEYS starts with '[' but is not a JSON list of strings. Write it as "
+            'label:key,label:key or as ["label:key", "label:key"]. (Its value is not '
+            "shown here on purpose.)"
+        )
+
+    return entries
 
 
 @lru_cache
