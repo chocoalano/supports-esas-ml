@@ -565,3 +565,61 @@ def test_the_readme_provisions_ocr_languages_after_the_env_file_exists():
 
     assert env_written < provisioned
     assert "useradd" in section and "git clone" in section
+
+
+# --- .env.example is the whole list of settings, at the values the code has ---------------------
+
+
+def example_lines(path: Path) -> tuple[dict[str, str], set[str]]:
+    """(settings the file sets, settings it only shows commented out)."""
+    commented = set(re.findall(r"^#\s*(FSA_[A-Z0-9_]+)=", path.read_text(), re.MULTILINE))
+
+    return env_file(path), commented
+
+
+def test_every_setting_has_a_line_in_the_example_file():
+    """AGENTS.md says so, and an operator reads the example as the list of what can be set. Six
+    settings had no line; a new one arrives without one unless something checks."""
+    written, commented = example_lines(ENV_EXAMPLES["face"])
+    missing = sorted(
+        f"FSA_{name.upper()}"
+        for name in Settings.model_fields
+        if f"FSA_{name.upper()}" not in written and f"FSA_{name.upper()}" not in commented
+    )
+
+    assert missing == []
+
+
+def test_the_example_file_names_no_setting_the_application_does_not_have():
+    written, commented = example_lines(ENV_EXAMPLES["face"])
+    unknown = sorted(
+        name for name in {*written, *commented} if setting_name(name) not in Settings.model_fields
+    )
+
+    assert unknown == []
+
+
+def test_a_value_the_example_file_writes_is_the_value_the_code_would_use_anyway(monkeypatch):
+    """Copied to `.env`, the example must not change what the service does: a number in it that
+    differs from the default is a number an operator set without knowing."""
+    written, _ = example_lines(ENV_EXAMPLES["face"])
+    for name in list(written):
+        if written[name] == "":
+            del written[name]  # an empty line is "not set", and is checked by booting from it
+    from_example = settings_from(written, monkeypatch)
+    by_default = settings_from({}, monkeypatch)
+    different = {
+        name: (getattr(from_example, setting_name(name)), getattr(by_default, setting_name(name)))
+        for name in written
+        if getattr(from_example, setting_name(name)) != getattr(by_default, setting_name(name))
+    }
+
+    assert different == {}
+
+
+@pytest.mark.parametrize("role", ["face", "speech", "ocr", "all"])
+def test_the_example_file_boots_in_every_role(role, monkeypatch):
+    written, _ = example_lines(ENV_EXAMPLES["face"])
+    written["FSA_RUNTIME_ROLE"] = role
+
+    assert settings_from(written, monkeypatch).runtime_role.value == role
