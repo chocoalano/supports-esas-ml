@@ -40,9 +40,6 @@ except ImportError:  # pragma: no cover - python 3.10
 
 MAX_PATTERN_LENGTH = 200
 MAX_UNBOUNDED_REPEATS = 3
-# Many independent optional/bounded repeats can still create a very wide state machine and are
-# commonly the shape of a backtracking denial-of-service payload (`a?` repeated before literals).
-MAX_REPEAT_OPERATORS = 16
 #: A repeat whose upper bound is this large counts as an open-ended one.
 BIG_REPEAT = 100
 #: States of the machine a pattern may need. `\d{16}` needs 17; `[A-Z0-9 ]{1,99}` about 200.
@@ -124,8 +121,7 @@ class CompiledPattern:
         except (re.error, RecursionError, OverflowError, ValueError):
             raise PatternRefused("invalid_pattern") from None
 
-        unbounded, repeats = _check_shape(tree, False)
-        if unbounded > MAX_UNBOUNDED_REPEATS or repeats > MAX_REPEAT_OPERATORS:
+        if _check_shape(tree, False) > MAX_UNBOUNDED_REPEATS:
             raise PatternRefused("unsafe_pattern")
 
         self._kind: list[int] = []
@@ -254,8 +250,8 @@ def compile_pattern(source: str) -> CompiledPattern:
     return CompiledPattern(source)
 
 
-def _check_shape(tree: Any, inside_repeat: bool) -> tuple[int, int]:
-    """Refuse unsafe structure; return open-ended and total repeat counts."""
+def _check_shape(tree: Any, inside_repeat: bool) -> int:
+    """Refuse what is outside the subset; return how many open-ended repeats there are."""
     constants = _sre_constants
     plain = {
         constants.LITERAL,
@@ -266,7 +262,6 @@ def _check_shape(tree: Any, inside_repeat: bool) -> tuple[int, int]:
     }
 
     unbounded = 0
-    repeats = 0
     for op, arg in tree:
         if op in plain:
             continue
@@ -274,29 +269,22 @@ def _check_shape(tree: Any, inside_repeat: bool) -> tuple[int, int]:
             _, high, inner = arg
             if inside_repeat:
                 raise PatternRefused("unsafe_pattern")
-            repeats += 1
             if high == constants.MAXREPEAT or high >= BIG_REPEAT:
                 unbounded += 1
-            nested_unbounded, nested_repeats = _check_shape(inner, True)
-            unbounded += nested_unbounded
-            repeats += nested_repeats
+            unbounded += _check_shape(inner, True)
         elif op is constants.BRANCH:
             if inside_repeat:
                 raise PatternRefused("unsafe_pattern")
             for branch in arg[1]:
-                branch_unbounded, branch_repeats = _check_shape(branch, inside_repeat)
-                unbounded += branch_unbounded
-                repeats += branch_repeats
+                unbounded += _check_shape(branch, inside_repeat)
         elif op is constants.SUBPATTERN:
-            nested_unbounded, nested_repeats = _check_shape(arg[-1], inside_repeat)
-            unbounded += nested_unbounded
-            repeats += nested_repeats
+            unbounded += _check_shape(arg[-1], inside_repeat)
         else:
             # A back-reference, a look-around, a conditional, an atomic group, a possessive
             # repeat - and anything a later Python adds: named here by not being named above.
             raise PatternRefused("unsafe_pattern")
 
-    return unbounded, repeats
+    return unbounded
 
 
 _CATEGORIES = {
