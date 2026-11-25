@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -244,12 +245,9 @@ class TextToSpeechService:
         except Exception as exc:
             # The provider's exception stays in the log. Its class name would be
             # an invitation to branch on the provider, which callers must not.
-            # What it says, minus the voice: providers quote the identifier they
-            # rejected, and that identifier is the one thing never logged.
-            said = repr(exc)
-            if request.voice:
-                said = said.replace(request.voice, "<provider voice>")
-            logger.warning("TTS provider %s failed: %s", self._engine.name, said)
+            logger.warning(
+                "TTS provider %s failed: %s", self._engine.name, _for_the_log(exc, request)
+            )
             raise SpeechProviderError(
                 "The speech provider failed to synthesise the audio."
             ) from exc
@@ -263,6 +261,70 @@ class TextToSpeechService:
             raise SpeechProviderError("The speech provider returned something other than MP3.")
 
         return audio
+
+
+#: How much of a provider's own words one failure may put in the log.
+_LOGGED_CHARS = 160
+#: A run of the request's text this long, found in a provider's message, is a quotation.
+_QUOTED_CHARS = 12
+_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")
+_NAME_PARTS = re.compile(r"[A-Za-z0-9]+")
+
+
+def _for_the_log(exc: Exception, request: SynthesisRequest) -> str:
+    """What a provider's failure says, as one bounded line that is safe to keep.
+
+    Not `repr(exc)`. A provider's exception is whatever its HTTP client made it, and
+    that is not written for a log: one refused websocket handshake was 2 KB - the
+    request URL with its tokens, every header, a cookie - to say "403". So: the kind of
+    exception, its HTTP status when it carries one, and its message - cut to a line, with
+    URLs removed and without the two things this service never logs:
+
+    - the provider's name for the voice, in the form it was configured *and* the form a
+      provider rewrites it to (Edge is given `id-ID-ArdiNeural` and speaks of
+      `... Voice (id-ID, ArdiNeural)`), so each part of the name is removed, not only
+      the string that was sent;
+    - the text to be spoken. A message that quotes a run of it is withheld whole: what
+      was said is somebody's, and which part a provider chose to quote is not ours to
+      guess at.
+    """
+    described = type(exc).__name__
+    if isinstance(status := getattr(exc, "status", None), int):
+        described += f" status={status}"
+
+    message = getattr(exc, "message", None)
+    if not isinstance(message, str):
+        message = str(exc)
+    message = " ".join(_URL.sub("<url>", message[:4000]).split())
+
+    for name in _voice_names(request.voice):
+        message = message.replace(name, "<provider voice>")
+
+    if _quotes(message, request.text):
+        message = "<message withheld: it quotes the text>"
+    elif len(message) > _LOGGED_CHARS:
+        message = message[:_LOGGED_CHARS] + "..."
+
+    return f"{described}: {message}" if message else described
+
+
+def _voice_names(voice: str) -> list[str]:
+    """The voice as configured, then each part of it long enough to be a name."""
+    parts = [part for part in _NAME_PARTS.findall(voice) if len(part) >= 4]
+
+    return [name for name in (voice, *sorted(parts, key=len, reverse=True)) if name]
+
+
+def _quotes(message: str, text: str) -> bool:
+    length = min(_QUOTED_CHARS, len(text))
+    if length < 4:
+        return False
+
+    lowered, spoken = message.lower(), " ".join(text.lower().split())
+
+    return any(
+        spoken[start : start + length] in lowered for start in range(len(spoken) - length + 1)
+    )
 
 
 def _looks_like_mp3(head: bytes) -> bool:

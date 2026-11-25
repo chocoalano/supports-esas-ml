@@ -246,6 +246,107 @@ def test_a_provider_voice_never_reaches_the_log_even_inside_the_providers_own_wo
     assert "id-ID-ArdiNeural" not in caplog.text
 
 
+def failure_log(configured, caplog, error: Exception, *, text: str = "halo") -> str:
+    engine = FakeTtsEngine(error=error, fail_at=0)
+
+    with (
+        caplog.at_level("WARNING", logger="app.services.speech.tts"),
+        configured(engine) as client,
+    ):
+        response = client.post(SYNTHESIZE, json={"text": text})
+
+    assert response.status_code == 502
+    (record,) = [r for r in caplog.records if r.name == "app.services.speech.tts"]
+
+    return record.getMessage()
+
+
+def test_the_log_names_the_kind_of_failure_and_what_it_said(configured, caplog):
+    logged = failure_log(configured, caplog, ConnectionError("upstream said no"))
+
+    assert "ConnectionError" in logged
+    assert "upstream said no" in logged
+
+
+def test_a_provider_voice_in_the_form_the_provider_rewrites_it_to_is_not_logged_either(
+    configured, caplog
+):
+    """Edge is handed `id-ID-ArdiNeural` and speaks of `... Voice (id-ID, ArdiNeural)`.
+    Replacing the string that was configured does not find the string that comes back."""
+    logged = failure_log(
+        configured,
+        caplog,
+        ValueError(
+            "Invalid voice 'Microsoft Server Speech Text to Speech Voice (id-ID, ArdiNeural)'."
+        ),
+    )
+
+    assert "Invalid voice" in logged
+    assert "ArdiNeural" not in logged
+
+
+def test_the_text_to_be_spoken_is_not_logged_when_the_provider_quotes_it(configured, caplog):
+    """The log never holds what somebody said - including when a provider's error does."""
+    text = "Gaji Budi bulan ini dipotong karena terlambat tiga hari"
+
+    whole = failure_log(configured, caplog, RuntimeError(f"cannot synthesise: {text}"), text=text)
+    caplog.clear()
+    part = failure_log(
+        configured, caplog, RuntimeError(f"bad chunk: '{text[10:40]}' at 3"), text=text
+    )
+
+    for logged in (whole, part):
+        assert "RuntimeError" in logged
+        assert "Budi" not in logged and "dipotong" not in logged and "terlambat" not in logged
+
+
+class HandshakeRefused(Exception):
+    """Shaped like aiohttp's WSServerHandshakeError: a status, a short message, and a
+    `repr` that is the whole request - URL, query string, cookie and all."""
+
+    def __init__(self) -> None:
+        super().__init__("request-info", ())
+        self.status = 403
+        self.message = "Invalid response status"
+
+    def __str__(self) -> str:
+        return (
+            f"{self.status}, message={self.message!r}, "
+            "url='wss://speech.example.com/v1?TrustedClientToken=6A5AA1D4&Sec-MS-GEC=069C7404'"
+        )
+
+    def __repr__(self) -> str:
+        return (
+            "HandshakeRefused(RequestInfo(url=URL('wss://speech.example.com/v1?"
+            "TrustedClientToken=6A5AA1D4&Sec-MS-GEC=069C7404'), headers=<CIMultiDictProxy("
+            "'Cookie': 'muid=D9438CB78BFC08861A7E4800912BD016;', 'User-Agent': 'Mozilla/5.0')>), "
+            + "x" * 2000
+            + ")"
+        )
+
+
+def test_a_refused_handshake_is_one_short_line_not_the_request_it_was_refused_for(
+    configured, caplog
+):
+    """Measured against the real provider: one refused connection wrote 2 KB to the log -
+    the request URL with its tokens, every header, a cookie - and none of it said more
+    than "403"."""
+    logged = failure_log(configured, caplog, HandshakeRefused())
+
+    assert "HandshakeRefused" in logged
+    assert "403" in logged and "Invalid response status" in logged
+    assert len(logged) < 300
+    for leaked in ("wss://", "TrustedClientToken", "Sec-MS-GEC", "Cookie", "muid", "Mozilla"):
+        assert leaked not in logged
+
+
+def test_a_message_of_any_length_is_cut_and_stays_on_one_line(configured, caplog):
+    logged = failure_log(configured, caplog, RuntimeError("line one\nline two " + "y" * 5000))
+
+    assert len(logged) < 300
+    assert "\n" not in logged
+
+
 class PlainStreamEngine:
     """A provider whose stream is an `AsyncIterator` and nothing more - what the Protocol allows."""
 
