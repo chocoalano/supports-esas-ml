@@ -88,7 +88,7 @@ def test_make_fmt_formats_the_tree_the_formatter_is_checked_on():
 
 
 def test_the_formatter_leaves_protected_and_frozen_files_alone():
-    """`make fmt` is scoped to application and test code; formatter exclusions remain defense in depth."""
+    """The scoped rule and formatter exclusions protect frozen files."""
     result = ruff_format_check(".")
     would_touch = {line.split(":", 1)[0] for line in result.stdout.splitlines() if ":" in line}
 
