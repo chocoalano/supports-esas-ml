@@ -107,10 +107,16 @@ def ensure_content_type(upload: UploadFile, allowed: list[str], *, label: str) -
         )
 
 
-def looks_like_image(payload: bytes) -> bool:
+def sniffed_image_type(payload: bytes) -> str | None:
+    """The media type these bytes start like, or None when it is no picture format we read."""
     if payload[:4] == b"RIFF" and payload[8:12] == b"WEBP":
-        return True
-    return any(payload.startswith(magic) for magic, _ in IMAGE_MAGIC)
+        return "image/webp"
+
+    return next((kind for magic, kind in IMAGE_MAGIC if payload.startswith(magic)), None)
+
+
+def looks_like_image(payload: bytes) -> bool:
+    return sniffed_image_type(payload) is not None
 
 
 def image_dimensions(payload: bytes) -> tuple[int, int] | None:
@@ -218,16 +224,40 @@ def _jpeg_size(payload: bytes) -> tuple[int, int] | None:
     return None
 
 
-def decode_image(payload: bytes, *, max_side: int, max_pixels: int, label: str) -> np.ndarray:
+def decode_image(
+    payload: bytes,
+    *,
+    max_side: int,
+    max_pixels: int,
+    label: str,
+    allowed_types: list[str] | None = None,
+) -> np.ndarray:
     """Decode image bytes into a BGR ndarray, downscaled to `max_side`.
 
     `max_pixels` is checked against the header first, so a picture that would take
     gigabytes to decode is refused without being decoded. 0 turns that off.
+
+    `allowed_types` holds what the bytes *are* to the list a declared Content-Type is
+    held to (`ensure_content_type`). That check alone reads a label, and only when one
+    is sent: GIF - never in the list - was decoded for anybody who called it a PNG, and
+    a list narrowed to JPEG and PNG still had BMP and WebP decoded the same way. `*`
+    in the list, or no list, checks nothing.
     """
     import cv2
 
-    if not looks_like_image(payload):
+    kind = sniffed_image_type(payload)
+    if kind is None:
         raise InvalidUploadError(f"{label} is not a recognisable image file.")
+
+    if (
+        allowed_types is not None
+        and "*" not in allowed_types
+        and kind not in [item.lower() for item in allowed_types]
+    ):
+        raise UnsupportedMediaError(
+            f"{label} is an {kind} file, which is not an accepted image type.",
+            details={"content_type": kind, "allowed": allowed_types},
+        )
 
     if max_pixels > 0:
         size = image_dimensions(payload)

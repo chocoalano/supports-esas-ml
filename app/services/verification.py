@@ -329,6 +329,7 @@ class VerificationService:
             max_side=self._settings.image_max_side,
             max_pixels=self._settings.image_max_pixels,
             label="Capture",
+            allowed_types=self._settings.allowed_image_types,
         )
         faces = self._engine.detect(image)
 
@@ -502,6 +503,7 @@ class VerificationService:
                 max_side=self._settings.image_max_side,
                 max_pixels=self._settings.image_max_pixels,
                 label=label,
+                allowed_types=self._settings.allowed_image_types,
             )
             faces = self._engine.detect(image)
             if not faces:
