@@ -99,6 +99,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             "y" if len(malformed) == 1 else "ies",
             ", ".join(malformed),
         )
+    if duplicates := settings.duplicate_api_key_labels:
+        logger.error(
+            "FSA_API_KEYS defines duplicate label(s); the first value is retained: %s",
+            ", ".join(duplicates),
+        )
 
     # Only where Face is served. `FSA_WARM_UP_ON_STARTUP` defaults to true, so without the
     # role check a Speech runtime would load the face engine - and OpenCV with it - into

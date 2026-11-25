@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import uuid
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -270,7 +272,14 @@ class ProcessingTimeoutError(AppError):
 
 def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
-    async def _handle_app_error(_: Request, exc: AppError) -> JSONResponse:
+    async def _handle_app_error(request: Request, exc: AppError) -> JSONResponse:
+        headers = dict(exc.headers)
+        if "/ocr/" in request.url.path:
+            supplied = request.headers.get("X-Request-ID", "")
+            headers.setdefault(
+                "X-Request-ID",
+                supplied if re.fullmatch(r"[A-Za-z0-9._-]{8,64}", supplied) else uuid.uuid4().hex,
+            )
         return JSONResponse(
             status_code=exc.status_code,
             content={
@@ -280,5 +289,5 @@ def register_exception_handlers(app: FastAPI) -> None:
                     "details": exc.details,
                 }
             },
-            headers=exc.headers or None,
+            headers=headers or None,
         )

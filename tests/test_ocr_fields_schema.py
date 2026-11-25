@@ -300,6 +300,7 @@ def test_enum_values_are_bounded():
         "(?<=a)b",
         r"(a)\1",
         "a*a*a*a*b",
+        "a?" * 24 + "a" * 24,
         "a" * 201,
     ],
 )

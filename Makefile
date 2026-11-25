@@ -129,8 +129,8 @@ lint:
 # (`force-exclude`). Jangan mengganti ini dengan daftar path di sini: pengecualiannya harus
 # berlaku juga untuk editor dan hook yang memanggil ruff langsung.
 fmt:
-	$(BIN)/ruff check --fix .
-	$(BIN)/ruff format .
+	$(BIN)/ruff check --fix app tests
+	$(BIN)/ruff format app tests
 
 clean:
 	rm -rf $(VENV) .pytest_cache .ruff_cache

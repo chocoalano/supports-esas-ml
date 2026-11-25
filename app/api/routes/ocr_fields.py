@@ -146,7 +146,9 @@ async def extract_fields(
     summary="What `extract-fields` accepts, from configuration alone",
     responses=_GUARDED,
 )
-async def capabilities(settings: SettingsDep, service: FieldServiceDep) -> FieldsCapabilities:
+async def capabilities(
+    caller: GuardDep, settings: SettingsDep, service: FieldServiceDep
+) -> FieldsCapabilities:
     return FieldsCapabilities(
         schema_version=SCHEMA_VERSION,
         types=sorted(set(TYPE_NAMES)),
