@@ -101,6 +101,38 @@ OCR_LOW_RESOURCE: dict[str, object] = {
 
 #: `stt_device` values faster-whisper understands.
 STT_DEVICES = ("cpu", "cuda", "auto")
+#: Every `stt_compute_type` CTranslate2 has a name for. Which of them *this host* can run is
+#: a question for the boot check (`provisioning_problem`), which asks the library; this list
+#: is what tells a typo from a type the hardware lacks, without importing anything.
+STT_COMPUTE_TYPES = (
+    "default",
+    "auto",
+    "int8",
+    "int8_float32",
+    "int8_float16",
+    "int8_bfloat16",
+    "int16",
+    "float16",
+    "bfloat16",
+    "float32",
+)
+#: The languages Whisper transcribes - every size and every conversion of it shares this
+#: list (`yue` from large-v3 on). A code outside it is shaped like a language and is one no
+#: model here knows: as a default it made every request that named no language a 422.
+# fmt: off
+WHISPER_LANGUAGES = frozenset(
+    {
+        "af", "am", "ar", "as", "az", "ba", "be", "bg", "bn", "bo", "br", "bs", "ca", "cs",
+        "cy", "da", "de", "el", "en", "es", "et", "eu", "fa", "fi", "fo", "fr", "gl", "gu",
+        "ha", "haw", "he", "hi", "hr", "ht", "hu", "hy", "id", "is", "it", "ja", "jw", "ka",
+        "kk", "km", "kn", "ko", "la", "lb", "ln", "lo", "lt", "lv", "mg", "mi", "mk", "ml",
+        "mn", "mr", "ms", "mt", "my", "ne", "nl", "nn", "no", "oc", "pa", "pl", "ps", "pt",
+        "ro", "ru", "sa", "sd", "si", "sk", "sl", "sn", "so", "sq", "sr", "su", "sv", "sw",
+        "ta", "te", "tg", "th", "tk", "tl", "tr", "tt", "uk", "ur", "uz", "vi", "yi", "yo",
+        "zh", "yue",
+    }
+)
+# fmt: on
 #: What `/speech/voices` may say about a voice. Closed, so a client can switch on it.
 VOICE_GENDERS = ("male", "female", "neutral")
 
@@ -108,6 +140,18 @@ VOICE_GENDERS = ("male", "female", "neutral")
 # `re.match("^...$")` accepts "+0%\n" - which then reaches `int()`, or a header.
 _VOICE_ALIAS_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 LANGUAGE_CODE = re.compile(r"[a-z]{2,3}")
+#: What a provider's name for a voice may be made of, whichever provider it is. The name
+#: goes into the request the provider's library builds - for Edge, an SSML attribute it
+#: does not escape - so a quote or an angle bracket in it is markup, not a name. It only
+#: ever comes from configuration, and this is where configuration is read.
+_PROVIDER_VOICE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.,()-]{0,127}")
+#: The two forms the Edge library takes: `id-ID-ArdiNeural`, and the long form it turns that
+#: into. Anything else it refuses when a request arrives, which the caller is then told was
+#: the provider failing.
+_EDGE_VOICE = re.compile(
+    r"[a-z]{2,}-[A-Z]{2,}-[A-Za-z0-9-]*Neural"
+    r"|Microsoft Server Speech Text to Speech Voice \([A-Za-z0-9-]+, ?[A-Za-z0-9-]+\)"
+)
 
 
 class SpeechConfigError(RuntimeError):
@@ -971,8 +1015,31 @@ def speech_config_problems(settings: Settings) -> list[str]:
         if not (math.isfinite(value) and value >= 0):
             problems.append(f"FSA_{name.upper()} must be a finite number of seconds, 0 or more")
 
+    for name in ("stt_max_concurrent", "tts_max_concurrent"):
+        # No slots is not a capacity. It used to be read as one slot, without a word: a
+        # server sized by this number was then not sized as its configuration said.
+        if getattr(settings, name) < 1:
+            problems.append(f"FSA_{name.upper()} must be 1 or more")
+
+    if settings.stt_cpu_threads < 0:
+        problems.append("FSA_STT_CPU_THREADS must be 0 (the library's default) or more")
+
     if settings.stt_device not in STT_DEVICES:
         problems.append(f"FSA_STT_DEVICE must be one of {', '.join(STT_DEVICES)}")
+
+    if settings.stt_compute_type not in STT_COMPUTE_TYPES:
+        problems.append(f"FSA_STT_COMPUTE_TYPE must be one of {', '.join(STT_COMPUTE_TYPES)}")
+
+    model = settings.stt_model.strip()
+    if not model:
+        problems.append("FSA_STT_MODEL must name a model or the absolute path of one")
+
+    if not settings.stt_allowed_audio_types:
+        # An empty list does not mean "anything" - `*` does. It means every upload that
+        # declares a type is refused, and client libraries always declare one.
+        problems.append(
+            "FSA_STT_ALLOWED_AUDIO_TYPES must list at least one content type, or * for any"
+        )
 
     bad_languages = [
         code for code in settings.stt_allowed_languages if not LANGUAGE_CODE.fullmatch(code)
@@ -982,15 +1049,34 @@ def speech_config_problems(settings: Settings) -> list[str]:
             "FSA_STT_ALLOWED_LANGUAGES holds codes that are not lowercase ISO 639 "
             f"codes: {', '.join(bad_languages)}"
         )
+    elif unknown := [
+        code for code in settings.stt_allowed_languages if code not in WHISPER_LANGUAGES
+    ]:
+        problems.append(
+            "FSA_STT_ALLOWED_LANGUAGES holds codes the speech engine has no language for: "
+            + ", ".join(unknown)
+        )
 
     default_language = settings.stt_default_language
     if default_language is not None:
         if not LANGUAGE_CODE.fullmatch(default_language):
             problems.append("FSA_STT_DEFAULT_LANGUAGE must be a lowercase ISO 639 code")
+        elif default_language not in WHISPER_LANGUAGES:
+            problems.append(
+                f"FSA_STT_DEFAULT_LANGUAGE={default_language} is not a language the speech "
+                "engine transcribes"
+            )
         elif settings.stt_allowed_languages and (
             default_language not in settings.stt_allowed_languages
         ):
             problems.append("FSA_STT_DEFAULT_LANGUAGE is not in FSA_STT_ALLOWED_LANGUAGES")
+        elif model.endswith(".en") and default_language != "en":
+            # Whisper's `*.en` models. Left to the first request, this is a 422 for every
+            # caller that names no language - told that *their* language is unsupported.
+            problems.append(
+                f"FSA_STT_MODEL={model} is English-only, but "
+                f"FSA_STT_DEFAULT_LANGUAGE={default_language}"
+            )
 
     for name in ("tts_default_rate", "tts_default_volume"):
         if parse_prosody_percent(getattr(settings, name)) is None:
@@ -1012,6 +1098,18 @@ def speech_config_problems(settings: Settings) -> list[str]:
         seen.add(alias.id)
         if not alias.provider_voice.strip():
             problems.append(f"voice alias {alias.id!r} has no provider_voice")
+        elif not _PROVIDER_VOICE.fullmatch(alias.provider_voice):
+            # Never quoted back: this message is a log line, and the provider's name for a
+            # voice is the one thing about a voice that is not written there.
+            problems.append(
+                f"voice alias {alias.id!r}: provider_voice holds characters that are not part "
+                "of a voice name (letters, digits, space and _ . , ( ) - only)"
+            )
+        elif settings.tts_provider == "edge" and not _EDGE_VOICE.fullmatch(alias.provider_voice):
+            problems.append(
+                f"voice alias {alias.id!r}: provider_voice is not a voice name the edge "
+                "provider accepts (for example id-ID-ArdiNeural)"
+            )
         if not alias.label.strip() or not alias.language.strip():
             problems.append(f"voice alias {alias.id!r} needs a label and a language")
         if alias.gender not in VOICE_GENDERS:
