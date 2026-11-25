@@ -42,6 +42,7 @@ SPEECH = {
     "/api/v1/speech/synthesize",
     "/api/v1/speech/voices",
     "/api/v1/speech/capabilities",
+    "/api/v1/speech/ready",
 }
 HEALTH = {"/api/v1/health"}
 
