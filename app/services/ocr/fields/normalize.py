@@ -549,13 +549,33 @@ def _enum(spec: FieldSpec, text: str) -> str:
         if not any(o is not f and o[0] <= f[0] and f[1] <= o[1] and o[1] - o[0] > f[1] - f[0]
                    for o in found)
     ]  # fmt: skip
-    entries = {entry for _, _, entry in found}
+    # `Tidak Aktif` has `Aktif` in it and says the opposite. A value that the word in front of
+    # it denies is not what the page says - unless the whole phrase is itself a listed value,
+    # which the exact match and the longer match above have already settled.
+    entries = {entry for start, _, entry in found if not _denied(folded, start)}
     if not entries:
         raise ValueRejected("not_in_enum")
     if len(entries) > 1:
         raise ValueRejected("ambiguous_enum")
 
     return entries.pop()
+
+
+#: Words that deny or withdraw what follows them: `tidak aktif`, `belum kawin`, `non-aktif`,
+#: `not paid`, `mantan karyawan`.
+_DENIALS = frozenset(
+    {"tidak", "tdk", "tak", "bukan", "bkn", "belum", "blm", "non", "tanpa", "anti", "mantan",
+     "eks", "bekas", "not", "no", "never", "without", "un", "ex", "former", "yet"}
+)  # fmt: skip
+_WORD_BEFORE = re.compile(r"([^\W\d_]+)[\s\-]*$")
+
+
+def _denied(folded: str, start: int) -> bool:
+    """Is the word directly in front of position `start` one that denies what follows it?
+    `No. A` is not: a stop after the word makes it "number"."""
+    before = _WORD_BEFORE.search(folded[:start])
+
+    return before is not None and before[1] in _DENIALS
 
 
 def _string(spec: FieldSpec, text: str) -> str:
