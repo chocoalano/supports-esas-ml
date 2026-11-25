@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import stat
+import subprocess
 import sys
 import textwrap
 import threading
@@ -49,7 +51,6 @@ SAMPLE_TSV = "\n".join(
 
 FAKE = textwrap.dedent(
     """\
-    #!{python}
     import json, os, sys, time
     from pathlib import Path
 
@@ -58,7 +59,7 @@ FAKE = textwrap.dedent(
     argv = sys.argv[1:]
     picture = Path(argv[0]) if argv and not argv[0].startswith("--") else None
     exists = picture is not None and picture.exists()
-    record = {{
+    record = {
         "argv": argv,
         "env": sorted(os.environ),
         "mode": mode,
@@ -67,7 +68,7 @@ FAKE = textwrap.dedent(
         "picture_exists": exists,
         "picture_mode": oct(picture.stat().st_mode & 0o777) if exists else None,
         "dir_mode": oct(picture.parent.stat().st_mode & 0o777) if exists else None,
-    }}
+    }
     with open(here / "calls.log", "a") as log:
         log.write(json.dumps(record) + "\\n")
 
@@ -96,13 +97,26 @@ FAKE = textwrap.dedent(
 )
 
 
+def install_fake(folder: Path, *, python: str = sys.executable) -> Path:
+    """Write the stand-in into `folder` and return the executable to point the setting at."""
+    # Two files, not one script with `#!<python>`: a `#!` line is split at the first space, and a
+    # checkout under a directory whose name has one ("PT SINERGI ABADI SENTOSA") puts spaces in
+    # the interpreter's path. `/bin/sh` has none, and `exec` keeps one process - the pid the
+    # stand-in records is the pid the engine started, which the kill tests rely on.
+    program = folder / "tesseract.py"
+    program.write_text(FAKE)
+    script = folder / "tesseract"
+    script.write_text(f'#!/bin/sh\nexec {shlex.quote(python)} {shlex.quote(str(program))} "$@"\n')
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+
+    return script
+
+
 @pytest.fixture
 def fake(tmp_path):
     folder = tmp_path / "bin"
     folder.mkdir()
-    script = folder / "tesseract"
-    script.write_text(FAKE.format(python=sys.executable))
-    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    script = install_fake(folder)
 
     class Fake:
         path = script
@@ -133,6 +147,25 @@ def engine_for(fake, tmp_path, **settings) -> TesseractEngine:
 
 
 PICTURE = np.full((90, 160), 255, np.uint8)
+
+
+def test_the_stand_in_runs_when_the_interpreter_path_has_a_space_in_it(tmp_path):
+    """A `#!` line cannot hold a path with a space: the kernel splits it there. A checkout under
+    a directory like "PT SINERGI ABADI SENTOSA" has a venv whose interpreter path has several,
+    and every test that used this stand-in then failed with PermissionError."""
+    spaced = tmp_path / "with space"
+    spaced.mkdir()
+    python = spaced / "python"
+    python.symlink_to(sys.executable)
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    script = install_fake(folder, python=str(python))
+    (folder / "mode").write_text("eng,ind")
+
+    done = subprocess.run([str(script), "--version"], capture_output=True, text=True, timeout=30)
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.startswith("tesseract 9.8.7")
 
 
 # -- reading the answer --------------------------------------------------------------------------

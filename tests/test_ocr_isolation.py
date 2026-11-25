@@ -9,7 +9,6 @@ library; and any of them must boot when the libraries OCR needs are not installe
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 
 import pytest
@@ -22,7 +21,7 @@ from tests import ocr_samples as samples
 from tests.conftest import API_KEY
 from tests.ocr_fixtures import FakeOcrEngine, make_ocr_client, post_document
 from tests.speech_stubs import block_imports
-from tests.test_ocr_engine import FAKE
+from tests.test_ocr_engine import install_fake
 from tests.test_speech_isolation import role_client, run_python
 
 OCR = {
@@ -103,9 +102,7 @@ def test_the_face_and_speech_routes_still_answer_beside_ocr_in_the_one_process_r
 
 
 def stand_in_binary(folder: Path) -> Path:
-    script = folder / "tesseract"
-    script.write_text(FAKE.format(python=sys.executable))
-    script.chmod(0o755)
+    script = install_fake(folder)
     (folder / "mode").write_text("eng,ind,osd")
 
     return script
