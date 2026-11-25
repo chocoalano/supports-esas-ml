@@ -54,7 +54,13 @@ STAND_IN = textwrap.dedent(
                 reply(False, error="unavailable"); continue
             if mode == "garbage":
                 out.write(b"this is not json\\n"); continue
-            reply(result={"pages": 1})
+            if mode == "no_result":
+                out.write(json.dumps({"ok": True, "binary": 0}).encode() + b"\\n"); continue
+            if mode == "head_is_a_list":
+                out.write(b"[1, 2, 3]\\n"); continue
+            pages = {"pages_text": "many", "pages_negative": -1, "pages_bool": True,
+                     "pages_float": 1.5}.get(mode, 1)
+            reply(result={"pages": pages})
         elif op == "info":
             if mode == "hang":
                 time.sleep(60)
@@ -77,7 +83,40 @@ STAND_IN = textwrap.dedent(
             if mode == "flood":
                 head = {"ok": True, "result": {}, "binary": 10**12}
                 out.write(json.dumps(head).encode() + b"\\n"); continue
-            reply(result={"width_pt": 612.0, "height_pt": 792.0, "image_coverage": 0.0})
+            size = {"width_inf": float("inf"), "width_nan": float("nan"), "width_text": "wide",
+                    "width_negative": -5.0}.get(mode, 612.0)
+            cover = {"coverage_nan": float("nan"), "coverage_huge": 40.0}.get(mode, 0.0)
+            if mode == "info_is_a_list":
+                reply(result=[612.0, 792.0, 0.0]); continue
+            reply(result={"width_pt": size, "height_pt": 792.0, "image_coverage": cover})
+        elif op == "native":
+            word = {"i": 0, "t": "Total", "c": None, "b": [0.1, 0.1, 0.2, 0.05]}
+            line = dict(word, w=[word])
+            if mode == "line_without_text":
+                line = {"i": 0}
+            if mode == "text_is_a_number":
+                line = dict(line, t=5)
+            if mode == "box_nan":
+                line = dict(line, b=[float("nan"), 0.1, 0.2, 0.05])
+            if mode == "box_off_the_page":
+                line = dict(line, b=[0.1, 0.1, 7.0, 0.05])
+            if mode == "box_of_three":
+                line = dict(line, b=[0.1, 0.1, 0.2])
+            if mode == "confidence_inf":
+                line = dict(line, c=float("inf"))
+            if mode == "word_is_text":
+                line = dict(line, w=["Total"])
+            body = {"lines": [line], "visible": 5, "boxes": True}
+            if mode == "visible_text":
+                body["visible"] = "five"
+            if mode == "lines_missing":
+                del body["lines"]
+            frame = b"not json at all" if mode == "frame_not_json" else json.dumps(body).encode()
+            reply(result={"framed": "json"}, binary=frame)
+        elif op == "render":
+            shape = {"shape_text": "xx", "shape_of_three": [1, 2, 3], "shape_negative": [-2, -3],
+                     "shape_wrong": [4, 4]}.get(mode, [2, 3])
+            reply(result={"shape": shape}, binary=bytes(6))
         elif op == "close":
             break
     """
@@ -225,6 +264,34 @@ def test_a_worker_that_crashes_mid_document_is_reaped_and_the_caller_gets_a_cont
     assert not alive(pid)
 
 
+def test_a_worker_that_has_been_collected_is_not_signalled_afterwards(
+    stand_in, tmp_path, monkeypatch
+):
+    """Once a dead worker has been collected its process id - which is its group's - is free
+    for the system to give to something else. Signalling the group after that could reach a
+    stranger; before it, the id cannot have moved."""
+    from app.services.ocr import pdf_isolated
+
+    pdf = open_pdf(stand_in, tmp_path)
+    process = pdf._process
+    signalled: list[int | None] = []
+    real = os.killpg
+
+    def watching(pid: int, sig: int) -> None:
+        signalled.append(process.returncode)  # None: not collected yet
+        real(pid, sig)
+
+    monkeypatch.setattr(pdf_isolated.os, "killpg", watching)
+    stand_in.mode("crash_on_info")
+
+    with pytest.raises(DocumentDecodeError):
+        pdf.info(0)
+    pdf.close()
+
+    assert not alive(process.pid)
+    assert all(code is None for code in signalled)
+
+
 def test_a_worker_that_hangs_is_killed_at_the_deadline_with_its_whole_group(stand_in, tmp_path):
     stand_in.mode("ok")
     pdf = open_pdf(stand_in, tmp_path, seconds=0.6)
@@ -251,6 +318,91 @@ def test_a_worker_that_answers_with_garbage_or_a_flood_is_not_believed(stand_in,
     with pytest.raises(DocumentDecodeError):
         pdf.info(0)
     pdf.close()
+
+
+# A worker that answers in well-formed JSON of the wrong shape is no more to be believed than one
+# that answers in garbage - a parser that was taken over would write exactly that. Each of these
+# used to leave as a KeyError, ValueError or OverflowError: a 500, not the 422 this module names.
+
+AT_OPEN = ["no_result", "head_is_a_list", "pages_text", "pages_negative", "pages_bool"]
+AT_OPEN += ["pages_float"]
+AT_INFO = ["width_inf", "width_nan", "width_text", "width_negative", "coverage_nan"]
+AT_INFO += ["coverage_huge", "info_is_a_list"]
+AT_NATIVE = ["line_without_text", "text_is_a_number", "box_nan", "box_off_the_page"]
+AT_NATIVE += ["box_of_three", "confidence_inf", "word_is_text", "visible_text", "lines_missing"]
+AT_NATIVE += ["frame_not_json"]
+AT_RENDER = ["shape_text", "shape_of_three", "shape_negative", "shape_wrong"]
+
+
+def ask(pdf: IsolatedPdfFile, question: str):
+    if question == "info":
+        return pdf.info(0)
+    if question == "native":
+        return pdf.native(0, with_words=True)
+    return pdf.render_gray(0, 72)
+
+
+@pytest.mark.parametrize("mode", AT_OPEN)
+def test_an_answer_to_open_that_is_not_the_protocol_is_a_document_that_cannot_be_read(
+    stand_in, tmp_path, mode
+):
+    stand_in.mode(mode)
+
+    with pytest.raises(DocumentDecodeError) as refusal:
+        open_pdf(stand_in, tmp_path)
+
+    assert refusal.value.details == {"reason": "pdf_worker_protocol"}
+
+
+@pytest.mark.parametrize(
+    ("question", "mode"),
+    [("info", m) for m in AT_INFO]
+    + [("native", m) for m in AT_NATIVE]
+    + [("render", m) for m in AT_RENDER],
+)
+def test_an_answer_of_the_wrong_shape_is_not_believed_and_its_worker_is_gone(
+    stand_in, tmp_path, question, mode
+):
+    pdf = open_pdf(stand_in, tmp_path)
+    pid = pdf.pid
+    stand_in.mode(mode)
+
+    with pytest.raises(DocumentDecodeError) as refusal:
+        ask(pdf, question)
+    pdf.close()
+
+    assert refusal.value.details == {"reason": "pdf_worker_protocol"}
+    assert not alive(pid)
+
+
+@pytest.mark.parametrize("question", ["info", "native", "render"])
+def test_an_answer_of_the_right_shape_is_still_believed(stand_in, tmp_path, question):
+    with open_pdf(stand_in, tmp_path) as pdf:
+        answer = ask(pdf, question)
+
+    if question == "native":
+        assert [line.text for line in answer.lines] == ["Total"]
+        assert answer.lines[0].words[0].box.width == 0.2
+    if question == "render":
+        assert answer.shape == (2, 3)
+
+
+def test_a_worker_that_cannot_be_started_is_the_reader_unavailable_not_a_500(tmp_path):
+    """EAGAIN under a task limit, ENOMEM, no file descriptors left - or simply a command that
+    is not there. The engine's equivalent was already a 503; this one was an OSError."""
+    from app.core.errors import OcrEngineUnavailableError
+
+    settings = Settings(
+        _env_file=None,
+        runtime_role="ocr",
+        ocr_enabled=True,
+        ocr_pdf_worker_command=[str(tmp_path / "no-such-program")],
+    )
+
+    with pytest.raises(OcrEngineUnavailableError) as refusal:
+        IsolatedPdfFile(tmp_path / "x.pdf", settings=settings, deadline=Deadline(10))
+
+    assert refusal.value.details == {"reason": "pdf_reader_failed_to_start"}
 
 
 def test_a_password_the_worker_reports_is_the_same_error_as_before(stand_in, tmp_path):
@@ -334,6 +486,82 @@ def test_a_scanned_page_rendered_by_the_worker_is_the_same_picture_the_engine_is
 
     assert engines["process"].images[0].shape == engines["off"].images[0].shape
     assert (engines["process"].images[0] == engines["off"].images[0]).all()
+
+
+# --- a page with a great deal of text ---------------------------------------------------------
+#
+# A page's text layer used to travel in the JSON header line of the worker's answer, which is
+# capped at 1 MiB whatever FSA_OCR_PDF_MAX_FRAME_MB says. About fourteen thousand short words -
+# a spreadsheet printed to fit one sheet - went over it, and a valid PDF was refused as one
+# that "could not be read", with the worker killed, while the in-process reader read it.
+
+DENSE = samples.build_pdf(
+    [
+        samples.PdfPage(
+            # 180 lines of 100 two-digit words, small enough that every one is on the page
+            # and so has a box to send.
+            text=[" ".join(f"{(r * 7 + c) % 90 + 10}" for c in range(100)) for r in range(180)],
+            text_origin=(10, 780),
+            font_size=3,
+            leading=4,
+        )
+    ]
+)
+
+
+def real_worker(**extra) -> Settings:
+    return Settings(_env_file=None, runtime_role="ocr", ocr_enabled=True, **extra)
+
+
+def test_a_page_dense_with_text_is_read_through_the_worker_as_it_is_in_process(tmp_path):
+    from app.services.ocr.pdf import PdfFile
+
+    path = tmp_path / "dense.pdf"
+    path.write_bytes(DENSE)
+
+    with IsolatedPdfFile(path, settings=real_worker(), deadline=Deadline(120)) as pdf:
+        isolated = pdf.native(0, with_words=True)
+    with PdfFile(path) as pdf:
+        local = pdf.native(0, with_words=True)
+
+    words = [word for line in local.lines for word in line.words]
+    assert len(words) == 18_000 and all(word.box is not None for word in words)
+    assert isolated == local
+
+
+def test_text_over_the_frame_limit_is_a_named_size_limit_and_not_a_corrupt_document(tmp_path):
+    from app.core.errors import PayloadTooLargeError
+
+    path = tmp_path / "dense.pdf"
+    path.write_bytes(DENSE)
+    pdf = IsolatedPdfFile(
+        path, settings=real_worker(ocr_pdf_max_frame_mb=1), deadline=Deadline(120)
+    )
+    pid = pdf.pid
+
+    with pytest.raises(PayloadTooLargeError) as refusal:
+        pdf.native(0, with_words=True)
+    pdf.close()
+
+    assert refusal.value.details == {"limit": "pdf_frame_bytes", "max": 1024 * 1024, "page": 1}
+    assert not alive(pid)  # what it was about to send is not read, so it is not kept either
+
+
+def test_a_picture_over_the_frame_limit_is_the_same_named_size_limit(tmp_path):
+    from app.core.errors import PayloadTooLargeError
+
+    path = tmp_path / "page.pdf"
+    path.write_bytes(samples.digital_pdf(["Halaman satu"]))
+
+    with (
+        IsolatedPdfFile(
+            path, settings=real_worker(ocr_pdf_max_frame_mb=1), deadline=Deadline(120)
+        ) as pdf,
+        pytest.raises(PayloadTooLargeError) as refusal,
+    ):
+        pdf.render_gray(0, 150)  # 1275 x 1650 pixels: 2.1 MB of grey
+
+    assert refusal.value.details["limit"] == "pdf_frame_bytes"
 
 
 def test_isolation_is_on_unless_it_is_turned_off():

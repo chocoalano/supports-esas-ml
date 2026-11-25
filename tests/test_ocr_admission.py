@@ -152,6 +152,18 @@ def test_a_declared_length_over_the_limit_is_refused_without_waiting_for_the_bod
     assert headers.get("connection", "").lower() == "close"
 
 
+def test_a_refusal_at_the_door_carries_the_callers_request_id(live):
+    """Answered before any route ran - so the id cannot be the route's to add."""
+    port, _, _, _ = live()
+
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        sock.sendall(head("X-Request-ID: corr-early-0001", length=100 * 1024 * 1024))
+        status, headers, _, _ = answer(sock, within=5)
+
+    assert status == 413
+    assert headers.get("x-request-id") == "corr-early-0001"
+
+
 def test_a_chunked_body_that_grows_past_the_limit_is_cut_off(live):
     port, _, _, _ = live()
     sent = 0

@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import stat
+import subprocess
 import sys
 import textwrap
 import threading
@@ -28,6 +30,7 @@ from app.core.errors import (
     OcrEngineFailedError,
     OcrEngineUnavailableError,
     OcrLanguageDataMissingError,
+    PayloadTooLargeError,
     ProcessingTimeoutError,
 )
 from app.services.ocr.lifecycle import Deadline
@@ -49,7 +52,6 @@ SAMPLE_TSV = "\n".join(
 
 FAKE = textwrap.dedent(
     """\
-    #!{python}
     import json, os, sys, time
     from pathlib import Path
 
@@ -58,7 +60,7 @@ FAKE = textwrap.dedent(
     argv = sys.argv[1:]
     picture = Path(argv[0]) if argv and not argv[0].startswith("--") else None
     exists = picture is not None and picture.exists()
-    record = {{
+    record = {
         "argv": argv,
         "env": sorted(os.environ),
         "mode": mode,
@@ -67,7 +69,7 @@ FAKE = textwrap.dedent(
         "picture_exists": exists,
         "picture_mode": oct(picture.stat().st_mode & 0o777) if exists else None,
         "dir_mode": oct(picture.parent.stat().st_mode & 0o777) if exists else None,
-    }}
+    }
     with open(here / "calls.log", "a") as log:
         log.write(json.dumps(record) + "\\n")
 
@@ -78,6 +80,12 @@ FAKE = textwrap.dedent(
         print('List of available languages in "/x" (' + str(len(mode.split(","))) + "):")
         print("\\n".join(mode.split(",")))
         sys.exit(0)
+    unloadable = here / "unloadable"
+    if "-l" in argv and unloadable.exists():
+        if argv[argv.index("-l") + 1] in unloadable.read_text().split(","):
+            sys.stderr.write("Error opening data file /x/it.traineddata\\n")
+            sys.stderr.write("Failed loading language 'it'\\n")
+            sys.exit(1)
     if mode == "sleep":
         time.sleep(60)
     elif mode in ("tsv", "osd"):
@@ -89,20 +97,38 @@ FAKE = textwrap.dedent(
     elif mode == "crash":
         sys.stderr.write("Segmentation fault while reading: Rahasia Dokumen 31740101\\n")
         sys.exit(139)
+    elif mode == "image_too_large":
+        sys.stderr.write("Image too large: (5, 60000)\\nError during processing.\\n")
+        sys.exit(1)
     elif mode == "too_few":
         sys.stderr.write("Too few characters. Skipping this page\\n")
         sys.exit(1)
+    elif (here / "reads").exists() and "--psm" in argv and argv[argv.index("--psm") + 1] == "3":
+        sys.stdout.write((here / "reads").read_text())  # what any page reads as, when set
     """
 )
+
+
+def install_fake(folder: Path, *, python: str = sys.executable) -> Path:
+    """Write the stand-in into `folder` and return the executable to point the setting at."""
+    # Two files, not one script with `#!<python>`: a `#!` line is split at the first space, and a
+    # checkout under a directory whose name has one ("PT SINERGI ABADI SENTOSA") puts spaces in
+    # the interpreter's path. `/bin/sh` has none, and `exec` keeps one process - the pid the
+    # stand-in records is the pid the engine started, which the kill tests rely on.
+    program = folder / "tesseract.py"
+    program.write_text(FAKE)
+    script = folder / "tesseract"
+    script.write_text(f'#!/bin/sh\nexec {shlex.quote(python)} {shlex.quote(str(program))} "$@"\n')
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+
+    return script
 
 
 @pytest.fixture
 def fake(tmp_path):
     folder = tmp_path / "bin"
     folder.mkdir()
-    script = folder / "tesseract"
-    script.write_text(FAKE.format(python=sys.executable))
-    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    script = install_fake(folder)
 
     class Fake:
         path = script
@@ -110,6 +136,10 @@ def fake(tmp_path):
         def mode(self, mode: str, answer: str = "") -> None:
             (folder / "mode").write_text(mode)
             (folder / "answer").write_text(answer)
+
+        def unloadable(self, *codes: str) -> None:
+            """Languages the stand-in lists but cannot load, as an unreadable file would be."""
+            (folder / "unloadable").write_text(",".join(codes))
 
         def calls(self) -> list[dict]:
             log = folder / "calls.log"
@@ -133,6 +163,25 @@ def engine_for(fake, tmp_path, **settings) -> TesseractEngine:
 
 
 PICTURE = np.full((90, 160), 255, np.uint8)
+
+
+def test_the_stand_in_runs_when_the_interpreter_path_has_a_space_in_it(tmp_path):
+    """A `#!` line cannot hold a path with a space: the kernel splits it there. A checkout under
+    a directory like "PT SINERGI ABADI SENTOSA" has a venv whose interpreter path has several,
+    and every test that used this stand-in then failed with PermissionError."""
+    spaced = tmp_path / "with space"
+    spaced.mkdir()
+    python = spaced / "python"
+    python.symlink_to(sys.executable)
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    script = install_fake(folder, python=str(python))
+    (folder / "mode").write_text("eng,ind")
+
+    done = subprocess.run([str(script), "--version"], capture_output=True, text=True, timeout=30)
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.startswith("tesseract 9.8.7")
 
 
 # -- reading the answer --------------------------------------------------------------------------
@@ -204,6 +253,31 @@ def test_the_command_is_an_argument_list_with_the_picture_in_a_private_file(fake
         "tessedit_create_tsv=1",
     ]
     assert call["picture_mode"] == "0o600" and call["dir_mode"] == "0o700"
+
+
+def test_the_engine_is_given_the_real_path_of_the_picture_not_one_through_a_link(
+    fake, tmp_path
+):
+    """On macOS `/tmp` is a link to `/private/tmp`, and Leptonica rewrites a path that starts
+    with `/tmp` to the user's own temporary directory - where the picture is not. With
+    FSA_OCR_TEMP_DIR under `/tmp`, or TMPDIR unset, every read was a 500 `ocr_engine_failed`."""
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real, target_is_directory=True)
+    fake.mode("tsv", SAMPLE_TSV)
+    engine = TesseractEngine(
+        Settings(
+            _env_file=None,
+            ocr_tesseract_binary=str(fake.path),
+            ocr_temp_dir=str(tmp_path / "link"),
+        )
+    )
+
+    engine.recognize(PICTURE, ("eng",), Deadline(10))
+
+    (call,) = fake.calls()
+    assert call["picture_exists"]
+    assert call["argv"][0].startswith(str(real.resolve()) + os.sep)
 
 
 def test_the_picture_is_gone_when_the_call_returns(fake, tmp_path):
@@ -309,6 +383,29 @@ def test_a_child_is_killed_when_the_client_goes_away_mid_read(fake, tmp_path):
     assert not alive(pid)
 
 
+def test_a_wrapper_that_does_not_exec_is_killed_together_with_what_it_started(fake, tmp_path):
+    """FSA_OCR_TESSERACT_BINARY may be an operator's wrapper (nice, taskset, an environment). The
+    child was started in a session of its own and then only *it* was killed: the wrapper died,
+    the engine it had started read on for nobody, and the call returned five seconds late -
+    waiting for pipes the survivor still held."""
+    wrapper = tmp_path / "wrapper"
+    wrapper.write_text(f'#!/bin/sh\n{shlex.quote(str(fake.path))} "$@"\nexit $?\n')
+    wrapper.chmod(0o755)
+    fake.mode("sleep")
+    engine = TesseractEngine(
+        Settings(_env_file=None, ocr_tesseract_binary=str(wrapper), ocr_temp_dir=str(tmp_path))
+    )
+    started = time.perf_counter()
+
+    with pytest.raises(ProcessingTimeoutError):
+        engine.recognize(PICTURE, ("eng",), Deadline(1.5))
+
+    took = time.perf_counter() - started
+    survivor = wait_for_call(fake)["pid"]  # the program the wrapper started, not the wrapper
+    assert not alive(survivor)
+    assert took < 4.5  # the deadline, not the deadline and five seconds more
+
+
 def test_the_picture_is_removed_even_when_the_child_was_killed(fake, tmp_path):
     fake.mode("sleep")
 
@@ -342,6 +439,33 @@ def test_a_crash_is_a_controlled_error_that_does_not_repeat_what_the_engine_said
 
     assert "Rahasia" not in str(refusal.value) and "31740101" not in str(refusal.value)
     assert "Rahasia" not in caplog.text and "31740101" not in caplog.text  # nor in the log
+
+
+@pytest.mark.parametrize("shape", [(40_000, 5), (5, 32_768)])
+def test_a_picture_longer_than_the_engine_takes_is_a_size_limit_and_is_not_even_started(
+    fake, tmp_path, shape
+):
+    """Tesseract refuses a side over 32767 pixels ("Image too large"). A PDF page one point wide
+    and 200 inches long renders to 5 x 60000 - far under any pixel-count limit - and the request
+    was a 500 `ocr_engine_failed`."""
+    fake.mode("tsv", SAMPLE_TSV)
+    engine = engine_for(fake, tmp_path)
+
+    with pytest.raises(PayloadTooLargeError) as refusal:
+        engine.recognize(np.full(shape, 255, np.uint8), ("eng",), Deadline(10))
+
+    assert refusal.value.details == {"limit": "image_side_pixels", "max": 32_767}
+    assert engine.detect_rotation(np.full(shape, 255, np.uint8), Deadline(10)) is None
+    assert fake.calls() == []
+
+
+def test_an_engine_that_says_the_picture_is_too_large_is_believed(fake, tmp_path):
+    fake.mode("image_too_large")
+
+    with pytest.raises(PayloadTooLargeError) as refusal:
+        engine_for(fake, tmp_path).recognize(PICTURE, ("eng",), Deadline(10))
+
+    assert refusal.value.details["limit"] == "image_side_pixels"
 
 
 def test_a_binary_that_does_not_exist_is_the_engine_being_unavailable(tmp_path):
@@ -408,6 +532,122 @@ def test_ready_means_the_default_languages_are_installed(fake, tmp_path, install
     assert (status.ready, status.reason) == (ready, reason)
 
 
+# `--list-langs` lists file names. A file the service user cannot read (the provisioning script
+# once installed them mode 0600, as root), or one that is not a model at all, is listed all the
+# same - and readiness said "ready" while every request was refused with 503.
+
+
+def loads(fake) -> list[str]:
+    """The language of every call that asked the stand-in to read with one."""
+    return [
+        c["argv"][c["argv"].index("-l") + 1]
+        for c in fake.calls()
+        if "-l" in c["argv"] and "--list-langs" not in c["argv"]
+    ]
+
+
+def test_ready_means_each_default_language_loads_not_that_a_file_has_its_name(fake, tmp_path):
+    fake.mode("eng,ind,osd")
+    fake.unloadable("ind")
+
+    status = engine_for(fake, tmp_path).readiness()
+
+    assert (status.ready, status.reason) == (False, "language_data_not_loadable")
+    assert "ind" in loads(fake)  # it was asked to read with it, which is how it knows
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file")
+def test_a_language_file_this_process_cannot_read_is_named_without_starting_the_engine(
+    fake, tmp_path
+):
+    fake.mode("eng,ind,osd")
+    tessdata = tmp_path / "tessdata"
+    tessdata.mkdir()
+    for code in ("eng", "ind"):
+        (tessdata / f"{code}.traineddata").write_bytes(b"model")
+    (tessdata / "ind.traineddata").chmod(0o000)
+
+    status = engine_for(fake, tmp_path).readiness()
+
+    assert (status.ready, status.reason) == (False, "language_data_unreadable")
+    assert loads(fake) == []
+
+
+def test_the_proof_that_a_language_loads_is_kept_until_its_file_changes(fake, tmp_path):
+    fake.mode("eng,ind,osd")
+    tessdata = tmp_path / "tessdata"
+    tessdata.mkdir()
+    for code in ("eng", "ind"):
+        (tessdata / f"{code}.traineddata").write_bytes(b"model")
+    engine = engine_for(fake, tmp_path)
+
+    for _ in range(5):
+        assert engine.readiness().ready
+    # Once each, not once per probe - `osd` among them: it is what turns a page upright.
+    assert sorted(loads(fake)) == ["eng", "ind", "osd"]
+
+    (tessdata / "ind.traineddata").write_bytes(b"another model, another size")
+    assert engine.readiness().ready
+    assert sorted(loads(fake)) == ["eng", "ind", "ind", "osd"]  # the changed one, again
+
+
+def test_a_language_that_did_not_load_is_asked_again_once_a_request_has_failed_on_it(
+    fake, tmp_path
+):
+    """What a request finds out beats what was proved earlier: the data may have been removed."""
+    fake.mode("eng,ind,osd")
+    engine = engine_for(fake, tmp_path)
+    assert engine.readiness().ready
+
+    fake.unloadable("ind", "eng")
+    with pytest.raises(OcrLanguageDataMissingError):
+        engine.recognize(PICTURE, ("ind",), Deadline(10))
+
+    assert engine.readiness().reason == "language_data_not_loadable"
+
+
+@pytest.mark.parametrize(
+    ("auto_rotate", "degraded"), [(True, "orientation_data_missing"), (False, None)]
+)
+def test_without_orientation_data_the_engine_is_ready_but_says_pages_are_not_turned(
+    fake, tmp_path, auto_rotate, degraded
+):
+    """`osd` is what turns a sideways page upright. Without it documents are still read - a
+    sideways one as nonsense - so this is not "not ready", but it is not nothing either."""
+    fake.mode("eng,ind")
+
+    status = engine_for(fake, tmp_path, ocr_auto_rotate=auto_rotate).readiness()
+
+    assert (status.ready, status.reason, status.degraded) == (True, None, degraded)
+
+
+def test_orientation_data_that_is_listed_but_does_not_load_is_said_too(fake, tmp_path):
+    fake.mode("eng,ind,osd")
+    fake.unloadable("osd")
+
+    status = engine_for(fake, tmp_path).readiness()
+
+    assert (status.ready, status.degraded) == (True, "orientation_data_not_loadable")
+
+
+def test_a_temporary_directory_that_is_not_there_is_the_engine_unavailable_with_a_reason(
+    fake, tmp_path
+):
+    fake.mode("tsv", SAMPLE_TSV)
+    engine = TesseractEngine(
+        Settings(
+            _env_file=None,
+            ocr_tesseract_binary=str(fake.path),
+            ocr_temp_dir=str(tmp_path / "not" / "there"),
+        )
+    )
+
+    with pytest.raises(OcrEngineUnavailableError) as refusal:
+        engine.recognize(PICTURE, ("eng",), Deadline(10))
+
+    assert refusal.value.details == {"reason": "temp_dir_unusable"}
+
+
 def test_without_the_engine_readiness_says_so_and_does_not_raise(tmp_path):
     engine = TesseractEngine(Settings(_env_file=None, ocr_tesseract_binary=str(tmp_path / "nope")))
 
@@ -423,6 +663,26 @@ def test_the_language_list_is_asked_for_once_not_on_every_request(fake, tmp_path
     for _ in range(5):
         engine.installed_languages()
 
+    assert len([c for c in fake.calls() if "--list-langs" in c["argv"]]) == 1
+
+
+def test_language_lists_asked_for_at_the_same_moment_start_one_process(fake, tmp_path):
+    """A cold cache and a burst of requests used to start one `--list-langs` each, outside the
+    gate. The first asks; the rest wait for its answer."""
+    fake.mode("eng,ind,osd")
+    engine = engine_for(fake, tmp_path)
+    start = threading.Barrier(8)
+    answers: list[frozenset[str]] = []
+
+    def ask() -> None:
+        start.wait(timeout=10)
+        answers.append(engine.installed_languages())
+
+    threads = [threading.Thread(target=ask) for _ in range(8)]
+    [thread.start() for thread in threads]
+    [thread.join(timeout=30) for thread in threads]
+
+    assert answers == [frozenset({"eng", "ind", "osd"})] * 8
     assert len([c for c in fake.calls() if "--list-langs" in c["argv"]]) == 1
 
 

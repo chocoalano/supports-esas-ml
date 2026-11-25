@@ -139,9 +139,13 @@ class PdfFile:
 
     def _native(self, page, text_page, with_words: bool) -> NativePage:  # noqa: ANN001
         count = text_page.count_chars()
-        text = text_page.get_text_range() if count else ""
+        # `surrogatepass`: half a surrogate pair (a broken /ToUnicode entry) stays in the string
+        # as one unit, so that the units below are counted exactly as PDFium counted them. It is
+        # not printable and is dropped with the other things that are not text.
+        text = text_page.get_text_range(errors="surrogatepass") if count else ""
         frame = _Frame(page)
-        matched = len(text) == count
+        places = self._places(text_page, text, count)
+        matched = places is not None
 
         lines: list[Line] = []
         words: list[Word] = []
@@ -177,7 +181,11 @@ class PdfFile:
             )
             words.clear()
 
-        for position, char in enumerate(text):
+        unit = 0
+        for char in text:
+            # A character outside the basic plane is two units of PDFium's text, and two of its
+            # characters: its box is both of theirs.
+            first, unit = unit, unit + (2 if ord(char) > 0xFFFF else 1)
             if char in "\r\n":
                 end_line()
                 continue
@@ -190,13 +198,41 @@ class PdfFile:
             visible += 1
             box = None
             if matched:
-                left, bottom, right, top = text_page.get_charbox(position)
-                box = frame.box(left, bottom, right, top)
+                box = _merge(
+                    [frame.box(*text_page.get_charbox(places[at])) for at in range(first, unit)]
+                )
             current.append((char, box))
 
         end_line()
 
         return NativePage(lines, visible, boxes_available=matched)
+
+    def _places(self, text_page, text: str, count: int) -> list[int] | range | None:  # noqa: ANN001
+        """For each UTF-16 unit of `text`, the index of the PDFium character it came from.
+
+        The two are not the same list. PDFium counts characters in UTF-16 units - an emoji is two
+        - and leaves some control characters (a NUL, the hyphen marks) out of the text while
+        still counting them. Comparing `len(text)` with the character count therefore failed for
+        one emoji or one NUL anywhere on a page, and the page lost every box it had. PDFium keeps
+        the mapping itself; it is asked, and what it says is checked before it is believed. None
+        when it cannot be established, and the page is then returned without boxes.
+        """
+        units = sum(2 if ord(char) > 0xFFFF else 1 for char in text)
+        lookup = getattr(self._pdfium.raw, "FPDFText_GetCharIndexFromTextIndex", None)
+        if lookup is None:  # a build without the mapping: only the plain case can be trusted
+            return range(count) if units == count == len(text) else None
+
+        if units == 0 or lookup(text_page, units) != -1:
+            return None  # PDFium's text is longer than what was decoded: not the same text
+        if units == count and lookup(text_page, units - 1) == count - 1:
+            return range(count)  # nothing left out, nothing doubled: one to one
+
+        places = [lookup(text_page, at) for at in range(units)]
+        rising = all(0 <= a < b < count for a, b in zip(places, places[1:], strict=False))
+        if not rising or not 0 <= places[0] < count:
+            return None
+
+        return places
 
     # -- a picture of the page -----------------------------------------------------------------
 

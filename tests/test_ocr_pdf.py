@@ -75,6 +75,63 @@ def test_brackets_and_backslashes_in_a_text_layer_come_back_as_written(tmp_path)
     assert page.lines[0].text == "Selisih (Rp) 50\\50"
 
 
+# -- characters PDFium counts differently from Python --------------------------------------------
+#
+# PDFium counts a text layer in UTF-16 units and leaves some control characters out of the text it
+# hands back; Python counts code points. One emoji (two units, one code point) or one NUL (a
+# character with a box and no text) used to make the two lengths differ, and the page then lost
+# every box it had - and, with a picture on it, was read a second time by the engine because
+# nothing could be painted out.
+
+PLAIN = ["ab", "Total 1.250.000"]
+
+
+def boxes_of(tmp_path, data):
+    with open_pdf(tmp_path, data) as pdf:
+        return pdf.native(0, with_words=True)
+
+
+def test_a_character_outside_the_basic_plane_does_not_cost_the_page_its_boxes(tmp_path):
+    plain = boxes_of(tmp_path, samples.digital_pdf(PLAIN))
+    emoji = boxes_of(
+        tmp_path,
+        samples.build_pdf([PdfPage(text=["a*", PLAIN[1]], to_unicode={"*": "\U0001f600"})]),
+    )
+
+    assert emoji.boxes_available
+    assert [line.text for line in emoji.lines] == ["a\U0001f600", PLAIN[1]]
+    assert emoji.lines[0].words[0].box is not None
+    # Everything after the emoji is where it would be without it: nothing slid along by a unit.
+    assert emoji.lines[1].box == plain.lines[1].box
+    assert [w.box for w in emoji.lines[1].words] == [w.box for w in plain.lines[1].words]
+    assert emoji.visible_chars == plain.visible_chars
+
+
+@pytest.mark.parametrize("dropped", ["\x00", "\x02\x03"], ids=["nul", "two-controls"])
+def test_a_control_character_pdfium_leaves_out_does_not_shift_or_cost_the_boxes(tmp_path, dropped):
+    plain = boxes_of(tmp_path, samples.digital_pdf(PLAIN))
+    control = boxes_of(tmp_path, samples.digital_pdf(["ab" + dropped, PLAIN[1]]))
+
+    assert control.boxes_available
+    assert [line.text for line in control.lines] == PLAIN
+    assert [w.box for w in control.lines[1].words] == [w.box for w in plain.lines[1].words]
+    assert all(w.box is not None for line in control.lines for w in line.words)
+
+
+def test_half_a_surrogate_pair_is_dropped_and_the_rest_keeps_its_place(tmp_path):
+    """A broken /ToUnicode entry: one unit of a pair. It is not text, and it must not make the
+    count of what is left differ from the count of its boxes."""
+    plain = boxes_of(tmp_path, samples.digital_pdf(PLAIN))
+    broken = boxes_of(
+        tmp_path,
+        samples.build_pdf([PdfPage(text=["ab*", PLAIN[1]], to_unicode={"*": "\ud83d"})]),
+    )
+
+    assert broken.boxes_available
+    assert [line.text for line in broken.lines] == PLAIN
+    assert [w.box for w in broken.lines[1].words] == [w.box for w in plain.lines[1].words]
+
+
 # -- the page ------------------------------------------------------------------------------------
 
 

@@ -85,11 +85,36 @@ class PdfPage:
     rotate: int = 0
     #: Where the first text line starts, in points from the bottom-left.
     text_origin: tuple[float, float] = (72, 700)
+    #: Size of the text and the distance between its lines, in points.
+    font_size: float = 14
+    leading: float = 22
+    #: What a character of `text` *means*, when it is not itself: {"*": "\U0001F600"} makes
+    #: every `*` on the page a character whose text is that emoji (a /ToUnicode map on the font),
+    #: which is how a PDF carries text outside Latin-1.
+    to_unicode: dict[str, str] | None = None
 
 
 def _escape(text: str) -> bytes:
     raw = text.encode("latin-1", errors="replace")
-    return raw.replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)")
+    raw = raw.replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)")
+    # A control character is written as an octal escape, so that a NUL in a line is a NUL in the
+    # PDF's string and not an end of line some reader normalised.
+    return b"".join(b"\\%03o" % byte if byte < 0x20 else bytes([byte]) for byte in raw)
+
+
+def _to_unicode_cmap(mapping: dict[str, str]) -> bytes:
+    rows = b" ".join(
+        # `surrogatepass`: a test may map a character to half a pair, as a broken PDF does.
+        b"<%02X> <%s>"
+        % (ord(code), meaning.encode("utf-16-be", "surrogatepass").hex().upper().encode())
+        for code, meaning in mapping.items()
+    )
+
+    return (
+        b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Suite def "
+        b"/CMapType 2 def 1 begincodespacerange <00> <FF> endcodespacerange "
+        b"%d beginbfchar " % len(mapping) + rows + b" endbfchar endcmap end end"
+    )
 
 
 def build_pdf(pages: list[PdfPage]) -> bytes:
@@ -107,7 +132,15 @@ def build_pdf(pages: list[PdfPage]) -> bytes:
 
     for page in pages:
         content = b""
-        resources = f"/Font << /F1 {font} 0 R >>"
+        page_font = font
+        if page.to_unicode:
+            cmap = _to_unicode_cmap(page.to_unicode)
+            table = add(f"<< /Length {len(cmap)} >>\nstream\n".encode() + cmap + b"\nendstream")
+            page_font = add(
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica "
+                + f"/ToUnicode {table} 0 R >>".encode()
+            )
+        resources = f"/Font << /F1 {page_font} 0 R >>"
 
         if page.image is not None:
             height, width = page.image.shape
@@ -128,7 +161,9 @@ def build_pdf(pages: list[PdfPage]) -> bytes:
         for index, line in enumerate(page.text):
             x, y = page.text_origin
             content += (
-                b"BT /F1 14 Tf %d %d Td (" % (x, y - index * 22) + _escape(line) + b") Tj ET\n"
+                f"BT /F1 {page.font_size:g} Tf {x:g} {y - index * page.leading:g} Td (".encode()
+                + _escape(line)
+                + b") Tj ET\n"
             )
 
         body = add(f"<< /Length {len(content)} >>\nstream\n".encode() + content + b"endstream")

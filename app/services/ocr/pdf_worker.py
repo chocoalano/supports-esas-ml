@@ -9,8 +9,10 @@ parent that kills it - with its whole process group - when the time is up or the
 gone. What it can do is answer questions about one file.
 
 The protocol is one JSON object per line on stdin, one JSON line per answer on a private copy
-of stdout, followed by raw bytes when the answer is a picture. Standard output and error are
-pointed at /dev/null first: nothing a library prints can corrupt a frame or reach a log.
+of stdout, followed by a frame of raw bytes when the answer can be large: a picture, or the
+text of a page (JSON, in the frame and not in the line - the line is small and its limit is
+fixed, while the frame's is the deployment's own). Standard output and error are pointed at
+/dev/null first: nothing a library prints can corrupt a frame or reach a log.
 """
 
 from __future__ import annotations
@@ -88,13 +90,17 @@ def main(argv: list[str] | None = None) -> None:
                 )
             elif op == "native" and pdf is not None:
                 page = pdf.native(int(request["index"]), with_words=bool(request["words"]))
+                body = {
+                    "lines": [pdf_wire.line_to(ln) for ln in page.lines],
+                    "visible": page.visible_chars,
+                    "boxes": page.boxes_available,
+                }
+                # In the frame: a page of fourteen thousand words is over a megabyte of JSON,
+                # which the header line may not be.
                 reply(
                     ok=True,
-                    result={
-                        "lines": [pdf_wire.line_to(ln) for ln in page.lines],
-                        "visible": page.visible_chars,
-                        "boxes": page.boxes_available,
-                    },
+                    result={"framed": "json"},
+                    binary=json.dumps(body, separators=(",", ":")).encode(),
                 )
             elif op == "render" and pdf is not None:
                 white_out = [Box(*b) for b in request.get("white_out") or []]

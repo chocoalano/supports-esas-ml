@@ -51,6 +51,7 @@ from app.services.ocr.lifecycle import Deadline
 from app.services.ocr.pdf import PageInfo, PdfFile
 from app.services.ocr.pdf_isolated import IsolatedPdfFile
 from app.services.ocr.types import Box, Line, Page
+from app.services.ocr.workdir import private_directory
 
 logger = logging.getLogger(__name__)
 
@@ -215,7 +216,7 @@ class OcrService:
                 details={"reason": "language_data_missing", "languages": missing},
             )
 
-        workdir = Path(tempfile.mkdtemp(prefix="fsa-ocr-", dir=settings.ocr_temp_dir or None))
+        workdir = private_directory(settings.ocr_temp_dir)
         try:
             os.chmod(workdir, 0o700)  # `mkdtemp` already does; stated, not assumed
             path = workdir / "document"  # a name this service chose; the client's is never used
@@ -387,6 +388,15 @@ class OcrService:
             )
 
         if info.image_coverage >= HYBRID_IMAGE_COVERAGE:
+            if not native.boxes_available:
+                # Nothing can be painted out of the render, so the engine would be given the
+                # page with its text layer still on it - and would read every line of it again.
+                warnings.append(
+                    "Pictures on this page were not read: its text layer has no positions, so "
+                    "the text could not be kept out of the picture and would be read twice."
+                )
+                return _page(number, "native", native.lines, warnings)
+
             extra = self._read_pictures_on_text_page(
                 pdf, index, info, native.lines, params, deadline, budget
             )

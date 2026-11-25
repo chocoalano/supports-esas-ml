@@ -19,6 +19,7 @@ from app.api.deps import (
     get_semantic_scorer,
     get_stt_engine,
 )
+from app.api.request_id import OcrRequestId
 from app.api.routes import health, liveness, ocr, ocr_fields, speech, verify
 from app.core.config import RuntimeRole, Settings, get_settings, ocr_profile_overrides
 from app.core.errors import register_exception_handlers
@@ -27,6 +28,7 @@ from app.services.face_readiness import blocking, describe, face_startup_problem
 from app.services.ocr.factory import library_problem
 from app.services.ocr.fields.semantic import semantic_problem
 from app.services.ocr.service import sweep_stale_workdirs
+from app.services.ocr.workdir import workdir_problem
 from app.services.speech.providers import stt_provisioning_problem
 
 logger = logging.getLogger(__name__)
@@ -192,12 +194,23 @@ def _start_ocr(settings: Settings) -> None:
         )
 
     status = get_ocr_engine().readiness()
-    problem = library_problem() or (None if status.ready else status.reason)
+    problem = (
+        library_problem()
+        or workdir_problem(settings.ocr_temp_dir)
+        or (None if status.ready else status.reason)
+    )
     if problem:
         logger.error(
             "OCR is enabled but cannot read documents: %s. Requests will be refused with 503 "
             "until this is fixed. See scripts/provision_ocr_languages.py.",
             problem,
+        )
+    elif status.degraded:
+        logger.warning(
+            "OCR reads documents, but not as configured: %s. FSA_OCR_AUTO_ROTATE is on and the "
+            "engine has no `osd` data, so a page lying on its side is read as it lies. Provision "
+            "it with scripts/provision_ocr_languages.py, or turn FSA_OCR_AUTO_ROTATE off.",
+            status.degraded,
         )
 
     _start_semantic(settings)
@@ -285,6 +298,10 @@ def create_app() -> FastAPI:
         # An oversized upload or a full queue is answered from the request's head, before the
         # framework has taken the body in. Only an OCR runtime has it.
         app.add_middleware(OcrAdmission, prefix=settings.api_prefix)
+        # Added after it, so it wraps it: the early 413 and 503 carry the request id as well,
+        # like every other answer under /ocr/ - a refusal is the answer a caller most needs to
+        # match with a log line.
+        app.add_middleware(OcrRequestId, prefix=settings.api_prefix)
 
     app.add_middleware(
         CORSMiddleware,

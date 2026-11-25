@@ -12,6 +12,7 @@ import os
 import re
 import stat
 
+import numpy as np
 import pytest
 
 from app.api.deps import get_ocr_engine
@@ -157,6 +158,80 @@ def test_the_callers_request_id_is_kept_when_sane_and_replaced_when_not(ocr_clie
     assert kept.json()["request_id"] == "trace-0001.abc"
     assert kept.headers["x-request-id"] == "trace-0001.abc"
     assert re.fullmatch(r"[0-9a-f]{32}", junk.json()["request_id"])
+
+
+# An answer that is an error is the one a caller most needs to match with a log line - and it
+# was the one without the id: the header was set on a response object that an exception throws
+# away. Measured: a 422 sent with `X-Request-ID: corr-12345678` came back with no such header,
+# while the log said `request_id=corr-12345678`.
+
+BAD_DOCUMENT = {"file": ("a.png", b"not a document at all", "image/png")}
+
+
+def test_a_refusal_carries_the_request_id_the_log_line_has(ocr_client, caplog):
+    with caplog.at_level("INFO", logger="app.api.routes.ocr"):
+        refused = ocr_client.post(
+            EXTRACT, files=BAD_DOCUMENT, headers={"X-Request-ID": "corr-12345678"}
+        )
+
+    assert refused.status_code == 422
+    assert refused.headers["x-request-id"] == "corr-12345678"
+    assert "request_id=corr-12345678" in caplog.text
+
+
+def test_a_refusal_with_no_id_from_the_caller_carries_the_one_this_service_made(
+    ocr_client, caplog
+):
+    with caplog.at_level("INFO", logger="app.api.routes.ocr"):
+        refused = ocr_client.post(EXTRACT, files=BAD_DOCUMENT)
+
+    made = refused.headers["x-request-id"]
+    assert re.fullmatch(r"[0-9a-f]{32}", made)
+    assert f"request_id={made}" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("headers", "data", "status"),
+    [
+        ({"X-API-Key": "not-the-key"}, {}, 401),  # refused by the guard, before the route
+        ({}, {"detail": "everything"}, 422),  # refused by the form's own validation
+        ({}, {"languages": "xyz"}, 422),  # refused by the route, before the document
+    ],
+    ids=["unknown-key", "invalid-form", "unknown-language"],
+)
+def test_every_kind_of_refusal_carries_a_request_id(ocr_client, headers, data, status):
+    refused = ocr_client.post(
+        EXTRACT,
+        files={"file": ("a.png", FAKTUR, "image/png")},
+        data=data,
+        headers={"X-Request-ID": "corr-87654321", **headers},
+    )
+
+    assert refused.status_code == status
+    assert refused.headers["x-request-id"] == "corr-87654321"
+
+
+def test_a_request_id_that_is_not_sane_is_never_echoed_back(ocr_client):
+    refused = ocr_client.post(EXTRACT, files=BAD_DOCUMENT, headers={"X-Request-ID": "a b c"})
+
+    assert re.fullmatch(r"[0-9a-f]{32}", refused.headers["x-request-id"])
+
+
+def test_field_extraction_refusals_carry_the_request_id_by_the_same_means(ocr_client):
+    """Not a line in that route: every answer under /ocr/ gets its id in one place."""
+    refused = ocr_client.post(
+        "/api/v1/ocr/extract-fields",
+        files=BAD_DOCUMENT,
+        data={"schema": "this is not json"},
+        headers={"X-Request-ID": "corr-fields-01"},
+    )
+
+    assert refused.status_code == 422
+    assert refused.headers["x-request-id"] == "corr-fields-01"
+
+
+def test_a_route_that_is_not_ocr_is_given_no_request_id(ocr_client):
+    assert "x-request-id" not in ocr_client.get("/api/v1/health").headers
 
 
 # -- languages -----------------------------------------------------------------------------------
@@ -427,6 +502,34 @@ def test_an_answer_larger_than_the_limit_is_an_error_not_a_cut_down_answer(
     assert error_of(response)["details"] == {"limit": "response_bytes", "max": 400}
 
 
+def test_the_answer_limit_is_in_bytes_as_its_name_says_not_in_characters(
+    ocr_settings, ocr_engine
+):
+    """The limit was compared with the length of a string. Text outside ASCII is two to four
+    bytes a character on the wire: measured, a 3000-"byte" limit let 4531 bytes through."""
+    accented = samples.digital_pdf(["\xe9\xe8\xea\xeb " * 12] * 20)  # 960 two-byte characters
+
+    with make_ocr_client(ocr_settings, ocr_engine) as client:
+        free = post_document(client, accented, detail="page", mode="native")
+    characters, on_the_wire = len(free.text), len(free.content)
+    assert free.status_code == 200 and on_the_wire > characters + 500
+
+    between = (characters + on_the_wire) // 2  # more than its characters, fewer than its bytes
+    with make_ocr_client(limited(ocr_settings, ocr_max_response_bytes=between), ocr_engine) as c:
+        refused = post_document(c, accented, detail="page", mode="native")
+    with make_ocr_client(
+        limited(ocr_settings, ocr_max_response_bytes=on_the_wire + 16), ocr_engine
+    ) as c:
+        allowed = post_document(c, accented, detail="page", mode="native")
+
+    assert refused.status_code == 413
+    assert error_of(refused)["details"] == {"limit": "response_bytes", "max": between}
+    assert allowed.status_code == 200
+    assert len(allowed.content) <= on_the_wire + 16  # what was measured is what was sent
+    assert allowed.headers["content-type"] == "application/json"
+    assert allowed.headers["x-request-id"] == allowed.json()["request_id"]
+
+
 # -- reading a PDF -------------------------------------------------------------------------------
 
 
@@ -526,6 +629,17 @@ def test_a_page_turned_by_the_pdf_is_read_as_displayed(ocr_client, ocr_engine):
     assert ocr_engine.reads[0][1] == pytest.approx((2550, 3300), abs=1)
 
 
+@pytest.mark.parametrize("size", [(1, 2000), (2000, 1), (5, 9000)])
+def test_a_picture_that_is_all_length_is_a_page_with_no_text_not_a_500(ocr_client, size):
+    """A 101-byte PNG one pixel wide used to take the request down with OpenCV's assertion."""
+    strip = np.full(size[::-1], 255, np.uint8)
+
+    response = post_document(ocr_client, samples.png(strip), "strip.png", "image/png")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["data"][0]["status"] == "no_text"
+
+
 # -- text inside pictures on a page that also has text ------------------------------------------
 
 
@@ -575,6 +689,73 @@ def test_the_text_layer_is_painted_out_before_the_pictures_are_read(ocr_client, 
     assert plain[region].min() < 100  # the text was there in the page
     assert given[region].min() == 255  # and is gone from what the engine was given
     assert given.min() < 100  # but the picture's ink is still there to be read
+
+
+def test_an_emoji_in_the_text_layer_does_not_stop_the_text_being_painted_out(
+    ocr_client, ocr_engine
+):
+    """One character outside the basic plane used to leave the page without a single box: there
+    was nothing to paint out, and the engine read the whole text layer a second time."""
+    import tempfile
+    from pathlib import Path
+
+    from app.services.ocr.pdf import PdfFile
+
+    picture = samples.render_text(["Faktur INV/2026/001", "Total"], size=(1600, 900))
+    lines = [NATIVE_LINES[0], NATIVE_LINES[1] + " *"]
+    box_of = (72, 200, 400, 225)
+    data = samples.build_pdf(
+        [PdfPage(text=lines, image=picture, image_box=box_of, to_unicode={"*": "\U0001f600"})]
+    )
+    twin = samples.build_pdf([PdfPage(text=lines, image=picture, image_box=box_of)])
+
+    (page,) = post_document(ocr_client, data).json()["data"]
+
+    # Where the first line stands, taken from the same page without the emoji.
+    work = Path(tempfile.mkdtemp()) / "document"
+    work.write_bytes(twin)
+    with PdfFile(work) as pdf:
+        box = pdf.native(0, with_words=False).lines[0].box
+    given = ocr_engine.images[0]
+    height, width = given.shape
+    region = (
+        slice(int(box.y * height), int((box.y + box.height) * height)),
+        slice(int(box.x * width), int((box.x + box.width) * width)),
+    )
+    assert given[region].min() == 255  # the text layer is gone from what the engine was given
+    assert page["method"] == "hybrid"
+    assert not any("Positions are unavailable" in w for w in page["warnings"])
+
+
+def test_a_text_layer_without_positions_is_never_read_again_as_a_picture(
+    ocr_settings, ocr_engine, monkeypatch
+):
+    """With no box to paint out, reading the pictures means reading the page - and every line
+    of its text layer a second time. The pictures are left unread and the page says so."""
+    from app.services.ocr import pdf as pdf_module
+
+    real = pdf_module.PdfFile.native
+
+    def without_boxes(self, index, *, with_words):
+        page = real(self, index, with_words=with_words)
+        for line in page.lines:
+            line.box = None
+            for word in line.words:
+                word.box = None
+        page.boxes_available = False
+        return page
+
+    monkeypatch.setattr(pdf_module.PdfFile, "native", without_boxes)
+    picture = samples.render_text(["Faktur INV/2026/001", "Total"], size=(1600, 900))
+
+    with make_ocr_client(limited(ocr_settings, ocr_pdf_isolation="off"), ocr_engine) as client:
+        (page,) = post_document(client, hybrid_pdf(picture)).json()["data"]
+
+    assert ocr_engine.reads == []  # the engine was not given the page at all
+    assert page["method"] == "native"
+    assert page["text"] == "\n".join(NATIVE_LINES)
+    assert any("Pictures on this page were not read" in w for w in page["warnings"])
+    assert any("Positions are unavailable" in w for w in page["warnings"])
 
 
 def test_a_picture_with_nothing_readable_in_it_leaves_the_page_native(ocr_settings):
@@ -820,6 +1001,151 @@ def test_the_readiness_probe_needs_no_key_and_says_only_whether_and_why_not(ocr_
     assert (broken.status_code, broken.json()["reason"]) == (503, "language_data_missing")
     assert (disabled.status_code, disabled.json()["reason"]) == (503, "disabled")
     assert "/" not in json.dumps(broken.json())  # no path, no library message
+
+
+def test_the_readiness_probe_asks_the_engine_from_a_thread_not_from_the_event_loop(ocr_settings):
+    """The engine's answers are child processes (`--version`, `--list-langs`, 10 and 15 seconds
+    of timeout). Asked from the event loop they stopped every other request for as long as they
+    took - measured: a 2 s `--list-langs` held a concurrent /health for 1.8 s - on a route that
+    needs no key."""
+    import asyncio
+
+    seen: list[tuple[str, str]] = []
+
+    class Watching(FakeOcrEngine):
+        def _note(self, what: str) -> None:
+            try:
+                asyncio.get_running_loop()
+                seen.append((what, "event loop"))
+            except RuntimeError:
+                seen.append((what, "thread"))
+
+        def version(self):
+            self._note("version")
+            return super().version()
+
+        def readiness(self):
+            self._note("readiness")
+            return super().readiness()
+
+    with make_ocr_client(ocr_settings, Watching()) as client:
+        assert client.get("/api/v1/ocr/ready").status_code == 200
+
+    assert {what for what, _ in seen} == {"version", "readiness"}
+    assert {where for _, where in seen} == {"thread"}
+
+
+def test_probes_that_arrive_together_are_answered_one_at_a_time(ocr_settings):
+    """Nobody needs a key to probe. Eight at once must not be eight threads waiting on eight
+    child processes: one asks, the others wait on the loop and find the answer cached."""
+    import threading
+    import time
+
+    import anyio
+    import httpx
+
+    inside = {"now": 0, "most": 0}
+    guard = threading.Lock()
+
+    class Slow(FakeOcrEngine):
+        def readiness(self):
+            with guard:
+                inside["now"] += 1
+                inside["most"] = max(inside["most"], inside["now"])
+            time.sleep(0.05)
+            with guard:
+                inside["now"] -= 1
+            return super().readiness()
+
+    app = make_ocr_client(ocr_settings, Slow()).app
+    codes: list[int] = []
+
+    async def probe(client: httpx.AsyncClient) -> None:
+        codes.append((await client.get("/api/v1/ocr/ready")).status_code)
+
+    async def main() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with (
+            httpx.AsyncClient(transport=transport, base_url="http://ocr") as client,
+            anyio.create_task_group() as group,
+        ):
+            for _ in range(8):
+                group.start_soon(probe, client)
+
+    anyio.run(main)
+
+    assert codes == [200] * 8
+    assert inside["most"] == 1
+
+
+# A wrong FSA_OCR_TEMP_DIR - a directory that is not there, or one the unit's sandbox made
+# read-only - used to leave the probe saying "ready" while every request was a plain-text 500.
+
+
+@pytest.fixture(params=["missing", "a_file", "read_only"])
+def unusable_temp_dir(request, tmp_path):
+    if request.param == "missing":
+        return tmp_path / "not" / "there"
+    if request.param == "a_file":
+        (tmp_path / "file").write_text("not a directory")
+        return tmp_path / "file"
+    if os.geteuid() == 0:
+        pytest.skip("root writes anywhere")
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o500)
+    request.addfinalizer(lambda: locked.chmod(0o700))
+    return locked
+
+
+def test_a_working_directory_that_cannot_be_used_makes_the_probe_say_so(
+    ocr_settings, unusable_temp_dir
+):
+    settings = limited(ocr_settings, ocr_temp_dir=str(unusable_temp_dir))
+
+    with make_ocr_client(settings, FakeOcrEngine()) as client:
+        probe = client.get("/api/v1/ocr/ready")
+
+    assert (probe.status_code, probe.json()["reason"]) == (503, "temp_dir_unusable")
+    assert "/" not in json.dumps(probe.json())  # the reason, never the path
+
+
+def test_a_working_directory_that_cannot_be_used_is_a_503_with_a_reason_not_a_500(
+    ocr_settings, unusable_temp_dir
+):
+    settings = limited(ocr_settings, ocr_temp_dir=str(unusable_temp_dir))
+
+    with make_ocr_client(settings, FakeOcrEngine(), raise_server_exceptions=False) as client:
+        response = post_document(client, FAKTUR, "faktur.png", "image/png")
+
+    assert response.status_code == 503, response.text
+    assert error_of(response)["code"] == "ocr_engine_unavailable"
+    assert error_of(response)["details"] == {"reason": "temp_dir_unusable"}
+    assert str(unusable_temp_dir) not in response.text
+
+
+def test_a_usable_working_directory_is_left_as_it_was_by_the_probe(ocr_settings):
+    from pathlib import Path
+
+    with make_ocr_client(ocr_settings, FakeOcrEngine()) as client:
+        assert client.get("/api/v1/ocr/ready").status_code == 200
+
+    assert list(Path(ocr_settings.ocr_temp_dir).iterdir()) == []
+
+
+def test_an_engine_that_cannot_turn_pages_is_ready_and_says_what_is_missing(ocr_settings):
+    class NoOrientation(FakeOcrEngine):
+        def readiness(self):
+            from app.services.ocr.engine import EngineReadiness
+
+            return EngineReadiness(True, None, ("eng", "ind"), degraded="orientation_data_missing")
+
+    with make_ocr_client(ocr_settings, NoOrientation()) as client:
+        probe = client.get("/api/v1/ocr/ready")
+
+    assert probe.status_code == 200
+    assert probe.json()["status"] == "ready"
+    assert probe.json()["reason"] == "orientation_data_missing"
 
 
 def test_a_departed_client_error_is_a_499_with_its_own_code():
