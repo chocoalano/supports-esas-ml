@@ -37,6 +37,7 @@ from app.services.ocr.fields.normalize import (
     ValueRejected,
     date_order_of,
     date_spans,
+    datetime_span,
     find_dates,
     normalize,
     number_style_of,
@@ -643,12 +644,17 @@ class FieldEngine:
             return Read(cand, reason=exc.reason, refs=refs)
 
         if family(spec) == "date" and len(refs) == 1:
-            hits = find_dates(text, st.ctx.date_order)
-            if hits:
+            # The evidence is the value and nothing around it - found the way the value was read
+            # (the field's own date order), and for a datetime with its time: evidence that has
+            # lost the time is evidence of a date, and re-deriving the value from it fails.
+            if spec.type == "datetime":
+                span = datetime_span(spec, text, st.ctx)
+            else:
+                hits = find_dates(text, date_order_of(spec, st.ctx))
+                span = (hits[0].start, hits[0].end) if hits else None
+            if span is not None:
                 base = refs[0]
-                refs = [
-                    Ref(base.page, base.line, base.start + hits[0].start, base.start + hits[0].end)
-                ]
+                refs = [Ref(base.page, base.line, base.start + span[0], base.start + span[1])]
 
         return Read(cand, normalized.value, None, (*normalized.steps, *steps), refs)
 
@@ -785,7 +791,8 @@ class FieldEngine:
         for line in st.doc.lines:
             st.tick()
             if family(spec) == "date":
-                spans = [(h.start, h.end) for h in find_dates(line.text, st.ctx.date_order)]
+                order = date_order_of(spec, st.ctx)
+                spans = [(h.start, h.end) for h in find_dates(line.text, order)]
             else:
                 spans = [(m.start(), m.end()) for m in _NUMBER_TOKEN.finditer(line.text)]
 

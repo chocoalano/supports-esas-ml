@@ -48,7 +48,18 @@ _DAY_MONTH = re.compile(
 _MONTH_DAY = re.compile(
     rf"\b({_MONTH})\b\.?\s*(\d{{1,2}})(?:st|nd|rd|th)?,?\s+(\d{{4}})(?!\d)", re.I
 )
-_TIME = re.compile(r"(?<![\d:.])(\d{1,2})[:.](\d{2})(?:[:.](\d{2}))?\s*(AM|PM)?(?![\d])", re.I)
+#: `10:30`, `10.30`, `10:30:05`, `9:30 PM`. Not a piece of a longer run of figures (`1.500.000`,
+#: `12:30:45:10`), and a meridiem is a word of its own: `13:30 Ambon` is half past one in Ambon.
+_TIME = re.compile(
+    r"(?<!\d)(?<!\d[:.,])(\d{1,2})[:.](\d{2})(?:[:.](\d{2}))?(?!\d)(?![:.,]\d)"
+    r"(?:\s*(AM|PM)(?![A-Za-z]))?",
+    re.I,
+)
+#: What may stand between a date and the time written after it: a space, a comma, the `T` of an
+#: ISO timestamp, a dash, or a word that says "at".
+_DATE_TO_TIME = re.compile(r"\s*,?\s*(?:T|(?:pukul|pkl\.?|jam|at|@|[-\u2013])\s*)?", re.I)
+#: ...and between a time and the date written after it.
+_TIME_TO_DATE = re.compile(r"\s*,?\s*(?:(?:tanggal|tgl\.?|on)\s+)?", re.I)
 _ZONE = re.compile(r"\s*(Z|[+-]\d{2}:?\d{2}|WIB|WITA|WIT|UTC|GMT)(?![A-Za-z])", re.I)
 _ZONES = {"WIB": 7, "WITA": 8, "WIT": 9, "UTC": 0, "GMT": 0, "Z": 0}
 
@@ -205,12 +216,63 @@ def date_spans(text: str, order: str | None) -> list[tuple[int, int]]:
     return [(hit.start, hit.end) for hit in _scan(text, order)]
 
 
+def _times(text: str) -> list[tuple[re.Match, re.Match | None]]:
+    """Everything in `text` written like a time, each with the zone that follows it. An offset
+    (`+07:00`) is part of the time it follows, not a second time - but `08:00-17:00` is a range:
+    a minus and a time after hours and minutes is an offset only in a full timestamp (one with
+    seconds, or joined to its date by `T`)."""
+    found: list[tuple[re.Match, re.Match | None]] = []
+    position = 0
+    while (clock := _TIME.search(text, position)) is not None:
+        zone = _ZONE.match(text, clock.end())
+        timestamp = clock[3] or text[max(clock.start() - 1, 0) : clock.start()] in ("T", "t")
+        if zone and zone[1].startswith("-") and ":" in zone[1] and not timestamp:
+            zone = None
+        found.append((clock, zone))
+        position = (zone or clock).end()
+
+    return found
+
+
 def _datetime(spec: FieldSpec, text: str, ctx: Context) -> Normalized:
+    return _read_datetime(spec, text, ctx)[0]
+
+
+def datetime_span(spec: FieldSpec, text: str, ctx: Context) -> tuple[int, int] | None:
+    """Where the date and its time stand in `text`, or None if it does not read as a datetime."""
+    try:
+        return _read_datetime(spec, text, ctx)[1]
+    except ValueRejected:
+        return None
+
+
+def _read_datetime(
+    spec: FieldSpec, text: str, ctx: Context
+) -> tuple[Normalized, tuple[int, int]]:
+    """A date and *its* time: the one time in the text, written next to the date.
+
+    Nothing is picked. Two times are a range or a schedule (`08:00 - 17:00`), and which of them
+    is meant is not on the page; a time-shaped figure that does not stand next to the date
+    (`Rp 10.50`, `No. 12.34`) is somebody else's number. Both are refusals with a reason.
+    """
     hit = _one_date(text, _order(spec, ctx))
-    rest = text[: hit.start] + " " + text[hit.end :]
-    clock = _TIME.search(rest)
-    if clock is None:
+    before, after = text[: hit.start], text[hit.end :]
+    leading, trailing = _times(before), _times(after)
+    if not leading and not trailing:
         raise ValueRejected("no_time")
+    if len(leading) + len(trailing) > 1:
+        raise ValueRejected("multiple_times")
+
+    if trailing:
+        clock, zone = trailing[0]
+        if not _DATE_TO_TIME.fullmatch(after, 0, clock.start()):
+            raise ValueRejected("time_not_next_to_date")
+        start, end = hit.start, hit.end + (zone or clock).end()
+    else:
+        clock, zone = leading[0]
+        if not _TIME_TO_DATE.fullmatch(before, (zone or clock).end()):
+            raise ValueRejected("time_not_next_to_date")
+        start, end = clock.start(), hit.end
 
     hour, minute = int(clock[1]), int(clock[2])
     second = int(clock[3]) if clock[3] else 0
@@ -224,7 +286,6 @@ def _datetime(spec: FieldSpec, text: str, ctx: Context) -> Normalized:
 
     tzinfo = None
     steps = [*hit.steps, "datetime"]
-    zone = _ZONE.match(rest, clock.end())
     if zone:
         token = zone[1].upper()
         if token in _ZONES:
@@ -242,7 +303,7 @@ def _datetime(spec: FieldSpec, text: str, ctx: Context) -> Normalized:
         hit.value.year, hit.value.month, hit.value.day, hour, minute, second, 0, tzinfo
     )
 
-    return Normalized(value, tuple(steps))
+    return Normalized(value, tuple(steps)), (start, end)
 
 
 # --- numbers -----------------------------------------------------------------------------------
