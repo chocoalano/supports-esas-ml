@@ -813,6 +813,14 @@ class Settings(BaseSettings):
         The legacy thresholds are never silently kept for a model they were not measured on.
         """
         if isinstance(data, dict) and data.get("face_provider", "opencv_sface") == "opencv_sface":
+            # The frame threshold follows the match threshold - as it does when a request
+            # sends one - unless it was given too. FSA_MATCH_THRESHOLD=0.38 alone used
+            # to leave frames counted at the provider's 0.35: a stricter score with
+            # every frame still a "match", which is what `match_ratio` is there to
+            # prevent. Only here: the legacy provider keeps what it shipped with.
+            if "match_threshold" in data:
+                data.setdefault("frame_match_threshold", data["match_threshold"])
+
             for name, value in FACE_OPENCV_DEFAULTS.items():
                 data.setdefault(name, list(value) if isinstance(value, list) else value)
 
@@ -1139,11 +1147,21 @@ def face_provider_overrides(settings: Settings) -> dict[str, tuple[object, objec
     if settings.face_provider != "opencv_sface":
         return {}
 
-    return {
+    overridden = {
         name: (getattr(settings, name), default)
         for name, default in FACE_OPENCV_DEFAULTS.items()
         if getattr(settings, name) != default
     }
+    # A frame threshold equal to an overridden match threshold says nothing the match
+    # threshold's own line does not: it followed it (`_apply_face_provider`), or was
+    # set to the same number. Named only when it is a number of its own.
+    if (
+        "match_threshold" in overridden
+        and settings.frame_match_threshold == settings.match_threshold
+    ):
+        overridden.pop("frame_match_threshold", None)
+
+    return overridden
 
 
 def face_config_problems(settings: Settings) -> list[str]:

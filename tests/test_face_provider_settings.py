@@ -98,6 +98,54 @@ def test_a_dotenv_copied_from_the_old_example_would_have_carried_its_numbers_acr
     assert "min_det_score" in face_provider_overrides(s)  # ... and the engine says so at load
 
 
+# --- the frame threshold follows the match threshold ------------------------------------------
+#
+# A request that sends `match_threshold` moves the per-frame cut-off with it: left behind, a
+# stricter score would still have every frame counted as a match and `match_ratio` would stop
+# meaning anything. A threshold set in the environment did not: FSA_MATCH_THRESHOLD=0.38 gave
+# match 0.38 with frames still counted at the provider's own 0.35.
+
+
+def test_a_match_threshold_the_operator_gave_takes_the_frame_threshold_with_it():
+    s = make(match_threshold=0.45)
+
+    assert (s.match_threshold, s.frame_match_threshold) == (0.45, 0.45)
+
+
+def test_it_does_from_the_environment_too(monkeypatch):
+    monkeypatch.setenv("FSA_MATCH_THRESHOLD", "0.45")
+
+    assert make().frame_match_threshold == 0.45
+
+
+def test_a_frame_threshold_the_operator_gave_is_the_operators():
+    s = make(match_threshold=0.45, frame_match_threshold=0.4)
+
+    assert (s.match_threshold, s.frame_match_threshold) == (0.45, 0.4)
+
+
+def test_a_frame_threshold_given_alone_moves_nothing_else():
+    s = make(frame_match_threshold=0.4)
+
+    assert s.match_threshold == FACE_OPENCV_DEFAULTS["match_threshold"]
+
+
+def test_a_frame_threshold_that_only_followed_is_not_named_as_a_second_override():
+    """The warning at load lists what the operator gave. It gave one number."""
+    assert set(face_provider_overrides(make(match_threshold=0.45))) == {"match_threshold"}
+    assert set(face_provider_overrides(make(match_threshold=0.45, frame_match_threshold=0.4))) == {
+        "match_threshold",
+        "frame_match_threshold",
+    }
+
+
+def test_the_engine_this_service_shipped_with_is_left_as_it_shipped():
+    """Not carried over to it: a deployment that names it gets the verdicts it always got."""
+    legacy = make(face_provider="insightface", match_threshold=0.5)
+
+    assert (legacy.match_threshold, legacy.frame_match_threshold) == (0.5, 0.38)
+
+
 # --- what it will not be asked for -----------------------------------------------------------
 
 
