@@ -585,8 +585,10 @@ class FieldEngine:
         if not is_critical(spec, chosen.value):
             return False
 
+        # `is not None`, not truthiness: a word read with a confidence of exactly 0.0 has a
+        # figure, and it is the lowest one there is.
         floor = min(
-            (st.doc.min_confidence_of(ref) for ref in chosen.refs if st.doc.min_confidence_of(ref)),
+            (c for ref in chosen.refs if (c := st.doc.min_confidence_of(ref)) is not None),
             default=None,
         )
 
