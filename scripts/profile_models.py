@@ -106,6 +106,7 @@ STT = """
 import wave, struct, math, tempfile
 from pathlib import Path
 from app.core.config import Settings
+from app.services.speech.audio import decode_audio
 from app.services.speech.stt import TranscribeOptions
 result["imports_mib"] = round(footprint_mib(), 1)
 from app.services.speech.providers.faster_whisper import FasterWhisperEngine
@@ -120,7 +121,7 @@ if not path:
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
         w.writeframes(b"".join(struct.pack("<h", int(8000 * math.sin(2 * math.pi * 220 * i / 16000))) for i in range(16000 * 5)))
 cpu = time.process_time(); t = time.perf_counter()
-engine.transcribe(Path(path), TranscribeOptions(language=None))
+engine.transcribe(decode_audio(Path(path), max_seconds=300).audio, TranscribeOptions(language=None))
 result["transcribe_s"] = round(time.perf_counter() - t, 2)
 result["transcribe_cpu_s"] = round(time.process_time() - cpu, 2)
 result["after_inference_mib"] = round(footprint_mib(), 1)

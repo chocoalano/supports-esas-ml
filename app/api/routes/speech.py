@@ -2,21 +2,36 @@
 
 Nothing in this module knows which provider does the work, or what a provider
 calls a voice. Every route is behind `GuardDep`, the two GETs included - they
-are cheap, and that is exactly why they are easy to forget.
+are cheap, and that is exactly why they are easy to forget. The one exception is
+`/speech/ready`, open for the reason `/health` is: what asks it has no key.
 """
 
 from __future__ import annotations
 
+import re
+from collections.abc import Callable
 from typing import Annotated
 
 from fastapi import APIRouter, Form, Request, Response
+from fastapi.responses import JSONResponse
 
-from app.api.deps import GuardDep, SettingsDep, SttServiceDep, TtsEnabledDep, TtsServiceDep
-from app.core.config import PROSODY_RANGE
+from app.api.deps import (
+    GuardDep,
+    SettingsDep,
+    SttServiceDep,
+    TtsEnabledDep,
+    TtsServiceDep,
+    engine_for_probe,
+    get_stt_engine,
+    get_tts_engine,
+)
+from app.core.config import PROSODY_RANGE, Settings
 from app.core.disconnect import until_disconnect
 from app.schemas.speech import (
+    FeatureReadiness,
     PercentRange,
     SpeechCapabilitiesResponse,
+    SpeechReadiness,
     SttCapabilities,
     SynthesizeRequest,
     TranscribeForm,
@@ -34,6 +49,10 @@ router = APIRouter(prefix="/speech", tags=["speech"])
 
 #: The alias the audio was spoken in. Never the provider's identifier for it.
 VOICE_HEADER = "X-Speech-Voice"
+
+#: What a reason on the open probe may look like: a code. An engine that answered with a
+#: sentence - a path in it, a library's message - is reported as plain `unavailable`.
+_REASON = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 _GUARDED = {
     401: {"model": ErrorResponse, "description": "Missing or unrecognised API key"},
@@ -195,3 +214,55 @@ async def capabilities(caller: GuardDep, settings: SettingsDep) -> SpeechCapabil
             timeout_seconds=settings.tts_timeout_seconds,
         ),
     )
+
+
+@router.get(
+    "/ready",
+    response_model=SpeechReadiness,
+    summary="Whether speech could be served right now",
+    responses={503: {"model": SpeechReadiness, "description": "Not ready, and why"}},
+)
+def ready(request: Request, settings: SettingsDep) -> JSONResponse:
+    """Open, like `/health`: a probe has no key. Ready or why not, per feature - a code,
+    never a path, a model name or a library's message.
+
+    Answered from configuration and the filesystem: no model is loaded, no file's contents
+    are read, no provider is contacted. A plain `def`, so the framework runs it on a worker
+    thread - what an engine looks at is the disk, and the event loop does not wait for that.
+    """
+    stt = _feature(
+        settings.stt_enabled,
+        lambda: engine_for_probe(request, get_stt_engine).problem(),
+    )
+    tts = _feature(
+        settings.tts_enabled,
+        lambda: _voices_problem(settings) or engine_for_probe(request, get_tts_engine).problem(),
+    )
+    # A runtime with both features off is up and serves nothing: not somewhere to send
+    # speech traffic, which is the question a probe asks.
+    serving = [feature for feature in (stt, tts) if feature.enabled]
+    is_ready = bool(serving) and all(feature.ready for feature in serving)
+    body = SpeechReadiness(status="ready" if is_ready else "not_ready", stt=stt, tts=tts)
+
+    return JSONResponse(status_code=200 if is_ready else 503, content=body.model_dump())
+
+
+def _feature(enabled: bool, problem: Callable[[], str | None]) -> FeatureReadiness:
+    if not enabled:
+        # Not asked: nothing is built, imported or looked up for a feature that is off.
+        return FeatureReadiness(enabled=False, ready=False, reason="disabled")
+
+    reason = problem()
+    if reason is not None and not _REASON.fullmatch(reason):
+        reason = "unavailable"
+
+    return FeatureReadiness(enabled=True, ready=reason is None, reason=reason)
+
+
+def _voices_problem(settings: Settings) -> str | None:
+    """Boot refuses a runtime with no voice, or with a default that is not one of them; this
+    is for settings that did not come through boot."""
+    if settings.tts_default_voice not in settings.voice_alias_map:
+        return "voice_not_configured"
+
+    return None

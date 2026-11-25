@@ -13,7 +13,7 @@ from functools import lru_cache, wraps
 from typing import Annotated, TypeVar
 
 from anyio import Semaphore
-from fastapi import Depends, Header
+from fastapi import Depends, Header, Request
 
 from app.api.security import require_api_key
 from app.api.throttle import FixedWindowLimiter
@@ -271,6 +271,17 @@ def get_tts_service(
 
 
 TtsEnabledDep = Annotated[None, Depends(require_tts)]
+
+
+def engine_for_probe(request: Request, provider: Callable[[], T]) -> T:
+    """The engine a route would be handed by `Depends(provider)`, asked for by hand.
+
+    For the readiness probe only. `Depends` resolves before the route runs, so a route
+    that names an engine gets one built whether or not its feature is on - and the probe
+    must answer `disabled` for a feature without building anything for it. What `Depends`
+    would have honoured is honoured here: an override first, then the singleton.
+    """
+    return request.app.dependency_overrides.get(provider, provider)()
 SttServiceDep = Annotated[SpeechToTextService, Depends(get_stt_service)]
 TtsServiceDep = Annotated[TextToSpeechService, Depends(get_tts_service)]
 

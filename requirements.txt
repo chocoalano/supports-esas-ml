@@ -17,7 +17,10 @@ onnxruntime>=1.19,<2.0
 # Sempit dengan sengaja: hanya patch release yang boleh masuk otomatis. Minor
 # release baru = upgrade yang disengaja dan dites ulang, bukan efek samping redeploy.
 faster-whisper~=1.2.1
-edge-tts~=7.2.8
+# 7.3.1 adalah batas bawah, bukan selera: layanan Edge menolak (403) handshake dari 7.2.8
+# sejak skema token "Sec-MS-GEC v2"; 7.3.0 menambahkannya dan 7.3.1 memperbaiki parsing
+# tanggalnya. Diukur 2026-11-25 dari satu host: 7.2.8 -> 403, 7.3.1 -> MP3.
+edge-tts~=7.3.1
 # Dipin sendiri, bukan diserahkan ke faster-whisper (yang hanya menuntut av>=11):
 # tanpa pin, resolver memilih av 17.1 / 18.1 / 19.0 di py3.10 / 3.11 / 3.12 -
 # tiga build FFmpeg berbeda untuk satu codebase. 17.x adalah yang tertinggi yang

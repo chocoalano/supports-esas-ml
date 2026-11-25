@@ -151,3 +151,37 @@ def mp4_video_only(frames: int = 10) -> bytes:
 
 
 PNG_HEADER = b"\x89PNG\r\n\x1a\n"
+
+
+@lru_cache
+def mp3_without_tags(seconds: float = 2.0, rate: int = 44100) -> bytes:
+    """Bare MPEG audio frames: no ID3 tag in front and no Xing frame, so two of them joined
+    are one unbroken run of frames - whose sample rate may change half-way."""
+    buffer = io.BytesIO()
+    options = {"write_xing": "0", "id3v2_version": "0"}
+
+    with av.open(buffer, "w", format="mp3", container_options=options) as output:
+        stream = output.add_stream("libmp3lame", rate=rate)
+        stream.layout = "mono"
+        for index in range(int(seconds * rate / 1152)):
+            t = (np.arange(1152) + index * 1152) / rate
+            frame = av.AudioFrame.from_ndarray(
+                (0.3 * np.sin(2 * math.pi * 440.0 * t)).astype("float32").reshape(1, -1),
+                format="fltp",
+                layout="mono",
+            )
+            frame.sample_rate = rate
+            for packet in stream.encode(frame):
+                output.mux(packet)
+        for packet in stream.encode(None):
+            output.mux(packet)
+
+    return buffer.getvalue()
+
+
+def with_a_damaged_middle(payload: bytes, length: int = 400) -> bytes:
+    """`payload` with `length` bytes in its middle zeroed: a few packets nobody can decode,
+    and good audio on both sides of them."""
+    middle = len(payload) // 2
+
+    return payload[:middle] + bytes(length) + payload[middle + length :]

@@ -28,7 +28,9 @@ from app.api.deps import (
     get_face_engine,
     get_frame_sampler,
     get_inference_limiter,
+    get_stt_engine,
     get_stt_limiter,
+    get_tts_engine,
     get_tts_limiter,
 )
 from app.core.config import Settings, get_settings
@@ -38,7 +40,13 @@ from app.services.speech.providers.faster_whisper import FasterWhisperEngine
 from app.services.speech.stt import TranscribeOptions
 from tests import audio_samples
 from tests.conftest import API_KEY, MP3_FRAME, build_files
-from tests.speech_stubs import block_imports, install_edge_tts, install_faster_whisper
+from tests.speech_stubs import (
+    a_second_of_audio,
+    block_imports,
+    install_edge_tts,
+    install_faster_whisper,
+    write_model_files,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -271,12 +279,13 @@ def test_a_speech_runtime_serving_audio_never_imports_opencv(tmp_path):
     """
     wav = tmp_path / "clip.wav"
     wav.write_bytes(audio_samples.wav())
+    model = write_model_files(tmp_path / "model")
 
     result = run_python(
         f"""
         import json, sys, types
 
-        # faster-whisper stand-in: the real one would download a model.
+        # faster-whisper stand-in: the real one would need half a gigabyte of weights.
         stub = types.ModuleType("faster_whisper")
         class WhisperModel:
             supported_languages = ["id"]
@@ -286,7 +295,7 @@ def test_a_speech_runtime_serving_audio_never_imports_opencv(tmp_path):
                     types.SimpleNamespace(language="id", language_probability=0.9)
         stub.WhisperModel = WhisperModel
         stub.utils = types.ModuleType("faster_whisper.utils")
-        stub.utils.download_model = lambda name, **kwargs: "/nonexistent/model"
+        stub.utils.download_model = lambda name, **kwargs: {str(model)!r}
         sys.modules["faster_whisper"] = stub
         sys.modules["faster_whisper.utils"] = stub.utils
 
@@ -462,6 +471,47 @@ def test_racing_loads_build_the_model_once(monkeypatch, settings):
     assert engine.is_loaded()
 
 
+def test_the_speech_singletons_exist_before_the_first_request_can_race_for_them(monkeypatch):
+    """`lru_cache` does not hold a lock while it builds: two first requests arriving together
+    each build their own engine and their own semaphore, and the one that loses is used once
+    and dropped - a second model loaded, or a slot limit of one that admitted two. Built at
+    startup, on one thread, there is nothing left to race for."""
+    install_faster_whisper(monkeypatch)
+    install_edge_tts(monkeypatch)
+    monkeypatch.setenv("FSA_RUNTIME_ROLE", "speech")
+    monkeypatch.setenv("FSA_STT_ENABLED", "true")
+    monkeypatch.setenv("FSA_TTS_ENABLED", "true")
+    get_settings.cache_clear()
+    singletons = (
+        get_stt_engine,
+        get_stt_limiter,
+        get_tts_engine,
+        get_tts_limiter,
+        deps.get_speech_telemetry,
+    )
+
+    with TestClient(create_app()):
+        built = [provider.cache_info().currsize for provider in singletons]
+
+    assert built == [1, 1, 1, 1, 1]
+
+
+def test_nothing_is_built_at_startup_for_a_feature_that_is_off(monkeypatch):
+    install_faster_whisper(monkeypatch)
+    monkeypatch.setenv("FSA_RUNTIME_ROLE", "speech")
+    monkeypatch.setenv("FSA_STT_ENABLED", "true")
+    monkeypatch.setenv("FSA_TTS_ENABLED", "false")
+    get_settings.cache_clear()
+
+    with TestClient(create_app()):
+        built = {
+            "stt": get_stt_engine.cache_info().currsize + get_stt_limiter.cache_info().currsize,
+            "tts": get_tts_engine.cache_info().currsize + get_tts_limiter.cache_info().currsize,
+        }
+
+    assert built == {"stt": 2, "tts": 0}
+
+
 def test_catalogue_endpoints_touch_no_engine_and_no_network(monkeypatch, speech_settings):
     """Both answer from settings. A provider being down cannot take them down."""
     block_imports(monkeypatch, "faster_whisper", "edge_tts")
@@ -527,13 +577,13 @@ def test_faster_whisper_is_configured_from_settings(monkeypatch, settings, tmp_p
             "stt_vad_filter": True,
         }
     )
-    clip = tmp_path / "clip"
-    clip.write_bytes(audio_samples.wav())
 
-    transcript = FasterWhisperEngine(configured).transcribe(clip, TranscribeOptions(language=None))
+    transcript = FasterWhisperEngine(configured).transcribe(
+        a_second_of_audio(), TranscribeOptions(language=None)
+    )
 
     # Resolved by name into the model root, then loaded from the resolved path.
-    assert whisper.resolved == [("base", False, str(tmp_path))]
+    assert whisper.resolved == [("base", True, str(tmp_path))]
     ((model, kwargs),) = whisper.constructed
     assert model == whisper.model_dir
     assert kwargs == {"device": "cpu", "compute_type": "int8", "cpu_threads": 2, "num_workers": 1}
@@ -546,11 +596,11 @@ def test_faster_whisper_is_configured_from_settings(monkeypatch, settings, tmp_p
 
 def test_faster_whisper_refuses_a_language_the_model_lacks(monkeypatch, settings, tmp_path):
     install_faster_whisper(monkeypatch)
-    clip = tmp_path / "clip"
-    clip.write_bytes(audio_samples.wav())
 
     with pytest.raises(LanguageNotSupportedError):
-        FasterWhisperEngine(settings).transcribe(clip, TranscribeOptions(language="xx"))
+        FasterWhisperEngine(settings).transcribe(
+            a_second_of_audio(), TranscribeOptions(language="xx")
+        )
 
 
 def test_edge_gets_integers_formatted_by_us_and_returns_only_audio(monkeypatch, speech_settings):

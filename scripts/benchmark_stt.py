@@ -202,7 +202,7 @@ def run_worker(args: argparse.Namespace) -> None:
     sys.path.insert(0, str(ROOT))
 
     from app.core.config import Settings
-    from app.services.speech.audio import inspect_audio
+    from app.services.speech.audio import decode_audio, inspect_audio
     from app.services.speech.providers.faster_whisper import FasterWhisperEngine
     from app.services.speech.stt import TranscribeOptions
 
@@ -222,6 +222,14 @@ def run_worker(args: argparse.Namespace) -> None:
         "rss_idle_mb": round(rss_mb(), 1),
     }
 
+    if args.prefetch:
+        # The engine never downloads, and loads only a model with a manifest: fetching
+        # and recording it is the provisioning script's, here too.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from provision_stt_model import provision
+
+        provision(settings)
+
     started = time.perf_counter()
     engine.load()
     report["load_seconds"] = round(time.perf_counter() - started, 2)
@@ -237,8 +245,8 @@ def run_worker(args: argparse.Namespace) -> None:
     def transcribe(path: Path) -> tuple[float, str, str | None, Sampler]:
         with Sampler() as sampler:
             started = time.perf_counter()
-            inspect_audio(path, max_seconds=args.max_audio_seconds)
-            transcript = engine.transcribe(path, options)
+            decoded = decode_audio(path, max_seconds=args.max_audio_seconds)
+            transcript = engine.transcribe(decoded.audio, options)
             elapsed = time.perf_counter() - started
         return elapsed, transcript.text, transcript.language, sampler
 

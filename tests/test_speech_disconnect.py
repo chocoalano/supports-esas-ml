@@ -58,13 +58,13 @@ def test_a_client_that_leaves_during_validation_never_reaches_the_model(
 ):
     """Validation decodes the audio in a thread and cannot be interrupted. The model call
     that would follow it can be not made - which is the expensive half."""
-    real = stt_module.inspect_audio
+    real = stt_module.decode_audio
 
-    def slow_inspect(path: Path, **kwargs):
+    def slow_decode(path: Path, **kwargs):
         time.sleep(0.4)
         return real(path, **kwargs)
 
-    monkeypatch.setattr(stt_module, "inspect_audio", slow_inspect)
+    monkeypatch.setattr(stt_module, "decode_audio", slow_decode)
     limiter = anyio.Semaphore(1)
     telemetry = RecordingTelemetry()
     service = SpeechToTextService(
@@ -116,9 +116,9 @@ def test_an_abandoned_transcription_is_dropped_in_the_queue(speech_settings, stt
 class SlowStt(FakeSttEngine):
     """A model call that takes 0.6 s and cannot be interrupted."""
 
-    def transcribe(self, path, options):  # noqa: ANN001, ANN201
+    def transcribe(self, audio, options):  # noqa: ANN001, ANN201
         time.sleep(0.6)
-        return super().transcribe(path, options)
+        return super().transcribe(audio, options)
 
 
 class SlowCleanStream(FakeTtsEngine):
@@ -164,6 +164,73 @@ def test_a_client_that_leaves_mid_synthesis_stops_it_and_closes_the_stream_prope
     assert engine.closed == 1
     assert engine.closed_cleanly, "the stream's cleanup was cut short by the cancellation"
     assert limiter.value == 1
+
+
+# -- one event per request, and it says what the caller got --------------------------------------
+
+
+def test_a_transcription_finished_for_nobody_is_recorded_as_abandoned_not_as_a_success(
+    speech_settings,
+):
+    """The model call cannot be interrupted, so it finishes - for a client that left during
+    it and is answered nothing. The event used to say `ok 200`: every abandoned request that
+    happened to finish counted as a success, and `status` is "what the caller received"."""
+    engine = SlowStt()
+    telemetry = RecordingTelemetry()
+    service = SpeechToTextService(
+        engine=engine, settings=speech_settings, limiter=anyio.Semaphore(1), telemetry=telemetry
+    )
+
+    async def main() -> None:
+        upload = UploadFile(file=io.BytesIO(audio_samples.wav()), filename="clip.wav")
+        with pytest.raises(ClientDisconnectedError):
+            await until_disconnect(
+                request_leaving_after(0.2),  # inside the model call, which takes 0.6 s
+                lambda: service.transcribe_upload(upload, language=None, caller="test"),
+                what="speech.transcribe",
+            )
+
+    anyio.run(main)
+
+    assert len(engine.calls) == 1  # it did run to the end
+    (event,) = telemetry.events
+    assert (event.outcome, event.status) == ("client_disconnected", 499)
+    assert event.transcribe_ms is not None  # and what it cost is still on the event
+
+
+class LingeringStream(FakeTtsEngine):
+    """All of the audio at once, then a stream that takes 0.5 s to say it is finished - as a
+    provider does between its last audio frame and its end-of-turn message."""
+
+    async def stream(self, request):  # noqa: ANN001, ANN201
+        async for chunk in super().stream(request):
+            yield chunk
+        await anyio.sleep(0.5)
+
+
+def test_a_synthesis_finished_for_nobody_is_recorded_as_abandoned_not_as_a_success(
+    speech_settings,
+):
+    telemetry = RecordingTelemetry()
+    service = TextToSpeechService(
+        engine=LingeringStream(),
+        settings=speech_settings,
+        limiter=anyio.Semaphore(1),
+        telemetry=telemetry,
+    )
+
+    async def main() -> None:
+        with pytest.raises(ClientDisconnectedError):
+            await until_disconnect(
+                request_leaving_after(0.2),  # after the last chunk, before the stream ends
+                lambda: service.synthesize(text="halo", caller="test"),
+                what="speech.synthesize",
+            )
+
+    anyio.run(main)
+
+    (event,) = telemetry.events
+    assert (event.outcome, event.status) == ("client_disconnected", 499)
 
 
 # -- against a real server ----------------------------------------------------------------------

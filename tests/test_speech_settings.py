@@ -59,13 +59,13 @@ def test_voice_aliases_read_as_json(tmp_path):
         tmp_path,
         "FSA_RUNTIME_ROLE=speech",
         "FSA_TTS_DEFAULT_VOICE=narrator",
-        'FSA_TTS_VOICE_ALIASES=[{"id":"narrator","provider_voice":"x-Neural",'
+        'FSA_TTS_VOICE_ALIASES=[{"id":"narrator","provider_voice":"id-ID-ArdiNeural",'
         '"label":"Narator, pelan","language":"id-ID","gender":"neutral"}]',
     )
 
     (alias,) = loaded.tts_voice_aliases
     assert alias.id == "narrator"
-    assert alias.provider_voice == "x-Neural"
+    assert alias.provider_voice == "id-ID-ArdiNeural"
     assert alias.label == "Narator, pelan"
 
 
@@ -126,16 +126,67 @@ def test_the_shipped_example_says_face(tmp_path):
         ("FSA_STT_QUEUE_TIMEOUT_SECONDS=-1", "FSA_STT_QUEUE_TIMEOUT_SECONDS"),
         ("FSA_STT_QUEUE_TIMEOUT_SECONDS=nan", "FSA_STT_QUEUE_TIMEOUT_SECONDS"),
         ("FSA_TTS_QUEUE_TIMEOUT_SECONDS=inf", "FSA_TTS_QUEUE_TIMEOUT_SECONDS"),
+        ("FSA_STT_LOAD_RETRY_SECONDS=-1", "FSA_STT_LOAD_RETRY_SECONDS"),
+        ("FSA_STT_LOAD_RETRY_SECONDS=nan", "FSA_STT_LOAD_RETRY_SECONDS"),
         ("FSA_STT_DEVICE=tpu", "FSA_STT_DEVICE"),
         ("FSA_STT_ALLOWED_LANGUAGES=id,English", "FSA_STT_ALLOWED_LANGUAGES"),
         ("FSA_STT_DEFAULT_LANGUAGE=Indonesian", "FSA_STT_DEFAULT_LANGUAGE"),
         ("FSA_TTS_VOICE_ALIASES=[]", "FSA_TTS_VOICE_ALIASES"),
+        # Each of these booted, and then failed - or quietly meant something else - one
+        # request at a time. No slots is not a capacity: it was silently read as one.
+        ("FSA_STT_MAX_CONCURRENT=0", "FSA_STT_MAX_CONCURRENT"),
+        ("FSA_STT_MAX_CONCURRENT=-5", "FSA_STT_MAX_CONCURRENT"),
+        ("FSA_TTS_MAX_CONCURRENT=0", "FSA_TTS_MAX_CONCURRENT"),
+        ("FSA_TTS_MAX_CONCURRENT=-1", "FSA_TTS_MAX_CONCURRENT"),
+        # 0 is the library's own default and stays legal; a negative count went to the
+        # model as it was, to fail every load.
+        ("FSA_STT_CPU_THREADS=-4", "FSA_STT_CPU_THREADS"),
+        # Every upload that declares a type - which is every upload a client library
+        # sends - was a 415: the caller blamed for a list the operator emptied.
+        ("FSA_STT_ALLOWED_AUDIO_TYPES=", "FSA_STT_ALLOWED_AUDIO_TYPES"),
+        ("FSA_STT_MODEL=", "FSA_STT_MODEL"),
+        ("FSA_STT_COMPUTE_TYPE=banana", "FSA_STT_COMPUTE_TYPE"),
+        # Shaped like a language code, and no language the engine knows: every request
+        # that named no language was answered 422 `language_not_supported`.
+        ("FSA_STT_DEFAULT_LANGUAGE=zz", "FSA_STT_DEFAULT_LANGUAGE"),
+        ("FSA_STT_ALLOWED_LANGUAGES=id,zz", "FSA_STT_ALLOWED_LANGUAGES"),
     ],
 )
 @pytest.mark.parametrize("role", ["speech", "all"])
 def test_a_speech_runtime_refuses_to_boot_on_bad_speech_settings(tmp_path, role, line, named):
     with pytest.raises(SpeechConfigError, match=named):
         settings_from(tmp_path, f"FSA_RUNTIME_ROLE={role}", line)
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        # What the validator must keep accepting: the documented meanings of 0 and `*`,
+        # every compute type the library names, and a language only some models know.
+        ("FSA_STT_CPU_THREADS=0",),
+        ("FSA_STT_ALLOWED_AUDIO_TYPES=*",),
+        ("FSA_STT_COMPUTE_TYPE=default",),
+        ("FSA_STT_COMPUTE_TYPE=int8_float16", "FSA_STT_DEVICE=cuda"),
+        ("FSA_STT_MAX_CONCURRENT=4", "FSA_TTS_MAX_CONCURRENT=16"),
+        ("FSA_STT_DEFAULT_LANGUAGE=id", "FSA_STT_ALLOWED_LANGUAGES=id,en,yue"),
+        ("FSA_STT_MODEL=/opt/face-api/models/stt/whisper-small-int8",),
+        ("FSA_STT_MODEL=small.en", "FSA_STT_DEFAULT_LANGUAGE=en"),
+    ],
+)
+def test_legitimate_speech_settings_still_boot(tmp_path, lines):
+    assert settings_from(tmp_path, "FSA_RUNTIME_ROLE=speech", *lines).serves_speech
+
+
+def test_an_english_only_model_with_another_default_language_is_refused(tmp_path):
+    """`small.en` knows one language. With `id` as the default every request that named
+    none was a 422 - the operator's contradiction, charged to each caller in turn."""
+    with pytest.raises(SpeechConfigError, match="English-only"):
+        settings_from(
+            tmp_path,
+            "FSA_RUNTIME_ROLE=speech",
+            "FSA_STT_MODEL=small.en",
+            "FSA_STT_DEFAULT_LANGUAGE=id",
+        )
 
 
 def test_a_default_language_outside_the_allow_list_is_refused(tmp_path):
@@ -160,6 +211,22 @@ def test_a_default_language_outside_the_allow_list_is_refused(tmp_path):
          "no provider_voice"),
         ('{"id":"a","provider_voice":"x","label":"A","language":"id","gender":"robot"}',
          "gender"),
+        # The provider's library splices the voice into the markup it sends, unescaped.
+        # It comes from configuration and nowhere else - which is where it is checked.
+        ('{"id":"a","provider_voice":"id-ID-ArdiNeural\'><break/>","label":"A",'
+         '"language":"id","gender":"male"}',
+         "not part of a voice name"),
+        ('{"id":"a","provider_voice":"Microsoft Server Speech Text to Speech Voice '
+         "(id-ID, Ardi'/><x y='Neural)\",\"label\":\"A\","
+         '"language":"id","gender":"male"}',
+         "not part of a voice name"),
+        ('{"id":"a","provider_voice":"id-ID-ArdiNeural\\n","label":"A",'
+         '"language":"id","gender":"male"}',
+         "not part of a voice name"),
+        # Not markup, and still not a voice this provider has: it was a 502 "the provider
+        # failed" on every request, for a name the provider was never asked about.
+        ('{"id":"a","provider_voice":"ardi","label":"A","language":"id","gender":"male"}',
+         "not a voice name the edge provider accepts"),
     ],
 )
 def test_a_bad_voice_alias_is_refused(tmp_path, alias, complaint):
@@ -170,6 +237,28 @@ def test_a_bad_voice_alias_is_refused(tmp_path, alias, complaint):
             "FSA_TTS_DEFAULT_VOICE=a",
             f"FSA_TTS_VOICE_ALIASES=[{alias}]",
         )
+
+
+@pytest.mark.parametrize(
+    "voice",
+    [
+        "id-ID-GadisNeural",
+        "en-US-AvaMultilingualNeural",
+        "zh-CN-liaoning-XiaobeiNeural",
+        "fil-PH-AngeloNeural",
+        "Microsoft Server Speech Text to Speech Voice (id-ID, ArdiNeural)",
+    ],
+)
+def test_the_provider_voice_forms_edge_takes_are_accepted(tmp_path, voice):
+    loaded = settings_from(
+        tmp_path,
+        "FSA_RUNTIME_ROLE=speech",
+        "FSA_TTS_DEFAULT_VOICE=a",
+        f'FSA_TTS_VOICE_ALIASES=[{{"id":"a","provider_voice":"{voice}","label":"A",'
+        '"language":"id-ID","gender":"male"}]',
+    )
+
+    assert loaded.tts_voice_aliases[0].provider_voice == voice
 
 
 def test_an_alias_defined_twice_is_refused(tmp_path):

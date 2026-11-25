@@ -17,7 +17,11 @@ from app.api.deps import (
     get_face_engine,
     get_ocr_engine,
     get_semantic_scorer,
+    get_speech_telemetry,
     get_stt_engine,
+    get_stt_limiter,
+    get_tts_engine,
+    get_tts_limiter,
 )
 from app.api.request_id import OcrRequestId
 from app.api.routes import health, liveness, ocr, ocr_fields, speech, verify
@@ -29,7 +33,7 @@ from app.services.ocr.factory import library_problem
 from app.services.ocr.fields.semantic import semantic_problem
 from app.services.ocr.service import sweep_stale_workdirs
 from app.services.ocr.workdir import workdir_problem
-from app.services.speech.providers import stt_provisioning_problem
+from app.services.speech.providers import stt_provisioning_problem, tts_provisioning_problem
 
 logger = logging.getLogger(__name__)
 
@@ -257,20 +261,52 @@ def _start_speech(settings: Settings) -> None:
             settings.runtime_role.value,
         )
 
-    if settings.stt_enabled and settings.stt_warm_up_on_startup:
-        try:
-            get_stt_engine().load()
-        except Exception:  # pragma: no cover - startup must not hard-fail
-            logger.exception("Speech-to-text warm-up failed; it will retry on first request.")
-    elif settings.stt_enabled and (problem := stt_provisioning_problem(settings)):
-        # A disk lookup, not a model load. Logged rather than fatal: TTS in the
-        # same runtime does not need the model, and every transcription will
-        # say what is missing with a fast 503 rather than a download.
+    # The process-wide singletons, built here on one thread. They are `lru_cache`d and
+    # resolved as dependencies on worker threads, and `lru_cache` holds no lock while it
+    # builds: two first requests arriving together each got an engine and a semaphore of
+    # their own - a model loaded twice, or a limit of one slot that admitted two. Cheap,
+    # all of them: an engine object imports nothing and loads nothing until it is used.
+    # Only for what is switched on - a disabled feature builds nothing, here as anywhere.
+    get_speech_telemetry()
+    if settings.stt_enabled:
+        get_stt_engine()
+        get_stt_limiter()
+    if settings.tts_enabled:
+        get_tts_engine()
+        get_tts_limiter()
+
+    if settings.stt_enabled:
+        _start_stt(settings)
+
+    if settings.tts_enabled and (problem := tts_provisioning_problem(settings)):
+        # STT said at boot what it was missing and TTS said nothing: a runtime without
+        # its provider's library started without a word and answered 503 one synthesis
+        # at a time. Logged, not fatal, for the reason the STT check is.
+        logger.error(
+            "Text-to-speech is enabled but cannot serve: %s. Syntheses will be refused "
+            "with 503 until this is fixed.",
+            problem,
+        )
+
+
+def _start_stt(settings: Settings) -> None:
+    # The one place the model's files are read against their manifest: once, here, so
+    # that neither the first transcription nor a readiness probe pays for it. Not a
+    # model load. Logged rather than fatal: TTS in the same runtime does not need the
+    # model, and every transcription will say what is wrong with a fast 503.
+    if problem := stt_provisioning_problem(settings, verify_contents=True):
         logger.error(
             "Speech-to-text is enabled but cannot load as configured: %s. Transcriptions "
             "will be refused with 503 until this is fixed.",
             problem,
         )
+        return
+
+    if settings.stt_warm_up_on_startup:
+        try:
+            get_stt_engine().load()
+        except Exception:  # pragma: no cover - startup must not hard-fail
+            logger.exception("Speech-to-text warm-up failed; it will retry on first request.")
 
 
 def create_app() -> FastAPI:

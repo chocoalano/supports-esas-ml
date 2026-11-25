@@ -42,6 +42,7 @@ from app.core.config import RuntimeRole, Settings, get_settings
 from app.main import create_app
 from app.services.challenge import ChallengeService
 from app.services.face_engine import DetectedFace, normalise
+from app.services.speech.audio import AudioSamples
 from app.services.speech.stt import TranscribeOptions, Transcript, TranscriptSegment
 from app.services.speech.tts import SynthesisRequest
 from app.services.video import SampledFrame, SampledVideo, evenly_spaced
@@ -448,20 +449,25 @@ class FakeSttEngine:
         #: Times the "model" was actually loaded - not times `load()` was called.
         self.loads = 0
         self.calls: list[TranscribeOptions] = []
-        #: Whether the upload was still on disk while the engine held it.
-        self.path_existed: list[bool] = []
+        #: What the engine was handed: the decoded samples, never a file.
+        self.heard: list[AudioSamples] = []
+        #: The reason code `problem()` answers the readiness probe with; None is ready.
+        self.unready: str | None = None
 
     def is_loaded(self) -> bool:
         return self.loads > 0
+
+    def problem(self) -> str | None:
+        return self.unready
 
     def load(self) -> None:
         if not self.loads:
             self.loads += 1
 
-    def transcribe(self, path: Path, options: TranscribeOptions) -> Transcript:
+    def transcribe(self, audio: AudioSamples, options: TranscribeOptions) -> Transcript:
         self.load()
         self.calls.append(options)
-        self.path_existed.append(path.exists())
+        self.heard.append(audio)
         if self.error is not None:
             raise self.error
         return self.transcript
@@ -489,6 +495,10 @@ class FakeTtsEngine:
         self.peak = 0
         #: Streams that ran their cleanup - i.e. were closed, not abandoned.
         self.closed = 0
+        self.unready: str | None = None
+
+    def problem(self) -> str | None:
+        return self.unready
 
     async def stream(self, request: SynthesisRequest) -> AsyncIterator[bytes]:
         self.requests.append(request)
