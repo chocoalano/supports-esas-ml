@@ -33,7 +33,10 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/opt/face-api/models
+# Hanya provider lama (insightface) yang menulis ke sini, saat mengunduh buffalo_l. Awalan `-`:
+# direktori yang belum ada dilewati, bukan membuat unit gagal start (226/NAMESPACE). Engine bawaan
+# (YuNet + SFace) hanya membaca FSA_FACE_MODEL_DIR.
+ReadWritePaths=-/opt/face-api/models
 
 [Install]
 WantedBy=multi-user.target

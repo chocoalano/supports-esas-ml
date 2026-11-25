@@ -2194,25 +2194,57 @@ mandiri dari sini). Face dan Speech tidak diubah oleh pekerjaan ini.
 ### Server Linux: pemasangan manual dan batas sumber daya
 
 ```bash
-# 1. paket sistem, tanpa root untuk layanannya
-apt install tesseract-ocr nginx           # Tesseract 5.x; PDFium datang bersama pypdfium2
-python3 -m venv /opt/face-api/venv && /opt/face-api/venv/bin/pip install -r requirements.txt
-# 2. data bahasa, diverifikasi hash-nya, tidak diunduh saat request
-/opt/face-api/venv/bin/python scripts/provision_ocr_languages.py --env-file /opt/face-api/ocr.env
-# 3. env: mulai dari berkas profil, bukan .env.example
-cp deploy/env/ocr-low-resource.env.example /opt/face-api/ocr.env && chmod 600 /opt/face-api/ocr.env
-# 4. unit systemd + batas kernel untuk seluruh pohon proses (uvicorn, Tesseract, pekerja PDF)
-cp deploy/systemd/fsa-ocr.service /etc/systemd/system/
-mkdir -p /etc/systemd/system/fsa-ocr.service.d
-cp deploy/systemd/fsa-ocr.service.d/low-resource.conf.example /etc/systemd/system/fsa-ocr.service.d/low-resource.conf
-systemctl daemon-reload && systemctl enable --now fsa-ocr
-# 5. nginx: ganti blok `location /api/v1/ocr/` dengan deploy/nginx/fsa-ocr-low-resource.conf.example
+# 1. paket sistem. Tesseract 5.x; PDFium datang bersama pypdfium2.
+sudo apt install -y python3.12 python3.12-venv tesseract-ocr nginx libglib2.0-0 libgomp1
+
+# 2. pengguna layanan (tanpa shell, bukan root), kode, dan venv
+sudo useradd -r -m -d /opt/face-api -s /usr/sbin/nologin faceapi
+sudo -u faceapi git clone <repo> /opt/face-api/app          # atau rsync
+sudo -u faceapi python3.12 -m venv /opt/face-api/venv
+sudo -u faceapi /opt/face-api/venv/bin/pip install -r /opt/face-api/app/requirements.txt
+
+# 3. env: mulai dari berkas profil, bukan .env.example - lalu isi FSA_API_KEYS di dalamnya
+sudo install -o faceapi -g faceapi -m 600 \
+    /opt/face-api/app/deploy/env/ocr-low-resource.env.example /opt/face-api/ocr.env
+
+# 4. data bahasa: membaca FSA_OCR_TESSDATA_DIR dari ocr.env, jadi SESUDAH langkah 3. Dijalankan
+#    sebagai pengguna layanan, supaya berkasnya terbaca oleh proses yang nanti memakainya.
+cd /opt/face-api/app
+sudo -u faceapi /opt/face-api/venv/bin/python scripts/provision_ocr_languages.py \
+    --env-file /opt/face-api/ocr.env
+
+# 5. unit systemd + batas kernel untuk seluruh pohon proses (uvicorn, Tesseract, pekerja PDF)
+sudo cp deploy/systemd/fsa-ocr.service /etc/systemd/system/
+sudo mkdir -p /etc/systemd/system/fsa-ocr.service.d
+sudo cp deploy/systemd/fsa-ocr.service.d/low-resource.conf.example \
+    /etc/systemd/system/fsa-ocr.service.d/low-resource.conf
+sudo systemctl daemon-reload && sudo systemctl enable --now fsa-ocr
+curl -s http://127.0.0.1:8003/api/v1/ocr/ready               # {"status":"ready", ...}
+
+# 6. nginx: deploy/nginx/fsa-zones.conf ke /etc/nginx/conf.d/, deploy/nginx/fsa.conf ke
+#    sites-available, lalu ganti blok `location /api/v1/ocr/` dengan isi
+#    deploy/nginx/fsa-ocr-low-resource.conf.example
 ```
+
+Direktori kerja unit (`/run/fsa-ocr`) dan direktori temp di disk (`/var/lib/fsa-ocr/tmp`) dibuat oleh
+systemd sendiri (`RuntimeDirectory=`, `StateDirectory=`) — tidak ada `mkdir` yang perlu diingat.
+`FSA_OCR_TEMP_DIR` hanya boleh menunjuk ke `/var/lib/fsa-ocr/tmp`: di bawah `ProtectSystem=strict` jalur
+lain tidak bisa ditulis. Biarkan kosong bila `/tmp` host berada di disk (Ubuntu); isi bila `/tmp` adalah
+tmpfs, supaya dokumen tidak dikerjakan di memori yang dihitung `MemoryMax`.
 
 `low-resource.conf.example`: `CPUQuota=100%`, `MemoryHigh=384M`, `MemoryMax=512M`, `MemorySwapMax=0` (swap bukan
 kapasitas), `TasksMax=64`, `WEB_CONCURRENCY=1`, `StartLimitBurst=3` dengan jeda mulai-ulang. **Angka ini angka awal
 dari pengukuran macOS, bukan Linux**; sesuaikan dengan `memory.peak` dan `memory.events` dari
 `scripts/profile_ocr.py run --profile low_resource` di host sebenarnya.
+
+**Apa yang terjadi di batas memori (belum pernah diamati di Linux).** `MemoryMax` berlaku untuk seluruh
+pohon proses. Bila terlampaui, kernel membunuh satu proses unit — biasanya pekerja PDF atau Tesseract — dan
+dengan `OOMPolicy=stop` bawaan systemd **seluruh unit dihentikan** karenanya, lalu dimulai ulang
+(`Restart=on-failure`). Mulai-ulang itu dihitung `StartLimitBurst=3`: tiga dokumen seperti itu dalam lima
+menit dan layanan berhenti sampai operator menjalankan `systemctl reset-failed fsa-ocr`. Itu memang maksud
+"berhenti dan diperiksa", tetapi artinya juga dokumen satu pemanggil bisa menyebabkannya.
+`OOMPolicy=continue` (dikomentari di drop-in) membiarkan unit tetap berjalan dan hanya permintaan itu yang
+gagal; ia belum diaktifkan karena belum ada yang menyaksikan unit ini menyentuh batas di host nyata.
 
 Timeout harus saling bersesuaian, dan pemanggil selalu yang menyerah paling akhir. Permintaan terpanjang adalah
 `/ocr/extract-fields`: antre 15 dtk + membaca 120 dtk + mencocokkan 60 dtk + satu pembacaan ulang yang sedang

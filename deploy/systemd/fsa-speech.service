@@ -26,7 +26,12 @@ Group=faceapi
 # Deliberately not /opt/face-api/app: the settings loader also reads `.env` from
 # the working directory, and the Face runtime's `.env` must not leak into this
 # one. The code is found through --app-dir instead.
-WorkingDirectory=/opt/face-api/speech
+#
+# systemd makes the directory - /run/fsa-speech, owned by the unit's user, new and
+# empty at every start and removed at stop - so there is no step to forget and no
+# `.env` that could be waiting in it. Nothing is written there.
+RuntimeDirectory=fsa-speech
+WorkingDirectory=/run/fsa-speech
 # Holds the Speech settings and WEB_CONCURRENCY, uvicorn's worker count.
 EnvironmentFile=/opt/face-api/speech.env
 # Defaults, and only that: systemd lets a line of the same name in the EnvironmentFile replace

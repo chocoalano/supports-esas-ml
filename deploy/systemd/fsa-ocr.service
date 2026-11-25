@@ -27,8 +27,17 @@ Type=exec
 User=faceapi
 Group=faceapi
 # Not the Face runtime's directory: the settings loader reads `.env` from the working directory
-# and the Face runtime's `.env` must not leak into this one.
-WorkingDirectory=/opt/face-api/ocr
+# and the Face runtime's `.env` must not leak into this one. systemd makes it - /run/fsa-ocr,
+# owned by the unit's user, new and empty at every start and removed at stop - so there is no
+# step to forget and no `.env` that could be waiting in it. Nothing is written there.
+RuntimeDirectory=fsa-ocr
+WorkingDirectory=/run/fsa-ocr
+# /var/lib/fsa-ocr/tmp, also made by systemd, owned by the unit's user and writable under
+# ProtectSystem=strict: the one place FSA_OCR_TEMP_DIR may point when documents must be worked
+# on disk and /tmp is memory (a tmpfs /tmp counts against MemoryMax). Unused while
+# FSA_OCR_TEMP_DIR is unset.
+StateDirectory=fsa-ocr fsa-ocr/tmp
+StateDirectoryMode=0700
 EnvironmentFile=/opt/face-api/ocr.env
 # A default: a line of the same name in the EnvironmentFile replaces an `Environment=` line,
 # whatever their order here, so ocr.env can take OCR out of service (FSA_OCR_ENABLED=false:
@@ -53,9 +62,9 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-# The only place it writes is its own private /tmp (FSA_OCR_TEMP_DIR, unset): one directory per
-# request, removed when the request ends. It reads FSA_OCR_TESSDATA_DIR and nothing else.
-# No access to the Face runtime's .env, the Face models, tenant storage or any database.
+# Where it writes: its own private /tmp, or /var/lib/fsa-ocr/tmp when FSA_OCR_TEMP_DIR names it
+# (StateDirectory above) - one directory per request, removed when the request ends. It reads
+# FSA_OCR_TESSDATA_DIR and nothing else. The rest of the file system is read-only to it.
 
 [Install]
 WantedBy=multi-user.target

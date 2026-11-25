@@ -477,3 +477,91 @@ def test_every_api_path_goes_to_the_runtime_that_serves_it_and_nothing_else_is_s
     }
     # /, /demo, /docs, /redoc, /openapi.json: the application answers them without a key.
     assert locations["/"]["return"] == ["404"]
+
+
+# --- a unit can start on a host that followed the documented steps ------------------------------
+
+LIMITS_DROP_IN = DEPLOY / "systemd/fsa-ocr.service.d/limits.conf.example"
+#: Where systemd creates each kind of directory a unit asks for.
+MANAGED = {"RuntimeDirectory": "/run", "StateDirectory": "/var/lib", "CacheDirectory": "/var/cache"}
+
+
+def managed_directories(unit: Path) -> set[str]:
+    """Absolute paths systemd creates, owned by the unit's user, before the process starts."""
+    return {
+        f"{base}/{name}"
+        for directive, base in MANAGED.items()
+        for value in values(unit, directive)
+        for name in value.split()
+    }
+
+
+def writable_paths(unit: Path) -> set[str]:
+    """What the process may write under `ProtectSystem=strict`, its private /tmp aside."""
+    explicit = {
+        word.lstrip("-") for value in values(unit, "ReadWritePaths") for word in value.split()
+    }
+
+    return explicit | managed_directories(unit)
+
+
+def suggested(path: Path, variable: str) -> list[str]:
+    """Values a file gives for `variable`, in force or as a commented-out suggestion."""
+    return re.findall(rf"^#?\s*{variable}=(\S+)\s*$", path.read_text(), re.MULTILINE)
+
+
+@pytest.mark.parametrize("role", ["speech", "ocr"])
+def test_the_working_directory_of_a_unit_is_one_systemd_creates(role):
+    """Speech and OCR start in a directory of their own so that the Face runtime's `.env` is
+    not read from the working directory. Nothing created it: no step of the README, and not
+    the unit - which then failed at CHDIR on a host that had followed every step."""
+    unit = UNITS[role]
+    (working,) = values(unit, "WorkingDirectory")
+
+    assert working in managed_directories(unit)
+    # Created empty at every start, so no `.env` can be waiting in it.
+    assert working.startswith("/run/")
+
+
+def test_the_face_unit_starts_in_the_checkout_it_runs():
+    (working,) = values(UNITS["face"], "WorkingDirectory")
+    (env,) = values(UNITS["face"], "EnvironmentFile")
+
+    assert working == "/opt/face-api/app"
+    assert env == f"{working}/.env"
+
+
+def test_a_path_a_unit_may_write_does_not_stop_it_from_starting_when_it_is_missing():
+    """`ReadWritePaths=` of a directory that does not exist fails the unit before the process
+    runs (226/NAMESPACE). The default Face engine writes nothing there; only the legacy
+    provider downloads into it."""
+    for unit in UNITS.values():
+        for value in values(unit, "ReadWritePaths"):
+            assert all(word.startswith("-") for word in value.split()), unit.name
+
+
+def test_the_suggested_ocr_temp_dir_is_one_path_and_the_unit_can_write_it():
+    """Three files suggested three paths, and the unit could write none of them: under
+    `ProtectSystem=strict` an FSA_OCR_TEMP_DIR outside a writable path fails every request."""
+    files = [ENV_EXAMPLES["face"], ENV_EXAMPLES["ocr"], LOW_RESOURCE_ENV]
+    suggestions = {path.name: suggested(path, "FSA_OCR_TEMP_DIR") for path in files}
+
+    assert all(suggestions.values()), suggestions
+    paths = {value for found in suggestions.values() for value in found}
+    assert len(paths) == 1, suggestions
+    assert paths <= writable_paths(UNITS["ocr"])
+    # No drop-in asks for a different one.
+    for drop_in in (LIMITS_DROP_IN, LOW_RESOURCE_DROP_IN):
+        assert suggested(drop_in, "ReadWritePaths") in ([], sorted(paths))
+
+
+def test_the_readme_provisions_ocr_languages_after_the_env_file_exists():
+    readme = (ROOT / "README.md").read_text()
+    section = readme[readme.index("### Server Linux: pemasangan manual") :]
+    section = section[: section.index("\n## ")]
+
+    env_written = section.index("ocr-low-resource.env.example")
+    provisioned = section.index("provision_ocr_languages.py")
+
+    assert env_written < provisioned
+    assert "useradd" in section and "git clone" in section
