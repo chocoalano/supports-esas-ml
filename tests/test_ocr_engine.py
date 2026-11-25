@@ -358,6 +358,29 @@ def test_a_child_is_killed_when_the_client_goes_away_mid_read(fake, tmp_path):
     assert not alive(pid)
 
 
+def test_a_wrapper_that_does_not_exec_is_killed_together_with_what_it_started(fake, tmp_path):
+    """FSA_OCR_TESSERACT_BINARY may be an operator's wrapper (nice, taskset, an environment). The
+    child was started in a session of its own and then only *it* was killed: the wrapper died,
+    the engine it had started read on for nobody, and the call returned five seconds late -
+    waiting for pipes the survivor still held."""
+    wrapper = tmp_path / "wrapper"
+    wrapper.write_text(f'#!/bin/sh\n{shlex.quote(str(fake.path))} "$@"\nexit $?\n')
+    wrapper.chmod(0o755)
+    fake.mode("sleep")
+    engine = TesseractEngine(
+        Settings(_env_file=None, ocr_tesseract_binary=str(wrapper), ocr_temp_dir=str(tmp_path))
+    )
+    started = time.perf_counter()
+
+    with pytest.raises(ProcessingTimeoutError):
+        engine.recognize(PICTURE, ("eng",), Deadline(1.5))
+
+    took = time.perf_counter() - started
+    survivor = wait_for_call(fake)["pid"]  # the program the wrapper started, not the wrapper
+    assert not alive(survivor)
+    assert took < 4.5  # the deadline, not the deadline and five seconds more
+
+
 def test_the_picture_is_removed_even_when_the_child_was_killed(fake, tmp_path):
     fake.mode("sleep")
 

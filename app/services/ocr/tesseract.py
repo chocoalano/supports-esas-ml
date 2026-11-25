@@ -5,6 +5,10 @@ the client leaves or the deadline runs out, Tesseract is killed and reaped at on
 none of the in-process native calls in this service can offer - and a crash in it cannot take
 the service down. The cost is a process start per page, measured in `scripts/verify_ocr.py`.
 
+The child leads a session and a process group of its own, and it is the group that is killed:
+`FSA_OCR_TESSERACT_BINARY` may be a wrapper script, and what the wrapper started must not
+outlive the request either.
+
 The command line is an argument list and never a string: no shell, and nothing from a request
 reaches it except language codes that have already been matched against a fixed pattern and an
 allow-list. The child gets a small environment of its own - not this process's, which holds
@@ -13,10 +17,12 @@ the API keys.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import threading
@@ -47,6 +53,8 @@ logger = logging.getLogger(__name__)
 MIN_ORIENTATION_CONFIDENCE = 2.0
 #: How often a running child is asked whether anybody still wants its answer.
 POLL_SECONDS = 0.05
+#: How long a child that was sent SIGKILL is waited for before the wait is given up.
+KILL_WAIT_SECONDS = 5.0
 LANGUAGE = re.compile(r"[a-z]{3}(?:_[a-z]{2,8})?")
 #: A page (3), a block (6), one line (7), one word (8): the modes this service uses.
 SEGMENTATION_MODES = frozenset({3, 6, 7, 8})
@@ -387,12 +395,7 @@ class TesseractEngine:
             finally:
                 # On every way out - an answer, a deadline, a departed client, any error - the
                 # child is gone and collected before this returns. No orphan, no zombie.
-                if process.poll() is None:
-                    process.kill()
-                try:
-                    process.communicate(timeout=5)
-                except (subprocess.TimeoutExpired, ValueError, OSError):
-                    process.wait()
+                _end(process)
         finally:
             # The page is somebody's document: gone with the call, however the call ended.
             shutil.rmtree(directory, ignore_errors=True)
@@ -424,6 +427,33 @@ def _too_long() -> PayloadTooLargeError:
         "engine reads.",
         details={"limit": "image_side_pixels", "max": MAX_IMAGE_SIDE},
     )
+
+
+def _end(process: subprocess.Popen) -> None:
+    """Kill what is left of a child and of everything it started, and collect it.
+
+    The whole group, not the one process: the child leads a session of its own, and when the
+    configured binary is a wrapper script the engine is the wrapper's child. Killing only the
+    wrapper left the engine reading on for nobody - and still holding the pipes, which is what
+    a `communicate` after the kill then waited five seconds for.
+
+    The group is signalled only while the child has not been collected. Until then its process
+    id - which is the group's - cannot have been given to anything else; afterwards it can.
+    """
+    if process.poll() is None:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+        try:
+            process.wait(timeout=KILL_WAIT_SECONDS)
+        except subprocess.TimeoutExpired:  # pragma: no cover - a killed process answers wait
+            logger.error("Tesseract (pid %s) did not die after SIGKILL", process.pid)
+
+    # Closed, not drained: nobody wants what a killed child had left to say, and a descendant
+    # that slipped out of the group must not be waited for.
+    for stream in (process.stdout, process.stderr):
+        with contextlib.suppress(OSError, ValueError):
+            if stream is not None:
+                stream.close()
 
 
 def _load_failure(stderr: str) -> bool:
