@@ -206,6 +206,22 @@ class Settings(BaseSettings):
     liveness_blink_ratio: float = 0.7
     #: Mouth aspect ratio must rise this much above baseline to count as open.
     liveness_mouth_delta: float = 0.12
+    #: In `/face/verify`, measure the challenge only on frames whose face matched the
+    #: reference photos - the same per-frame test `match_ratio` counts.
+    #:
+    #: A frame's face used to be measured whether or not it matched anybody, while the
+    #: verdict asks only that `min_match_ratio` of the frames match. So a photograph of
+    #: the victim held still for two thirds of a clip carried the match and the
+    #: attacker's own face, shown for the rest, carried the challenge: `passed: true`
+    #: with no warning. With this on, frames of a face that is not the person being
+    #: verified say nothing about whether that person moved.
+    #:
+    #: The trade-off, and why it is a setting: nothing here was measured on real video.
+    #: A head turned far enough can score below `frame_match_threshold` on some cameras,
+    #: and then the very frames that show the action are the ones left out and a genuine
+    #: person fails the challenge (the response says how many frames were left out).
+    #: Turn it off only for such a deployment, knowing what that reopens.
+    liveness_require_matching_frames: bool = True
 
     @property
     def api_key_map(self) -> dict[str, str]:
