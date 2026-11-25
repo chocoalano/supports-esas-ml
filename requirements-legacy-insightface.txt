@@ -1,0 +1,13 @@
+# Provider Face lama (FSA_FACE_PROVIDER=insightface): InsightFace buffalo_l.
+#
+# Tidak dipasang oleh `make install`. Bobot buffalo_l berlisensi NON-KOMERSIAL (InsightFace);
+# jangan dipakai di produk komersial. Provider ini hanya ada untuk perbandingan dan masa peralihan,
+# dan dihapus sesudah rencana deprecasi di README ("Face engine") selesai.
+#
+#   pip install -r requirements-legacy-insightface.txt
+#   FSA_FACE_PROVIDER=insightface
+#
+# Embedding buffalo_l (512-d) dan SFace (128-d) TIDAK BOLEH dibandingkan; skala skornya berbeda,
+# jadi ambang dan band juga tidak boleh dibawa dari satu ke yang lain.
+-r requirements.txt
+insightface==0.7.3

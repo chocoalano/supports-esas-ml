@@ -150,3 +150,105 @@ def test_challenge_endpoint_works_without_a_body(client):
 
     assert response.status_code == 200, response.text
     assert len(response.json()["actions"]) == 2
+
+
+# -- one challenge, one token -------------------------------------------------
+#
+# Replay protection is the caller's: it claims the challenge once. A caller that
+# keys that claim on the token it was sent - rather than on the `cid` inside it -
+# is only safe if a challenge has exactly one spelling. It had many: the decoder
+# skipped characters outside the alphabet, stopped at padding and ignored what
+# followed, and took either base64 alphabet.
+
+
+def _leniently(part: str) -> bytes:
+    """What a forgiving decoder - the one this service used to have - makes of `part`."""
+    import base64
+
+    return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+
+
+def _same_bytes_other_spelling(part: str) -> str:
+    """`part` with its last character changed to another that decodes to the same bytes.
+
+    The last character of an unpadded base64 string carries bits nothing reads.
+    """
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    for candidate in alphabet:
+        other = part[:-1] + candidate
+        if candidate != part[-1] and _leniently(other) == _leniently(part):
+            return other
+    raise AssertionError("every bit of the last character is read; pick another part")
+
+
+def _respellings(token: str) -> dict[str, str]:
+    payload, signature = token.split(".")
+    padded_payload = payload + "=" * (-len(payload) % 4)
+
+    return {
+        "junk-inside-the-payload": f"{payload[:5]}!*$\n{payload[5:]}.{signature}",
+        "junk-after-the-signature": f"{token}!!!!",
+        "padding-on-the-signature": f"{token}=",
+        "padding-then-more-after-the-signature": f"{token}=AAAA",
+        "padding-on-the-payload": f"{padded_payload}.{signature}",
+        "padding-then-more-after-the-payload": f"{padded_payload}QUJD.{signature}",
+        "the-other-base64-alphabet": token.replace("-", "+").replace("_", "/"),
+        "unread-bits-in-the-signature": f"{payload}.{_same_bytes_other_spelling(signature)}",
+        "a-space-in-front": f" {token}",
+        "a-newline-behind": f"{token}\n",
+        "a-third-part": f"{token}.{signature}",
+    }
+
+
+def _a_token_with_every_kind_of_character(challenges: ChallengeService) -> str:
+    """Issued tokens are random; draw until one has `-` or `_` in it and padding to drop."""
+    for _ in range(200):
+        _, token = challenges.issue()
+        payload, _signature = token.split(".")
+        if ("-" in token or "_" in token) and len(payload) % 4:
+            return token
+    raise AssertionError("no token with a url-safe character in 200 draws")
+
+
+@pytest.mark.parametrize("spelling", list(_respellings("abcdefg.hijklmnopqr")))
+def test_a_challenge_has_exactly_one_token(challenges: ChallengeService, spelling: str):
+    token = _a_token_with_every_kind_of_character(challenges)
+    respelt = _respellings(token)[spelling]
+    assert respelt != token
+
+    assert challenges.verify_token(token).actions  # the token as issued is accepted...
+
+    with pytest.raises(ChallengeTokenError, match="malformed"):
+        challenges.verify_token(respelt)  # ...and no other spelling of it is
+
+
+def test_unread_bits_in_the_payload_are_not_another_token(challenges: ChallengeService):
+    for _ in range(200):
+        _, token = challenges.issue()
+        payload, signature = token.split(".")
+        if len(payload) % 4:  # only then does the last character carry spare bits
+            break
+
+    with pytest.raises(ChallengeTokenError, match="malformed"):
+        challenges.verify_token(f"{_same_bytes_other_spelling(payload)}.{signature}")
+
+
+@pytest.mark.parametrize("token", ["", ".", "a.", ".b", "a.b.c", "a b.c", "é.b", "a.=="])
+def test_what_is_not_two_base64url_parts_is_malformed(challenges: ChallengeService, token: str):
+    with pytest.raises(ChallengeTokenError, match="malformed"):
+        challenges.verify_token(token)
+
+
+def test_a_signed_payload_with_a_number_no_integer_can_hold_is_invalid_not_a_crash(
+    settings: Settings,
+):
+    """`int(1e999)` raises OverflowError, which is not a ValueError. Only the holder of the
+    key can get this far, and it should still be a refusal rather than a 500."""
+    import hashlib
+    import hmac
+
+    payload = b'{"act":["turn_left"],"cid":"x","exp":1e999,"iat":1}'
+    signature = hmac.new(settings.challenge_secret.encode(), payload, hashlib.sha256).digest()
+
+    with pytest.raises(ChallengeTokenError, match="payload"):
+        ChallengeService(settings).verify_token(f"{_b64encode(payload)}.{_b64encode(signature)}")

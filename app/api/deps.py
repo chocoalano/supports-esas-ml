@@ -1,14 +1,16 @@
 """Dependency wiring.
 
-Heavy objects (the ONNX session, the frame sampler, the concurrency limiter) are
+Heavy objects (the face engine, the frame sampler, the concurrency limiter) are
 process-wide singletons; the service that ties them together is resolved through
 `Depends` so tests can override any single piece.
 """
 
 from __future__ import annotations
 
-from functools import lru_cache
-from typing import Annotated
+import threading
+from collections.abc import Callable
+from functools import lru_cache, wraps
+from typing import Annotated, TypeVar
 
 from anyio import Semaphore
 from fastapi import Depends, Header
@@ -17,31 +19,83 @@ from app.api.security import require_api_key
 from app.api.throttle import FixedWindowLimiter
 from app.core.config import Settings, get_settings
 from app.core.disconnect import CancellableFaceEngine, CancellableFrameSampler
+from app.core.errors import OcrDisabledError, SttDisabledError, TtsDisabledError
 from app.services.challenge import ChallengeService
 from app.services.face_engine import FaceEngine, InsightFaceEngine
+from app.services.face_guard import FlooredVerificationService
+from app.services.face_opencv import OpenCvFaceEngine
 from app.services.liveness import LivenessService
+from app.services.ocr.engine import OcrEngine
+from app.services.ocr.factory import build_ocr_engine
+from app.services.ocr.fields.semantic import SemanticScorer, build_scorer
+from app.services.ocr.fields.service import FieldExtractionService
+from app.services.ocr.gate import OcrGate
+from app.services.ocr.service import OcrService
+from app.services.speech.providers import build_stt_engine, build_tts_engine
+from app.services.speech.stt import SpeechToTextEngine, SpeechToTextService
+from app.services.speech.telemetry import LogTelemetry, SpeechTelemetry
+from app.services.speech.tts import TextToSpeechEngine, TextToSpeechService
 from app.services.verification import VerificationService
 from app.services.video import FrameSampler, OpenCVFrameSampler
 
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 
+T = TypeVar("T")
 
-@lru_cache
+
+def built_once(build: Callable[..., T]) -> Callable[..., T]:
+    """`lru_cache`, with the building done by one thread at a time.
+
+    A cache alone is not enough for an object everybody must share. `lru_cache` holds no
+    lock while its function runs, and a sync dependency runs in the thread pool: requests
+    that arrive together before the first call has finished each build their own object,
+    and all but one are handed something nobody else has. For the inference limiter that
+    was a private semaphore - the concurrency cap not applying to the first burst after a
+    restart, which is when everybody clocks in - and for the engine, the model twice.
+
+    Keeps `cache_clear` (the tests reset these) and is still one function object, which
+    is what `dependency_overrides` is keyed on.
+    """
+    cached = lru_cache(build)
+    lock = threading.RLock()
+
+    @wraps(build)
+    def get(*args: object) -> T:
+        with lock:
+            return cached(*args)
+
+    get.cache_clear = cached.cache_clear  # type: ignore[attr-defined]
+    get.cache_info = cached.cache_info  # type: ignore[attr-defined]
+
+    return get
+
+
+@built_once
 def get_face_engine() -> FaceEngine:
-    return InsightFaceEngine(get_settings())
+    """The configured engine - one of two, never both and never one *for* the other.
+
+    `insightface` is the engine this service shipped with, and is built only when an operator names
+    it: embeddings of the two models are not comparable, so a failure of one is not something the
+    other can quietly cover for.
+    """
+    settings = get_settings()
+    if settings.face_provider == "insightface":
+        return InsightFaceEngine(settings)
+
+    return OpenCvFaceEngine(settings)
 
 
-@lru_cache
+@built_once
 def get_frame_sampler() -> FrameSampler:
     return OpenCVFrameSampler(get_settings())
 
 
-@lru_cache
+@built_once
 def get_inference_limiter() -> Semaphore:
     return Semaphore(max(1, get_settings().max_concurrent_inferences))
 
 
-@lru_cache
+@built_once
 def limiter_for(requests_per_minute: int) -> FixedWindowLimiter:
     """One limiter per configured rate, shared by every request that uses it.
 
@@ -109,7 +163,7 @@ def get_verification_service(
     sampler: FrameSamplerDep,
     settings: SettingsDep,
 ) -> VerificationService:
-    return VerificationService(
+    return FlooredVerificationService(
         engine=CancellableFaceEngine(engine),
         sampler=CancellableFrameSampler(sampler),
         settings=settings,
@@ -120,7 +174,7 @@ def get_verification_service(
 VerificationServiceDep = Annotated[VerificationService, Depends(get_verification_service)]
 
 
-@lru_cache
+@built_once
 def get_challenge_service() -> ChallengeService:
     """Cached: it holds the HMAC key, which must not be regenerated per request."""
     return ChallengeService(get_settings())
@@ -141,3 +195,159 @@ def get_liveness_service(
 
 ChallengeServiceDep = Annotated[ChallengeService, Depends(get_challenge_service)]
 LivenessServiceDep = Annotated[LivenessService, Depends(get_liveness_service)]
+
+
+# --- Speech ------------------------------------------------------------------
+#
+# Speech shares nothing with Face below this line: its own engines, its own
+# semaphores. `get_inference_limiter()` stays Face's alone, and so does the
+# meaning of FSA_MAX_CONCURRENT_INFERENCES.
+
+
+@lru_cache
+def get_stt_engine() -> SpeechToTextEngine:
+    return build_stt_engine(get_settings())
+
+
+@lru_cache
+def get_tts_engine() -> TextToSpeechEngine:
+    return build_tts_engine(get_settings())
+
+
+@lru_cache
+def get_speech_telemetry() -> SpeechTelemetry:
+    """Process-wide: it counts requests in flight. Swap it here for a metrics sink."""
+    return LogTelemetry()
+
+
+@lru_cache
+def get_stt_limiter() -> Semaphore:
+    return Semaphore(max(1, get_settings().stt_max_concurrent))
+
+
+@lru_cache
+def get_tts_limiter() -> Semaphore:
+    return Semaphore(max(1, get_settings().tts_max_concurrent))
+
+
+def require_stt(settings: SettingsDep) -> None:
+    if not settings.stt_enabled:
+        raise SttDisabledError("Speech-to-text is disabled on this service.")
+
+
+def require_tts(settings: SettingsDep) -> None:
+    if not settings.tts_enabled:
+        raise TtsDisabledError("Text-to-speech is disabled on this service.")
+
+
+# The feature gate is declared before the engine, and FastAPI resolves a
+# dependency's parameters in order: a disabled feature refuses the request
+# without its engine ever being constructed.
+
+
+SpeechTelemetryDep = Annotated[SpeechTelemetry, Depends(get_speech_telemetry)]
+
+
+def get_stt_service(
+    settings: SettingsDep,
+    _enabled: Annotated[None, Depends(require_stt)],
+    engine: Annotated[SpeechToTextEngine, Depends(get_stt_engine)],
+    telemetry: SpeechTelemetryDep,
+) -> SpeechToTextService:
+    return SpeechToTextService(
+        engine=engine, settings=settings, limiter=get_stt_limiter(), telemetry=telemetry
+    )
+
+
+def get_tts_service(
+    settings: SettingsDep,
+    _enabled: Annotated[None, Depends(require_tts)],
+    engine: Annotated[TextToSpeechEngine, Depends(get_tts_engine)],
+    telemetry: SpeechTelemetryDep,
+) -> TextToSpeechService:
+    return TextToSpeechService(
+        engine=engine, settings=settings, limiter=get_tts_limiter(), telemetry=telemetry
+    )
+
+
+TtsEnabledDep = Annotated[None, Depends(require_tts)]
+SttServiceDep = Annotated[SpeechToTextService, Depends(get_stt_service)]
+TtsServiceDep = Annotated[TextToSpeechService, Depends(get_tts_service)]
+
+
+# --- OCR ---------------------------------------------------------------------
+#
+# OCR shares nothing with Face or Speech below this line but the guard above: its own engine,
+# its own gate - a semaphore of its own and a bounded queue in front of it. A burst of
+# documents cannot take a slot attendance was waiting for, and the other way round.
+
+
+@lru_cache
+def get_ocr_engine() -> OcrEngine:
+    return build_ocr_engine(get_settings())
+
+
+@lru_cache
+def get_ocr_gate() -> OcrGate:
+    settings = get_settings()
+
+    return OcrGate(
+        max_concurrent=settings.ocr_max_concurrent,
+        max_queued=settings.ocr_max_queued,
+        queue_timeout=settings.ocr_queue_timeout_seconds,
+    )
+
+
+def require_ocr(settings: SettingsDep) -> None:
+    if not settings.ocr_enabled:
+        raise OcrDisabledError("OCR is disabled on this service.")
+
+
+# Declared before the engine, as the Speech gates are: a disabled OCR refuses the request
+# before anything about it is constructed.
+def get_ocr_service(
+    settings: SettingsDep,
+    _enabled: Annotated[None, Depends(require_ocr)],
+    engine: Annotated[OcrEngine, Depends(get_ocr_engine)],
+    gate: Annotated[OcrGate, Depends(get_ocr_gate)],
+) -> OcrService:
+    return OcrService(engine=engine, settings=settings, gate=gate)
+
+
+OcrEngineDep = Annotated[OcrEngine, Depends(get_ocr_engine)]
+OcrServiceDep = Annotated[OcrService, Depends(get_ocr_service)]
+
+
+# --- field extraction against a caller's schema -----------------------------------------------
+#
+# The matching stage has a gate of its own (see `FieldExtractionService`), and the local
+# embedding model - when it is provisioned - is loaded once per process. `None` when it is not:
+# extraction then runs on the lexicon alone and says so in `meta.semantic`.
+
+
+@lru_cache
+def get_semantic_scorer() -> SemanticScorer | None:
+    return build_scorer(get_settings())
+
+
+@lru_cache
+def get_extract_gate() -> OcrGate:
+    settings = get_settings()
+
+    return OcrGate(
+        max_concurrent=settings.ocr_extract_max_concurrent,
+        max_queued=settings.ocr_extract_max_queued,
+        queue_timeout=settings.ocr_queue_timeout_seconds,
+    )
+
+
+def get_field_service(
+    settings: SettingsDep,
+    ocr: OcrServiceDep,
+    scorer: Annotated[SemanticScorer | None, Depends(get_semantic_scorer)],
+    gate: Annotated[OcrGate, Depends(get_extract_gate)],
+) -> FieldExtractionService:
+    return FieldExtractionService(ocr=ocr, settings=settings, scorer=scorer, gate=gate)
+
+
+FieldServiceDep = Annotated[FieldExtractionService, Depends(get_field_service)]

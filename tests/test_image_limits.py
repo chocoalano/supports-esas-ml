@@ -167,3 +167,46 @@ def test_verify_image_refuses_a_photo_over_the_pixel_cap(client, settings):
     assert error["code"] == "payload_too_large"
     assert "Reference image #1" in error["message"]
     assert error["details"]["max_pixels"] == 1000
+
+
+# -- a picture the decoder refuses on its own terms -----------------------------------------
+#
+# OpenCV will not decode a picture with a side over 2^20 pixels, and says so by raising
+# rather than by returning nothing. 2,000,000 x 4 is 8 megapixels - far under the cap, so
+# the header check lets it through - and a megabyte as a 1-bit BMP.
+
+
+def wide_bmp(width: int, height: int) -> bytes:
+    """A 1-bit BMP of that size, all zeros: valid, and small."""
+    row = ((width + 31) // 32) * 4
+    offset = 14 + 40 + 8
+    data = bytes(row * height)
+
+    return (
+        b"BM"
+        + struct.pack("<IHHI", offset + len(data), 0, 0, offset)
+        + struct.pack("<IiiHHIIiiII", 40, width, height, 1, 1, 0, len(data), 2835, 2835, 0, 0)
+        + b"\x00\x00\x00\x00\xff\xff\xff\x00"
+        + data
+    )
+
+
+@pytest.mark.parametrize(
+    ("width", "height"), [(2_000_000, 4), (4, 1_200_000)], ids=["too-wide", "too-tall"]
+)
+def test_a_picture_the_decoder_raises_on_is_an_undecodable_picture(width: int, height: int):
+    """It was an unhandled `cv2.error`: a 500, where every other bad picture is a 422."""
+    with pytest.raises(InvalidUploadError, match="could not be decoded"):
+        media.decode_image(
+            wide_bmp(width, height), max_side=1600, max_pixels=100_000_000, label="Capture"
+        )
+
+
+def test_verify_image_answers_422_for_a_picture_the_decoder_raises_on(client):
+    files = build_image_files()
+    files[0] = ("images", ("wide.bmp", wide_bmp(2_000_000, 4), "image/bmp"))
+
+    response = client.post(ENDPOINT, files=files)
+
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["code"] == "invalid_upload"

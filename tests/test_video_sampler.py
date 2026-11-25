@@ -198,3 +198,72 @@ def test_a_clip_inside_the_limit_still_passes_when_unmarked(
 
     assert len(result.frames) > 0
     assert result.duration_seconds == pytest.approx(2.0, abs=0.2)
+
+
+# -- a frame rate nobody believes -----------------------------------------------------------
+#
+# A container with no frame count has one worked out for it: duration x frame rate. A
+# Matroska stream with no default frame duration reports its time base as its rate - 1000 -
+# so a five-second, 150-frame clip is "4918 frames at 1000 fps". The rate was thrown away
+# as implausible and the count that came from it was kept.
+
+
+def with_container_saying(monkeypatch: pytest.MonkeyPatch, *, fps: float, frames: float) -> None:
+    real_get = cv2.VideoCapture.get
+
+    def claimed(self, prop):  # noqa: ANN001 - patching an OpenCV method
+        if prop == cv2.CAP_PROP_FPS:
+            return fps
+        if prop == cv2.CAP_PROP_FRAME_COUNT:
+            return frames
+        return real_get(self, prop)
+
+    monkeypatch.setattr(cv2.VideoCapture, "get", claimed)
+
+
+@pytest.mark.parametrize("wanted", [24, 60], ids=["similarity", "liveness"])
+def test_a_frame_count_worked_out_from_a_rate_nobody_believes_does_not_set_the_stride(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch, wanted: int
+):
+    """The stride was 1800 // 24 = 75, so 150 real frames gave two samples.
+
+    Two frames is under `min_frames_with_face`: every such clip was `inconclusive`, and with
+    a challenge its five samples were `not_enough_frames`, whoever was in it.
+    """
+    path = write_video(tmp_path / "matroska-like.mp4", frames=150, fps=30, size=(64, 48))
+    with_container_saying(monkeypatch, fps=1000.0, frames=4918.0)
+
+    result = OpenCVFrameSampler(settings).sample(path, max_frames=wanted)
+
+    assert len(result.frames) >= 24
+    assert result.frames[-1].index > 100  # and they reach the end of the clip
+    assert result.fps is None
+    assert result.total_frames == 150  # what was read, not what the bad rate implied
+    assert result.duration_seconds == pytest.approx(5.0, abs=0.2)
+
+
+def test_a_clip_whose_rate_is_not_believed_is_still_held_to_the_length_limit(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+):
+    """Without a rate there was no duration, and without a duration no limit applied."""
+    settings.max_video_seconds = 2.0
+    path = write_video(tmp_path / "slow-motion.mp4", frames=150, fps=30, size=(64, 48))
+    with_container_saying(monkeypatch, fps=250.0, frames=150.0)
+
+    with pytest.raises(VideoDecodeError) as refusal:
+        OpenCVFrameSampler(settings).sample(path)
+
+    assert refusal.value.details["duration_seconds"] == pytest.approx(5.0, abs=0.2)
+
+
+def test_a_short_clip_whose_rate_is_not_believed_is_read(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+):
+    settings.max_video_seconds = 60.0
+    path = write_video(tmp_path / "slow-motion.mp4", frames=150, fps=30, size=(64, 48))
+    with_container_saying(monkeypatch, fps=250.0, frames=150.0)
+
+    result = OpenCVFrameSampler(settings).sample(path)
+
+    assert len(result.frames) == settings.max_sampled_frames
+    assert result.truncated is False

@@ -1,0 +1,54 @@
+# OCR runtime: /ocr/* only. Same code and venv as fsa-face and fsa-speech, its own process.
+#
+#   /etc/systemd/system/fsa-ocr.service
+#
+# A third process rather than another router in either of the others, for the same reasons
+# Speech is its own: failures, scaling, deployment, concurrency, rate limits and logs stay
+# apart - and OCR reads documents from outside, which is the best reason of all to keep it
+# away from the process that holds the attendance model. It loads no Face or Speech model.
+#
+# What it needs on the host: the Tesseract program (`apt install tesseract-ocr`), and language
+# data provisioned before start with scripts/provision_ocr_languages.py. This process never
+# downloads anything; missing data is a fast 503 that names the language.
+#
+# Sizing - worker processes, memory and CPU limits - is a deployment decision made for the
+# hardware at hand: see ocr.env, and fsa-ocr.service.d/limits.conf.example. Measured on one
+# development host (scripts/benchmark_ocr.py), OCR beside Face slowed Face by about 1.7 times,
+# so on a shared host cap OCR with CPUQuota or give it a host of its own.
+[Unit]
+Description=Face Similarity API - OCR runtime (PNG/PDF text extraction)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=faceapi
+Group=faceapi
+# Not the Face runtime's directory: the settings loader reads `.env` from the working directory
+# and the Face runtime's `.env` must not leak into this one.
+WorkingDirectory=/opt/face-api/ocr
+EnvironmentFile=/opt/face-api/ocr.env
+# Set here, after the env file, so nothing in it can turn this runtime into something else.
+Environment=FSA_RUNTIME_ROLE=ocr
+Environment=FSA_OCR_ENABLED=true
+ExecStart=/opt/face-api/venv/bin/uvicorn app.main:app --app-dir /opt/face-api/app \
+    --host 127.0.0.1 --port 8003 --timeout-keep-alive 65
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=60
+# uvicorn drains the request in hand before it stops; a document can take up to the processing
+# deadline, so the stop is given that long (plus a margin) before it is killed.
+TimeoutStopSec=100
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+# The only place it writes is its own private /tmp (FSA_OCR_TEMP_DIR, unset): one directory per
+# request, removed when the request ends. It reads FSA_OCR_TESSDATA_DIR and nothing else.
+# No access to the Face runtime's .env, the Face models, tenant storage or any database.
+
+[Install]
+WantedBy=multi-user.target

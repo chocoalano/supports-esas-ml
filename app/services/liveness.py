@@ -4,18 +4,33 @@ Everything is measured **relative to the person's own neutral pose** (the median
 across the clip) rather than against absolute angles: face shapes and camera
 placement vary far too much for fixed thresholds to hold.
 
-Geometry, all in image coordinates (y grows downward):
+Geometry. Head pose is read in the face's own frame, not along the image's axes: the
+nose tip, seen from the middle of the eyes, is written as
 
-* ``yaw_ratio``   = (nose.x - eye_midpoint.x) / eye_distance.
+    nose - eye_midpoint = yaw_ratio * (eye to eye) + pitch_ratio * (eye_midpoint to mouth_midpoint)
+
+* ``yaw_ratio``   = how far the nose sits along the eye line, in eye distances.
   Turning the head towards the person's own left moves the nose tip towards the
   right-hand side of the image, so a turn to their left is a *positive* delta.
-* ``pitch_ratio`` = (nose.y - eye_midpoint.y) / eye_distance.
-  Lifting the chin shortens the eye-to-nose drop, so looking up is a *negative*
-  delta.
+* ``pitch_ratio`` = how far the nose sits down the line from the eyes to the mouth, as
+  a share of that line. Lifting the chin draws the nose up towards the eyes, so
+  looking up is a *negative* delta.
 * ``eye_ratio``   = eye aspect ratio; collapses towards 0 when the eyes close.
 * ``mouth_ratio`` = inner-lip opening / mouth width.
 
-The last two need the 68-point landmark model (`FSA_ENABLE_LANDMARKS=true`).
+Why the face's own frame. Measured along the image's axes - nose offset over eye distance
+- the two numbers moved whenever the picture of the face did: a printed photograph rolled
+33 degrees in its own plane read as a head turn, turned 45 degrees about its vertical
+axis as a nod down, tilted 55 degrees about its horizontal axis as a nod up, and a
+two-action challenge was passed with a sheet of paper. In the frame of the eye line and
+the eye-to-mouth line, any such movement of a *flat* face moves all five points together
+and leaves both numbers exactly where they were; they move only when the nose, which
+stands out from the face, is seen from another side. For a face looking straight at an
+upright camera the two readings are the old ones, bar the unit of the second.
+
+The last two need 68-point landmarks, which only the InsightFace engine provides (and
+only with `FSA_ENABLE_LANDMARKS=true`); an engine that gives five keypoints cannot
+measure them.
 """
 
 from __future__ import annotations
@@ -41,6 +56,17 @@ RIGHT_EYE = (36, 37, 38, 39, 40, 41)
 LEFT_EYE = (42, 43, 44, 45, 46, 47)
 NOSE_TIP = 30
 INNER_LIPS = (60, 61, 62, 63, 64, 65, 66, 67)
+#: The corners of the mouth: the two ends of the inner lip line.
+MOUTH_CORNERS = (60, 64)
+
+#: The eye line and the eye-to-mouth line must stand at least this far from parallel
+#: (the sine of the angle between them; 0.25 is about 14 degrees). On a face they are
+#: near enough at right angles. Closer than this they no longer span a frame, and a
+#: nose read in it would be a small error divided by a number near zero.
+MIN_FRAME_SINE = 0.25
+#: ...and neither may be shorter than this share of the other. A face seen so far from the
+#: side, or from so far above, that one of them has all but vanished is past measuring.
+MIN_FRAME_ASPECT = 0.2
 
 
 @dataclass(frozen=True)
@@ -81,34 +107,73 @@ def metrics_from_face(face: DetectedFace, frame: SampledFrame) -> FaceMetrics | 
     landmarks = face.landmarks_68
     keypoints = face.keypoints
 
+    # In both layouts the first eye is the one on the image's left (the person's own
+    # right), which is what makes a turn to the person's left the positive direction.
     if landmarks is not None and len(landmarks) >= 68:
         right_eye = landmarks[list(RIGHT_EYE)]
         left_eye = landmarks[list(LEFT_EYE)]
         eye_centres = (right_eye.mean(axis=0), left_eye.mean(axis=0))
         nose = landmarks[NOSE_TIP]
+        mouth = landmarks[list(MOUTH_CORNERS)].mean(axis=0)
         eye_ratio = (_eye_aspect_ratio(right_eye) + _eye_aspect_ratio(left_eye)) / 2.0
         mouth_ratio = _mouth_aspect_ratio(landmarks)
-    elif keypoints is not None and len(keypoints) >= 3:
+    elif keypoints is not None and len(keypoints) >= 5:
         eye_centres = (keypoints[0], keypoints[1])
         nose = keypoints[2]
+        mouth = (keypoints[3] + keypoints[4]) / 2.0
         eye_ratio = None
         mouth_ratio = None
     else:
         return None
 
-    eye_distance = float(np.linalg.norm(eye_centres[1] - eye_centres[0]))
-    if eye_distance < 1e-3:
+    pose = _nose_in_face_frame(eye_centres[0], eye_centres[1], mouth, nose)
+    if pose is None:
         return None
 
-    midpoint = (eye_centres[0] + eye_centres[1]) / 2.0
     return FaceMetrics(
         frame_index=frame.index,
         timestamp_seconds=frame.timestamp_seconds,
-        yaw_ratio=float((nose[0] - midpoint[0]) / eye_distance),
-        pitch_ratio=float((nose[1] - midpoint[1]) / eye_distance),
+        yaw_ratio=pose[0],
+        pitch_ratio=pose[1],
         eye_ratio=eye_ratio,
         mouth_ratio=mouth_ratio,
     )
+
+
+def _nose_in_face_frame(
+    first_eye: np.ndarray, second_eye: np.ndarray, mouth: np.ndarray, nose: np.ndarray
+) -> tuple[float, float] | None:
+    """Where the nose tip is in the frame the face itself spans: (along the eyes, down to
+    the mouth).
+
+    Solves `nose - midpoint = along * eye_line + down * mouth_line` for the two.
+    Both lines are taken as they appear in the picture, at whatever angle to each other:
+    projecting the nose onto each of them separately is only the same thing while they
+    are at right angles, and a sheet rolled and then turned shows them sheared - read
+    that way, 45 degrees of roll with 60 of turn was a "head turn" of 0.34.
+
+    None when the points do not span a frame to read anything in.
+    """
+    eye_line = np.asarray(second_eye, dtype=np.float64) - np.asarray(first_eye, dtype=np.float64)
+    midpoint = (np.asarray(first_eye, dtype=np.float64) + second_eye) / 2.0
+    mouth_line = np.asarray(mouth, dtype=np.float64) - midpoint
+    offset = np.asarray(nose, dtype=np.float64) - midpoint
+
+    eye_distance = float(np.linalg.norm(eye_line))
+    face_height = float(np.linalg.norm(mouth_line))
+    if min(eye_distance, face_height) < 1e-3:
+        return None
+    if min(eye_distance, face_height) < MIN_FRAME_ASPECT * max(eye_distance, face_height):
+        return None
+
+    spanned = float(eye_line[0] * mouth_line[1] - eye_line[1] * mouth_line[0])
+    if abs(spanned) < MIN_FRAME_SINE * eye_distance * face_height:
+        return None
+
+    along = float(offset[0] * mouth_line[1] - offset[1] * mouth_line[0]) / spanned
+    down = float(eye_line[0] * offset[1] - eye_line[1] * offset[0]) / spanned
+
+    return along, down
 
 
 def _eye_aspect_ratio(eye: np.ndarray) -> float:
@@ -198,9 +263,14 @@ class LivenessAnalyzer:
 
         missing_landmarks = [item.reason == "landmarks_unavailable" for item in outcomes]
         if any(missing_landmarks):
+            # Two different remedies, and which applies depends on the engine: one
+            # switch turns the landmarks on where they exist, and no switch does
+            # where the detector gives five keypoints and nothing else.
             warnings.append(
-                "Blink and mouth checks need the 68-point landmark model; enable "
-                "FSA_ENABLE_LANDMARKS."
+                "Blink and mouth checks need 68-point landmarks, and the face engine gave "
+                "none. With the InsightFace engine, enable FSA_ENABLE_LANDMARKS. An engine "
+                "that gives five keypoints cannot measure these actions at all: leave "
+                "blink and open_mouth out of FSA_CHALLENGE_ACTIONS."
             )
 
         return LivenessOutcome(

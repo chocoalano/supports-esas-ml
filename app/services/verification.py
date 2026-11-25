@@ -242,6 +242,16 @@ class VerificationService:
                 warnings.append(
                     "Liveness challenge failed; actions not observed: " + ", ".join(failed) + "."
                 )
+                left_out = self._frames_left_out_of_liveness(frame_reports)
+                if left_out:
+                    # Said in so many words, or a genuine person whose turned head
+                    # lost the match is told only that they did not move.
+                    warnings.append(
+                        f"{left_out} frame(s) showed a face that did not match the reference "
+                        "photos and were not used for the liveness check: the actions have to "
+                        "be performed by the person being verified, facing the camera closely "
+                        "enough to be recognised."
+                    )
 
         return VerificationResponse(
             passed=decision is Decision.MATCH and (liveness is None or liveness.live),
@@ -319,6 +329,7 @@ class VerificationService:
             max_side=self._settings.image_max_side,
             max_pixels=self._settings.image_max_pixels,
             label="Capture",
+            allowed_types=self._settings.allowed_image_types,
         )
         faces = self._engine.detect(image)
 
@@ -492,6 +503,7 @@ class VerificationService:
                 max_side=self._settings.image_max_side,
                 max_pixels=self._settings.image_max_pixels,
                 label=label,
+                allowed_types=self._settings.allowed_image_types,
             )
             faces = self._engine.detect(image)
             if not faces:
@@ -574,11 +586,18 @@ class VerificationService:
             best_reference = int(np.argmax(row))
             similarity = float(row[best_reference])
 
+            matched = similarity >= self._settings.frame_match_threshold
+
             # Liveness is measured on the same face the score came from, so a
-            # bystander cannot perform the actions on someone else's behalf.
-            entry = metrics_from_face(faces[face_position], frame)
-            if entry is not None:
-                metrics.append(entry)
+            # bystander cannot perform the actions on someone else's behalf - and,
+            # unless that is turned off, only where that face matched: the closest
+            # face in a frame is still nobody's when it matches no reference, and
+            # a clip that shows a photograph of one person and then the live face
+            # of another must not borrow its liveness from the second.
+            if matched or not self._settings.liveness_require_matching_frames:
+                entry = metrics_from_face(faces[face_position], frame)
+                if entry is not None:
+                    metrics.append(entry)
 
             similarity_rows.append(row)
             reports.append(
@@ -589,12 +608,19 @@ class VerificationService:
                     detection_score=round(faces[face_position].det_score, 4),
                     bbox=to_bbox(faces[face_position]),
                     similarity=round(similarity, 4),
-                    matched=similarity >= self._settings.frame_match_threshold,
+                    matched=matched,
                     best_reference_index=best_reference,
                 )
             )
 
         return reports, similarity_rows, multi_face_frames, metrics
+
+    def _frames_left_out_of_liveness(self, frame_reports: list[FrameReport]) -> int:
+        """Frames whose face the challenge was not measured on, because it matched nobody."""
+        if not self._settings.liveness_require_matching_frames:
+            return 0
+
+        return sum(1 for report in frame_reports if report.face_detected and not report.matched)
 
     def _apply_per_reference_stats(
         self,
