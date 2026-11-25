@@ -13,6 +13,7 @@ import time
 import uuid
 from typing import Annotated
 
+from anyio import Lock, to_thread
 from fastapi import APIRouter, Form, Request, Response
 from fastapi.responses import JSONResponse
 
@@ -31,6 +32,7 @@ from app.schemas.ocr import (
     WordOut,
 )
 from app.schemas.verification import ErrorResponse
+from app.services.ocr.engine import OcrEngine
 from app.services.ocr.factory import library_problem
 from app.services.ocr.service import Extraction
 from app.services.ocr.types import Box, Page
@@ -135,20 +137,41 @@ async def extract(
     summary="Whether OCR could read a document right now",
     responses={503: {"model": OcrReadiness, "description": "Not ready, and why"}},
 )
-async def ready(settings: SettingsDep, engine: OcrEngineDep) -> Response:
+async def ready(request: Request, settings: SettingsDep, engine: OcrEngineDep) -> Response:
     """Open, like `/health`: a probe has no key. It says ready or why not, and nothing else -
     no path, no library message, no document."""
     if not settings.ocr_enabled:
         return _readiness(503, engine.name, None, "disabled")
 
+    # What the engine says about itself is a child process (`--version`, `--list-langs`), with
+    # timeouts of ten and fifteen seconds. Asked from here it would stop the event loop - every
+    # other request, every disconnect watcher, every queue timeout - for as long as it took, on
+    # a route nobody needs a key for. So it is asked from a thread, and by one probe at a time:
+    # the others wait here, on the loop, and then find the answer cached. Without the lock each
+    # of them would hold a thread of the pool the documents are read on.
+    async with _probe_lock(request):
+        code, version, reason = await to_thread.run_sync(_probe, engine)
+
+    return _readiness(code, engine.name, version, reason)
+
+
+def _probe(engine: OcrEngine) -> tuple[int, str, str | None]:
+    version = engine.version()
     if problem := library_problem():
-        return _readiness(503, engine.name, engine.version(), problem)
+        return 503, version, problem
 
     status = engine.readiness()
-    if status.ready:
-        return _readiness(200, engine.name, engine.version(), None)
 
-    return _readiness(503, engine.name, engine.version(), status.reason)
+    return (200, version, None) if status.ready else (503, version, status.reason)
+
+
+def _probe_lock(request: Request) -> Lock:
+    """One lock per application, made on first use: it belongs to the loop that serves it."""
+    state = request.app.state
+    if getattr(state, "ocr_probe_lock", None) is None:
+        state.ocr_probe_lock = Lock()  # no await between the check and this: no second lock
+
+    return state.ocr_probe_lock
 
 
 def _readiness(code: int, engine: str, version: str | None, reason: str | None) -> JSONResponse:

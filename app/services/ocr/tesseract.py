@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -63,6 +64,9 @@ class TesseractEngine:
         self._settings = settings
         self._version: str | None = None
         self._languages: tuple[float, frozenset[str]] | None = None
+        #: Held while the engine is being asked about itself, so that requests and probes
+        #: arriving together with a cold cache start one child process and not one each.
+        self._asking = threading.Lock()
 
     # -- readiness ---------------------------------------------------------------------------
 
@@ -74,31 +78,57 @@ class TesseractEngine:
         return ["--tessdata-dir", directory] if directory else []
 
     def version(self) -> str:
-        if self._version is None:
-            binary = self._binary()
-            self._version = "unknown"
-            if binary:
-                try:
-                    done = subprocess.run(
-                        [binary, "--version"],
-                        capture_output=True,
-                        text=True,
-                        timeout=10,
-                        env=self._environment(),
-                    )
-                    first = (done.stdout or done.stderr).splitlines()
-                    match = re.search(r"(\d+\.\d+(?:\.\d+)?\S*)", first[0] if first else "")
-                    self._version = match.group(1) if match else "unknown"
-                except (OSError, subprocess.SubprocessError):
-                    pass
+        if self._version is not None:
+            return self._version
+
+        with self._asking:
+            if self._version is None:
+                self._version = self._ask_version()
 
         return self._version
 
-    def installed_languages(self) -> frozenset[str]:
-        now = time.monotonic()
-        if self._languages and now - self._languages[0] < LANGUAGE_CACHE_SECONDS:
-            return self._languages[1]
+    def _ask_version(self) -> str:
+        binary = self._binary()
+        if binary:
+            try:
+                done = subprocess.run(
+                    [binary, "--version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    env=self._environment(),
+                )
+                first = (done.stdout or done.stderr).splitlines()
+                match = re.search(r"(\d+\.\d+(?:\.\d+)?\S*)", first[0] if first else "")
+                if match:
+                    return match.group(1)
+            except (OSError, subprocess.SubprocessError):
+                pass
 
+        return "unknown"
+
+    def _fresh_languages(self) -> frozenset[str] | None:
+        cached = self._languages
+        if cached and time.monotonic() - cached[0] < LANGUAGE_CACHE_SECONDS:
+            return cached[1]
+
+        return None
+
+    def installed_languages(self) -> frozenset[str]:
+        known = self._fresh_languages()
+        if known is not None:
+            return known
+
+        with self._asking:
+            # Whoever held the lock was asking the same question: its answer is this one's.
+            known = self._fresh_languages()
+            if known is not None:
+                return known
+
+            return self._ask_languages()
+
+    def _ask_languages(self) -> frozenset[str]:
+        now = time.monotonic()
         binary = self._binary()
         if binary is None:
             raise OcrEngineUnavailableError(

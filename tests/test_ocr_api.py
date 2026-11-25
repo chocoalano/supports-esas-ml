@@ -901,6 +901,81 @@ def test_the_readiness_probe_needs_no_key_and_says_only_whether_and_why_not(ocr_
     assert "/" not in json.dumps(broken.json())  # no path, no library message
 
 
+def test_the_readiness_probe_asks_the_engine_from_a_thread_not_from_the_event_loop(ocr_settings):
+    """The engine's answers are child processes (`--version`, `--list-langs`, 10 and 15 seconds
+    of timeout). Asked from the event loop they stopped every other request for as long as they
+    took - measured: a 2 s `--list-langs` held a concurrent /health for 1.8 s - on a route that
+    needs no key."""
+    import asyncio
+
+    seen: list[tuple[str, str]] = []
+
+    class Watching(FakeOcrEngine):
+        def _note(self, what: str) -> None:
+            try:
+                asyncio.get_running_loop()
+                seen.append((what, "event loop"))
+            except RuntimeError:
+                seen.append((what, "thread"))
+
+        def version(self):
+            self._note("version")
+            return super().version()
+
+        def readiness(self):
+            self._note("readiness")
+            return super().readiness()
+
+    with make_ocr_client(ocr_settings, Watching()) as client:
+        assert client.get("/api/v1/ocr/ready").status_code == 200
+
+    assert {what for what, _ in seen} == {"version", "readiness"}
+    assert {where for _, where in seen} == {"thread"}
+
+
+def test_probes_that_arrive_together_are_answered_one_at_a_time(ocr_settings):
+    """Nobody needs a key to probe. Eight at once must not be eight threads waiting on eight
+    child processes: one asks, the others wait on the loop and find the answer cached."""
+    import threading
+    import time
+
+    import anyio
+    import httpx
+
+    inside = {"now": 0, "most": 0}
+    guard = threading.Lock()
+
+    class Slow(FakeOcrEngine):
+        def readiness(self):
+            with guard:
+                inside["now"] += 1
+                inside["most"] = max(inside["most"], inside["now"])
+            time.sleep(0.05)
+            with guard:
+                inside["now"] -= 1
+            return super().readiness()
+
+    app = make_ocr_client(ocr_settings, Slow()).app
+    codes: list[int] = []
+
+    async def probe(client: httpx.AsyncClient) -> None:
+        codes.append((await client.get("/api/v1/ocr/ready")).status_code)
+
+    async def main() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with (
+            httpx.AsyncClient(transport=transport, base_url="http://ocr") as client,
+            anyio.create_task_group() as group,
+        ):
+            for _ in range(8):
+                group.start_soon(probe, client)
+
+    anyio.run(main)
+
+    assert codes == [200] * 8
+    assert inside["most"] == 1
+
+
 def test_a_departed_client_error_is_a_499_with_its_own_code():
     assert ClientDisconnectedError.status_code == 499
 

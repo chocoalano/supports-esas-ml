@@ -490,6 +490,26 @@ def test_the_language_list_is_asked_for_once_not_on_every_request(fake, tmp_path
     assert len([c for c in fake.calls() if "--list-langs" in c["argv"]]) == 1
 
 
+def test_language_lists_asked_for_at_the_same_moment_start_one_process(fake, tmp_path):
+    """A cold cache and a burst of requests used to start one `--list-langs` each, outside the
+    gate. The first asks; the rest wait for its answer."""
+    fake.mode("eng,ind,osd")
+    engine = engine_for(fake, tmp_path)
+    start = threading.Barrier(8)
+    answers: list[frozenset[str]] = []
+
+    def ask() -> None:
+        start.wait(timeout=10)
+        answers.append(engine.installed_languages())
+
+    threads = [threading.Thread(target=ask) for _ in range(8)]
+    [thread.start() for thread in threads]
+    [thread.join(timeout=30) for thread in threads]
+
+    assert answers == [frozenset({"eng", "ind", "osd"})] * 8
+    assert len([c for c in fake.calls() if "--list-langs" in c["argv"]]) == 1
+
+
 def test_a_single_line_can_be_asked_for_with_its_own_segmentation_mode(fake, tmp_path):
     fake.mode("tsv", SAMPLE_TSV)
 
