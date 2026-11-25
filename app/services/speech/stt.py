@@ -121,6 +121,11 @@ class SpeechToTextService:
             async with receive_audio(upload, max_bytes=settings.stt_max_audio_bytes) as path:
                 event.upload_bytes = path.stat().st_size
                 result = await self.transcribe(path, options, event=event)
+            # The model call could not be interrupted, so it may have finished for a client
+            # that left during it - who is answered nothing. Recorded as that, not as a
+            # success: `status` is what the caller received, and a count of `ok` that
+            # includes answers nobody read hides exactly the requests worth knowing about.
+            check_abandoned()
             event.outcome, event.status = "ok", 200
             return result
         except AppError as exc:

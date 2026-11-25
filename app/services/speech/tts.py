@@ -131,6 +131,9 @@ class TextToSpeechService:
                 raise
 
             event.output_bytes = len(audio)
+            # The last check for a client that has gone was at the last chunk; the stream
+            # can end some time after it. As `SpeechToTextService`: nobody received this.
+            check_abandoned()
             event.outcome, event.status = "ok", 200
             return Synthesis(audio=audio, voice=alias.id)
         except AppError as exc:
