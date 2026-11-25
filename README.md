@@ -1041,6 +1041,27 @@ ia memeriksa isolasi rute kedua runtime, kontrak `/health`, setiap kasus STT/TTS
 jatah batas laju, dan (dengan `--systemd`, di host uji) stop/kill/restart Speech sambil Face
 dipanggil serta `strace` yang membuktikan transkripsi tidak membuka koneksi keluar.
 
+**Foto untuk smoke test Face.** Pemeriksaan Face mengirim foto wajah sungguhan, dan repositori ini
+sengaja tidak menyimpan foto orang. Sediakan sendiri dua berkas dalam satu direktori dan sebutkan
+lewat `FSA_SMOKE_IMAGES`:
+
+| Berkas | Isi |
+|---|---|
+| `Tom_Hanks_54745.png` (atau `.jpg`) | potret satu orang — dialah yang "terdaftar" |
+| `t1.jpg` (atau `.png`) | foto berisi orang lain — wajah penyamar dipotong dari sini |
+
+```bash
+sudo FSA_SMOKE_IMAGES=/root/smoke-foto /opt/face-api/venv/bin/python scripts/smoke_deploy.py \
+    --url https://face-api.example.com --face-key "$FACE_KEY" --speech-key "$SPEECH_KEY" \
+    --audio klip.wav --systemd --output smoke.json
+```
+
+Namanya mengikuti dua contoh bawaan paket `insightface`, tempat keduanya dulu diambil. Paket itu
+milik provider lama dan tidak lagi ikut `requirements.txt`; bila kebetulan terpasang dan
+`FSA_SMOKE_IMAGES` tidak diisi, contohnya tetap dipakai dari sana. Tanpa keduanya skrip berhenti
+seketika dan menyebut berkas yang kurang — berlaku juga untuk `scripts/smoke_face.py`,
+`profile_face.py`, `verify_face_offline.py`, dan `benchmark_ocr.py --with-face`.
+
 `scripts/linux_validation.sh` menjalankan gerbang kompatibilitas di Linux: per versi Python,
 install penuh, perbandingan versi paket dengan install Face-only commit dasar, test, dan smoke
 nyata Face (skor identik dengan commit dasar) dan Speech.

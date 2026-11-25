@@ -7,9 +7,14 @@ upstreams to prove each runtime serves only its own routes. With --systemd
 called, reads the unit's limits, and watches fsa-speech's system calls during
 a transcription to show it opens no network connection.
 
-    sudo /opt/face-api/venv/bin/python scripts/smoke_deploy.py \\
+    sudo FSA_SMOKE_IMAGES=/path/to/two/photographs /opt/face-api/venv/bin/python \\
+        scripts/smoke_deploy.py \\
         --url https://face-api.example.com --face-key "$FACE_KEY" --speech-key "$SPEECH_KEY" \\
         --audio clip.wav --systemd --output smoke.json
+
+The Face checks send real photographs. The repository holds none: FSA_SMOKE_IMAGES names a
+directory with the two files `scripts/smoke_face.py` describes, and the script stops at once
+without them. It also needs httpx and PyAV in the interpreter it runs under.
 
 Exit status 0 only when every check passed.
 """
@@ -152,8 +157,11 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
+    from smoke_face import require_images, still_fixtures
+
+    require_images()  # the two photographs: FSA_SMOKE_IMAGES - said now, not after ten checks
+
     import httpx
-    from smoke_face import still_fixtures
 
     checks = Checks()
     public = httpx.Client(base_url=args.url, verify=not args.insecure, timeout=180)

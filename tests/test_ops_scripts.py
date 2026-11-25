@@ -108,3 +108,86 @@ def test_naming_a_protected_file_to_the_formatter_does_not_get_it_reformatted():
 
 def test_the_frozen_corpora_are_the_four_the_evaluations_name():
     assert len(FROZEN) == 4
+
+
+# --- the two photographs the Face smoke tests are built from -----------------------------------
+
+
+def write_samples(directory: Path, *names: str) -> None:
+    for name in names:
+        (directory / name).write_bytes(b"not decoded here")
+
+
+def without_insightface(monkeypatch: pytest.MonkeyPatch) -> None:
+    import smoke_face
+
+    monkeypatch.setattr(smoke_face, "legacy_samples_available", lambda: False)
+
+
+def test_without_the_photographs_the_smoke_test_says_which_files_to_provide(monkeypatch):
+    """They came from inside the insightface package, which the default install no longer has.
+    What an operator saw on a freshly installed server was `No module named 'insightface'`."""
+    import smoke_face
+
+    without_insightface(monkeypatch)
+    monkeypatch.delenv("FSA_SMOKE_IMAGES", raising=False)
+
+    problem = smoke_face.images_problem()
+
+    assert problem is not None
+    for expected in ("FSA_SMOKE_IMAGES", "Tom_Hanks_54745", "t1", "insightface"):
+        assert expected in problem
+    with pytest.raises(SystemExit) as stopped:
+        smoke_face.require_images()
+    assert "FSA_SMOKE_IMAGES" in str(stopped.value)
+
+
+def test_a_directory_with_both_photographs_is_enough(monkeypatch, tmp_path):
+    import smoke_face
+
+    without_insightface(monkeypatch)
+    write_samples(tmp_path, "Tom_Hanks_54745.png", "t1.jpg")
+    monkeypatch.setenv("FSA_SMOKE_IMAGES", str(tmp_path))
+
+    assert smoke_face.images_problem() is None
+
+
+def test_a_directory_missing_one_photograph_names_the_one_that_is_missing(monkeypatch, tmp_path):
+    import smoke_face
+
+    # Installed or not: a directory that was named is the one that is used.
+    monkeypatch.setattr(smoke_face, "legacy_samples_available", lambda: True)
+    write_samples(tmp_path, "Tom_Hanks_54745.png")
+    monkeypatch.setenv("FSA_SMOKE_IMAGES", str(tmp_path))
+
+    problem = smoke_face.images_problem()
+
+    assert problem is not None and "t1" in problem and str(tmp_path) in problem
+    assert "Tom_Hanks_54745.png/.jpg" not in problem.split("missing:")[-1]
+
+
+def test_the_legacy_package_is_a_fallback_when_it_happens_to_be_installed(monkeypatch):
+    import smoke_face
+
+    monkeypatch.setattr(smoke_face, "legacy_samples_available", lambda: True)
+    monkeypatch.delenv("FSA_SMOKE_IMAGES", raising=False)
+
+    assert smoke_face.images_problem() is None
+
+
+def test_the_smoke_test_stops_before_it_loads_anything_when_a_photograph_is_missing(tmp_path):
+    """Early: before the application is imported and a model loaded, and with nothing written."""
+    output = tmp_path / "face.json"
+    done = subprocess.run(
+        [sys.executable, str(SCRIPTS / "smoke_face.py"), "--output", str(output)],
+        cwd=tmp_path,
+        env={"PATH": "/usr/bin:/bin", "FSA_SMOKE_IMAGES": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert done.returncode != 0
+    assert "Tom_Hanks_54745" in done.stderr and "Traceback" not in done.stderr
+    assert not output.exists()

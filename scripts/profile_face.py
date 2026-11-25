@@ -129,6 +129,9 @@ def environment(args: argparse.Namespace) -> dict[str, str]:
 def run(args: argparse.Namespace) -> dict:
     env = environment(args)
     os.environ.update({"FSA_SMOKE_IMAGES": env.get("FSA_SMOKE_IMAGES", "")})
+    if not os.environ["FSA_SMOKE_IMAGES"]:
+        del os.environ["FSA_SMOKE_IMAGES"]
+    smoke_face.require_images()
     _person, enrolment, capture = smoke_face.enrolled_person()
     references = [
         ("images", f"r{i}.png", "image/png", smoke_face.png(r)) for i, r in enumerate(enrolment)
@@ -240,7 +243,11 @@ def main() -> None:
     parser.add_argument("--provider", choices=("opencv_sface", "insightface"), required=True)
     parser.add_argument("--model-dir")
     parser.add_argument("--accept-license-risk", action="store_true")
-    parser.add_argument("--images", help="directory with Tom_Hanks_54745.png and t1.jpg")
+    parser.add_argument(
+        "--images",
+        help="directory with the two photographs smoke_face.py describes (Tom_Hanks_54745.png, "
+        "t1.jpg); default: FSA_SMOKE_IMAGES",
+    )
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--slots", type=int, default=1)
     parser.add_argument("--queue-timeout", type=float, default=3.0)

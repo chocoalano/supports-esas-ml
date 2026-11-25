@@ -5,12 +5,20 @@ and its `cases` output, compared between two revisions *of the same engine*, is 
 Face regression check: same photographs, same model, same scores, or something moved.
 Scores of two different engines are not comparable and are not meant to be.
 
-The photographs are the two samples that ship inside the insightface package: one
-portrait (the enrolled person) and a group photo (the impostor comes from it). Without
-that package, point `FSA_SMOKE_IMAGES` at a directory holding `Tom_Hanks_54745.png` and
-`t1.jpg`. Variants stand in for five enrolment shots and a capture.
+It needs two photographs, and the repository holds none - no pictures of people are kept in
+it. Point `FSA_SMOKE_IMAGES` at a directory holding
 
-    FSA_FACE_MODEL_DIR=<dir> FSA_FACE_MODEL_LICENSE_ACK=<sentence> \
+    Tom_Hanks_54745.png (or .jpg)   a portrait of one person: the one who is enrolled
+    t1.jpg (or .png)                a photograph with other people in it: the impostor is
+                                    cut from it
+
+The names are those of the two samples that ship inside the insightface package, which is
+where they used to be taken from. That package is the legacy provider's and is no longer part
+of the default install; when it happens to be installed and the variable is not set, the
+samples are still found there. Otherwise the script stops at once and says so. Variants of the
+portrait stand in for five enrolment shots and a capture.
+
+    FSA_SMOKE_IMAGES=<dir> FSA_FACE_MODEL_DIR=<dir> FSA_FACE_MODEL_LICENSE_ACK=<sentence> \
         .venv/bin/python scripts/smoke_face.py --output face.json [--preimport av]
 
 Also measures the Face runtime's memory: idle, engine loaded, peak while
@@ -20,6 +28,7 @@ verifying, and after.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import sys
@@ -103,18 +112,88 @@ def clip(image, frames: int = 40) -> bytes:  # noqa: ANN001
     return path.read_bytes()
 
 
+#: The photographs every Face smoke test, profile and offline check is built from, and what
+#: each is for. Named after the insightface samples they once were.
+SAMPLE_IMAGES = {
+    "Tom_Hanks_54745": "a portrait of one person - the one who is enrolled",
+    "t1": "a photograph with other people in it - the impostor is cut from it",
+}
+EXTENSIONS = (".png", ".jpg")
+
+
+def legacy_samples_available() -> bool:
+    """Whether the insightface package, which ships the two samples, is installed. Not imported:
+    this is asked before anything is loaded."""
+    try:
+        return importlib.util.find_spec("insightface") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def sample_path(directory: str, name: str) -> Path | None:
+    for extension in EXTENSIONS:
+        path = Path(directory) / f"{name}{extension}"
+        if path.is_file():
+            return path
+
+    return None
+
+
+def images_problem() -> str | None:
+    """Why the photographs cannot be had, as one paragraph an operator can act on - or None.
+
+    A directory that was named is the one that is used: a file missing from it is an error even
+    where the insightface package could have supplied it, so that what a run was measured on is
+    never a guess.
+    """
+    wanted = "; ".join(
+        f"{name}{EXTENSIONS[0]} (or {EXTENSIONS[1]}): {purpose}"
+        for name, purpose in SAMPLE_IMAGES.items()
+    )
+    directory = os.environ.get("FSA_SMOKE_IMAGES")
+    if directory:
+        absent = [name for name in SAMPLE_IMAGES if sample_path(directory, name) is None]
+        if not absent:
+            return None
+
+        return (
+            f"FSA_SMOKE_IMAGES={directory} does not hold every photograph this needs. It needs "
+            f"two - {wanted} - and is missing: "
+            + ", ".join(f"{name}{'/'.join(EXTENSIONS)}" for name in absent)
+            + "."
+        )
+
+    if legacy_samples_available():
+        return None
+
+    return (
+        "This needs two photographs of faces, and the repository ships none. Set "
+        f"FSA_SMOKE_IMAGES to a directory holding {wanted}. (They are the two samples of the "
+        "insightface package and used to be read from it; that package is the legacy provider's "
+        "and is not in the default install. With `pip install -r "
+        "requirements-legacy-insightface.txt` they are found there without the variable.)"
+    )
+
+
+def require_images() -> None:
+    """Stop now, with what to do about it, rather than after a model has been loaded."""
+    if problem := images_problem():
+        raise SystemExit(problem)
+
+
 def get_image(name: str):  # noqa: ANN201
-    """A sample photograph, BGR: from `FSA_SMOKE_IMAGES` if set, else the insightface package."""
+    """A sample photograph, BGR: from `FSA_SMOKE_IMAGES`, else the insightface package."""
+    require_images()
     directory = os.environ.get("FSA_SMOKE_IMAGES")
     if directory:
         import cv2
 
-        for extension in (".png", ".jpg"):
-            path = Path(directory) / f"{name}{extension}"
-            image = cv2.imread(str(path)) if path.is_file() else None
-            if image is not None:
-                return image
-        raise SystemExit(f"{name}.png/.jpg not found in FSA_SMOKE_IMAGES={directory}")
+        path = sample_path(directory, name)
+        image = cv2.imread(str(path)) if path is not None else None
+        if image is None:
+            raise SystemExit(f"{path or name} in FSA_SMOKE_IMAGES={directory} is not a picture.")
+
+        return image
 
     from insightface.data import get_image as shipped
 
@@ -149,6 +228,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--preimport", help="Import this module first (e.g. av).")
     args = parser.parse_args()
+    require_images()
 
     if args.preimport:
         __import__(args.preimport)
