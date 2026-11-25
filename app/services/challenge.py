@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -22,6 +23,12 @@ from app.core.config import Settings
 from app.core.errors import AppError
 
 logger = logging.getLogger(__name__)
+
+
+#: A token as this service writes one: two runs of the URL-safe base64 alphabet around
+#: one dot, and nothing else - no padding, no whitespace. `fullmatch`, always: `$` also
+#: matches before a trailing newline.
+_TOKEN = re.compile(r"([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)")
 
 
 class ChallengeTokenError(AppError):
@@ -134,10 +141,19 @@ class ChallengeService:
 
     def verify_token(self, token: str) -> Challenge:
         """Decode a token, or raise if it was tampered with or has expired."""
+        # Exactly the string `_encode` wrote, or nothing. The decoder used to be
+        # forgiving - it skipped characters outside the alphabet, stopped at padding
+        # and ignored what followed, took either alphabet, and never looked at the
+        # spare bits of a last character - so one signed challenge had any number of
+        # spellings. A caller that claims a challenge by the token it was sent, rather
+        # than by the `cid` inside it, then admits the same challenge again and again.
+        parts = _TOKEN.fullmatch(token)
+        if parts is None:
+            raise ChallengeTokenError("The challenge token is malformed.")
+
         try:
-            payload_part, signature_part = token.strip().split(".", 1)
-            payload = _b64decode(payload_part)
-            signature = _b64decode(signature_part)
+            payload = _b64decode(parts.group(1))
+            signature = _b64decode(parts.group(2))
         except (ValueError, TypeError) as exc:
             raise ChallengeTokenError("The challenge token is malformed.") from exc
 
@@ -153,7 +169,8 @@ class ChallengeService:
                 issued_at=int(data["iat"]),
                 expires_at=int(data["exp"]),
             )
-        except (KeyError, ValueError, TypeError) as exc:
+        except (KeyError, ValueError, TypeError, OverflowError) as exc:
+            # OverflowError: `int(1e999)`. Only a holder of the key gets this far.
             raise ChallengeTokenError("The challenge token payload is invalid.") from exc
 
         if challenge.expires_at <= int(time.time()):
@@ -192,5 +209,15 @@ def _b64encode(raw: bytes) -> str:
 
 
 def _b64decode(value: str) -> bytes:
+    """The bytes `value` encodes, if `value` is how `_b64encode` would have written them.
+
+    Raises ValueError otherwise: a length no encoding has, or a last character whose
+    spare bits are set - which decodes to the same bytes as the canonical spelling
+    and is therefore a second name for the same thing.
+    """
     padding = "=" * (-len(value) % 4)
-    return base64.urlsafe_b64decode(value + padding)
+    raw = base64.urlsafe_b64decode(value + padding)
+    if _b64encode(raw) != value:
+        raise ValueError("not the canonical base64url encoding of its own content")
+
+    return raw
