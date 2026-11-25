@@ -47,6 +47,35 @@ class SampledVideo:
     truncated: bool = False
 
 
+#: Boxes an ISO base media file (mp4, mov, 3gp) may start with. `ftyp` on anything
+#: recent; QuickTime files from older cameras start with one of the others.
+_ISO_MEDIA_BOXES = (b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip")
+#: How much of a file `container_of` needs: the longest of the signatures below.
+CONTAINER_HEAD_BYTES = 12
+
+
+def container_of(head: bytes) -> str | None:
+    """Which supported container starts with these bytes, or None.
+
+    The decoder is not asked. FFmpeg tells what a file is from its content *and* its
+    name, and among the things it can take a file for are lists of other files: an HLS
+    playlist, a concat script (known by its first line alone), an SDP description. A
+    clip that was one of those made the sampler decode whatever it named - a path on
+    this server. Every container this service supports starts with fixed bytes, none
+    of those formats does, and so only a file that starts like a container is opened.
+    """
+    if len(head) < CONTAINER_HEAD_BYTES:
+        return None
+    if head[:4] == b"\x1a\x45\xdf\xa3":  # EBML: Matroska and WebM
+        return "matroska"
+    if head[:4] == b"RIFF" and head[8:12] == b"AVI ":
+        return "avi"
+    if head[4:8] in _ISO_MEDIA_BOXES:
+        return "iso_media"
+
+    return None
+
+
 def truncation_warning(sampled: SampledVideo, limit: int) -> str:
     """What to tell the caller about a clip that was only read as far as the decode cap."""
     seconds = f" (about {limit / sampled.fps:.0f}s)" if sampled.fps else ""
@@ -76,6 +105,17 @@ class OpenCVFrameSampler:
 
     def sample(self, path: Path, max_frames: int | None = None) -> SampledVideo:
         import cv2
+
+        try:
+            with path.open("rb") as handle:
+                head = handle.read(CONTAINER_HEAD_BYTES)
+        except OSError:
+            head = b""
+        if container_of(head) is None:
+            raise VideoDecodeError(
+                "The video could not be opened. Supported containers: mp4, webm, mov, mkv, avi.",
+                details={"reason": "unrecognised_container"},
+            )
 
         capture = cv2.VideoCapture(str(path))
         if not capture.isOpened():
