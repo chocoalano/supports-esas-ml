@@ -2782,11 +2782,108 @@ membuat permintaan tanpa kunci dilayani.
 - **Memutar kunci.** Tambahkan kunci baru di samping yang lama
   (`FSA_API_KEYS=lama:…,baru:…`), restart, pindahkan Laravel ke kunci baru, lalu hapus yang
   lama dan restart lagi. Dua langkah, tanpa jeda layanan.
-- **Update.** `git pull && pip install -r requirements.txt && systemctl restart face-api`.
-  Restart memutus permintaan yang sedang berjalan dan menghabiskan ±30 detik memuat model;
-  lakukan saat sepi, atau jalankan dua instance bergantian di belakang load balancer.
+- **Update.** Bukan sekadar `git pull` lalu restart: periksa berkas env dengan kode yang baru
+  **sebelum** restart — lihat [Memperbarui deployment yang sudah berjalan](#9-memperbarui-deployment-yang-sudah-berjalan).
+  Restart memutus permintaan yang sedang berjalan; lakukan saat sepi, atau jalankan dua instance
+  bergantian di belakang load balancer.
 - **Yang perlu di-backup: hanya `.env`.** Servis ini stateless; sisanya bisa dibangun ulang
   dari repo dan unduhan model.
+
+### 9. Memperbarui deployment yang sudah berjalan
+
+Servis ini memberi tahu apa yang salah **satu per satu, dan hanya kepada sebuah permintaan**: ia
+boot, `/health` menjawab 200, lalu permintaan pertama ditolak dengan satu alasan; diperbaiki,
+restart, alasan berikutnya muncul. Karena itu berkas env diperiksa lebih dulu, dengan kode yang
+baru, oleh skrip yang menyebut **semua** masalahnya sekaligus dan tidak menjalankan apa pun:
+
+```bash
+cd /opt/face-api/app
+sudo -u faceapi git pull
+sudo -u faceapi /opt/face-api/venv/bin/pip install -r requirements.txt
+
+# SEBELUM restart. Exit 0 = tidak ada yang menghalangi; 1 = ada ERROR; 2 = berkas tak terbaca.
+sudo -u faceapi /opt/face-api/venv/bin/python scripts/check_deploy_env.py \
+    --env-file /opt/face-api/app/.env --role face
+# bila terpasang:
+#   ... --env-file /opt/face-api/speech.env --role speech
+#   ... --env-file /opt/face-api/ocr.env    --role ocr
+
+# Perbaiki setiap ERROR, ulangi sampai exit 0, baru:
+sudo systemctl restart fsa-face          # atau face-api, sesuai nama unit yang terpasang
+```
+
+`scripts/check_deploy_env.py` membaca berkas itu seperti systemd membacanya (di bawah nilai bawaan
+`Environment=` unit, di atasnya variabel yang dipatok unit), membangun `Settings` aplikasi darinya
+saja — bukan dari `.env` direktori tempat ia dijalankan, bukan dari variabel shell — lalu
+melaporkan: nilai yang tidak bisa di-parse, semua masalah pemeriksaan boot role itu, semua alasan
+engine role itu akan menolak dimuat (diperiksa di disk), kunci yang tidak dikenal aplikasi (salah
+ketik atau setting versi lama — aplikasi sendiri mengabaikannya tanpa suara), dan setting Face
+milik engine sebelumnya. Ia tidak memuat model, tidak membuka jaringan, dan tidak pernah mencetak
+nilai `FSA_API_KEYS` maupun `FSA_CHALLENGE_SECRET`. WARN tidak menggagalkan; bacalah tetap.
+
+Bila template di `deploy/` ikut berubah, pasang ulang juga: salin unit lalu
+`systemctl daemon-reload`; salin `fsa-zones.conf` dan `fsa.conf`, `nginx -t`, lalu
+`systemctl reload nginx`.
+
+#### Migrasi deployment yang dipasang sebelum engine Face diganti
+
+`.env` yang ditulis untuk `buffalo_l` tidak menyebut `FSA_FACE_PROVIDER`, jadi setelah update ia
+diam-diam menjalankan engine bawaan yang baru (YuNet + SFace) — yang menolak dimuat. Servis tetap
+boot dan `/health` tetap 200, tetapi **setiap verifikasi wajah dijawab `503 engine_unavailable`**
+sampai tiga hal ini ada. Tidak ada fallback otomatis ke engine lama, dan itu disengaja: embedding
+keduanya tidak sebanding.
+
+**1. Pilih provider, dan tuliskan.** Salah satu:
+
+```dotenv
+FSA_FACE_PROVIDER=opencv_sface     # engine bawaan sekarang; lanjut ke langkah 2 dan 3
+# atau, untuk tetap di engine lama selama masa peralihan:
+FSA_FACE_PROVIDER=insightface      # + pip install -r requirements-legacy-insightface.txt
+```
+
+Tetap di `insightface` berarti tidak ada yang berubah bagi pemanggil (skor, ambang, aksi liveness
+sama) — dan bobotnya tetap non-komersial. Pindah ke `opencv_sface` berarti skor berada pada skala
+lain: baca [serah terima ke aplikasi pemanggil](#embedding-migrasi-dan-serah-terima-ke-aplikasi-pemanggil)
+sebelum melakukannya di produksi.
+
+**2. Sediakan model dan tunjuk direktorinya** (sekali, dari mesin yang punya jaringan; atau salin
+direktorinya):
+
+```bash
+sudo -u faceapi /opt/face-api/venv/bin/python scripts/provision_face_models.py \
+    --dir /opt/face-api/models/face --check-load
+```
+
+```dotenv
+FSA_FACE_MODEL_DIR=/opt/face-api/models/face
+```
+
+**3. Putuskan soal lisensi.** `FSA_FACE_MODEL_LICENSE_ACK` kosong = model tidak dimuat. Isinya
+kalimat tetap `LICENSE_ACK` di `app/services/face_models.py`, dan mengisinya adalah **keputusan
+operator** menerima bahwa hak pakai komersial bobotnya tidak terverifikasi — bukan langkah teknis,
+dan tidak diisi oleh skrip mana pun. Lihat "Face engine → Status lisensi komersial".
+
+Lalu dua hal yang terbawa dari `.env` lama:
+
+- **Daftar aksi liveness.** `open_mouth` dan `blink` diukur dari 68 titik wajah; YuNet hanya punya
+  5. Hapus keduanya dari `FSA_CHALLENGE_ACTIONS`, atau hapus barisnya supaya bawaan provider
+  (`turn_left,turn_right,look_up,look_down`) yang berlaku. Selama masih ada, engine menolak dimuat
+  (`challenge_actions_need_landmarks`).
+- **Ambang.** `FSA_MATCH_THRESHOLD=0.38`, `FSA_FRAME_MATCH_THRESHOLD=0.38`,
+  `FSA_INCONCLUSIVE_BAND=0.03`, dan `FSA_MIN_DET_SCORE=0.55` adalah angka `buffalo_l` yang dulu
+  tertulis di `.env.example`. Nilai eksplisit mengalahkan kalibrasi SFace (0,35 / 0,35 / 0,02 /
+  0,85) tanpa menggagalkan apa pun — hanya peringatan di log. Hapus baris-baris itu kecuali
+  memang dikalibrasi pada engine ini. `FSA_MODEL_PACK`, `FSA_MODEL_ROOT`, `FSA_CTX_ID`, dan
+  `FSA_ENABLE_LANDMARKS` tidak dibaca engine baru; hapus.
+
+**Apa yang dikatakan `/health`, dan apa yang tidak.** Ia menjawab 200 selama proses hidup, apa pun
+keadaan engine. `model` menyebut engine yang **dikonfigurasi** (`yunet-2023mar+sface-2021dec` atau
+`buffalo_l`), jadi dari situ terlihat provider mana yang aktif. `model_loaded` berlaku **per
+worker** dan baru `true` setelah worker itu memuat model; `false` tidak menyebut sebabnya — sebabnya
+ada di log (`journalctl -u fsa-face`) dan di keluaran `check_deploy_env.py`. Setelah restart, tunggu
+`model_loaded: true`, lalu jalankan satu verifikasi sungguhan dari sisi pemanggil
+(`php artisan hrms:check-face` di tenancy-app hanya membaca `/health`; ia tidak membuktikan sebuah
+verifikasi berhasil).
 
 ---
 
