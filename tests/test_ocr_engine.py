@@ -255,6 +255,31 @@ def test_the_command_is_an_argument_list_with_the_picture_in_a_private_file(fake
     assert call["picture_mode"] == "0o600" and call["dir_mode"] == "0o700"
 
 
+def test_the_engine_is_given_the_real_path_of_the_picture_not_one_through_a_link(
+    fake, tmp_path
+):
+    """On macOS `/tmp` is a link to `/private/tmp`, and Leptonica rewrites a path that starts
+    with `/tmp` to the user's own temporary directory - where the picture is not. With
+    FSA_OCR_TEMP_DIR under `/tmp`, or TMPDIR unset, every read was a 500 `ocr_engine_failed`."""
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real, target_is_directory=True)
+    fake.mode("tsv", SAMPLE_TSV)
+    engine = TesseractEngine(
+        Settings(
+            _env_file=None,
+            ocr_tesseract_binary=str(fake.path),
+            ocr_temp_dir=str(tmp_path / "link"),
+        )
+    )
+
+    engine.recognize(PICTURE, ("eng",), Deadline(10))
+
+    (call,) = fake.calls()
+    assert call["picture_exists"]
+    assert call["argv"][0].startswith(str(real.resolve()) + os.sep)
+
+
 def test_the_picture_is_gone_when_the_call_returns(fake, tmp_path):
     fake.mode("tsv", SAMPLE_TSV)
 

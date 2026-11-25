@@ -30,14 +30,19 @@ def private_directory(directory: str | None, *, kind: str = "") -> Path:
     Raises `OcrEngineUnavailableError` (`temp_dir_unusable`) when it cannot be made. The path is
     logged and never returned to a caller.
     """
+    # The real path, with every link followed. Tesseract's image library rewrites a path that
+    # starts with `/tmp` on macOS - where `/tmp` is a link to `/private/tmp` - to the user's own
+    # temporary directory, and then does not find the picture it was handed: every read failed
+    # when FSA_OCR_TEMP_DIR was under `/tmp` or TMPDIR was not set.
+    root = os.path.realpath(directory or tempfile.gettempdir())
     try:
-        return Path(tempfile.mkdtemp(prefix=f"{PREFIX}{kind}", dir=directory or None))
+        return Path(tempfile.mkdtemp(prefix=f"{PREFIX}{kind}", dir=root))
     except OSError as exc:
         logger.error(
             "The OCR temporary directory cannot be used (%s: %s). Check FSA_OCR_TEMP_DIR and, "
             "under systemd, ReadWritePaths.",
             type(exc).__name__,
-            directory or tempfile.gettempdir(),
+            root,
         )
         raise OcrEngineUnavailableError(
             "The OCR working directory cannot be used on this server.",
