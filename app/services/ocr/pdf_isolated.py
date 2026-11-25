@@ -130,7 +130,11 @@ class IsolatedPdfFile:
 
     def _kill(self) -> None:
         process = self._process
-        if process is None:
+        # Only while it has not been collected. Until then its process id - which is its
+        # group's - cannot have been given to anything else; once `poll` or `wait` has taken its
+        # exit status the system is free to reuse it, and a signal sent to "the group" could
+        # reach a stranger. A worker that has been collected is already gone.
+        if process is None or process.returncode is not None:
             return
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(process.pid, signal.SIGKILL)

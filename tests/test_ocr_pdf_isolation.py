@@ -225,6 +225,34 @@ def test_a_worker_that_crashes_mid_document_is_reaped_and_the_caller_gets_a_cont
     assert not alive(pid)
 
 
+def test_a_worker_that_has_been_collected_is_not_signalled_afterwards(
+    stand_in, tmp_path, monkeypatch
+):
+    """Once a dead worker has been collected its process id - which is its group's - is free
+    for the system to give to something else. Signalling the group after that could reach a
+    stranger; before it, the id cannot have moved."""
+    from app.services.ocr import pdf_isolated
+
+    pdf = open_pdf(stand_in, tmp_path)
+    process = pdf._process
+    signalled: list[int | None] = []
+    real = os.killpg
+
+    def watching(pid: int, sig: int) -> None:
+        signalled.append(process.returncode)  # None: not collected yet
+        real(pid, sig)
+
+    monkeypatch.setattr(pdf_isolated.os, "killpg", watching)
+    stand_in.mode("crash_on_info")
+
+    with pytest.raises(DocumentDecodeError):
+        pdf.info(0)
+    pdf.close()
+
+    assert not alive(process.pid)
+    assert all(code is None for code in signalled)
+
+
 def test_a_worker_that_hangs_is_killed_at_the_deadline_with_its_whole_group(stand_in, tmp_path):
     stand_in.mode("ok")
     pdf = open_pdf(stand_in, tmp_path, seconds=0.6)
