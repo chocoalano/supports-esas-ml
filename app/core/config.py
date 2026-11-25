@@ -116,6 +116,21 @@ class Settings(BaseSettings):
     max_video_seconds: float = 60.0
     #: Downscale frames whose longest side exceeds this before detection.
     frame_max_side: int = 1280
+    #: Refuse a clip whose frames hold more pixels than this, from the size its
+    #: container declares and before a frame is decoded. `frame_max_side` shrinks a
+    #: frame only *after* decoding it and `max_video_bytes` counts the file: an 813 KB
+    #: mp4 of five 8000 x 8000 frames took the sampler from 92 MB to 1047 MB. 10
+    #: megapixels admits 4K (4096 x 2160) and refuses 8K; 0 turns the check off.
+    frame_max_pixels: int = 10_000_000
+    #: How long reading one clip's frames may take before the request is refused
+    #: with a 504 `processing_timeout`. `max_decoded_frames` bounds the number of
+    #: frames, not what each costs: the clip above decoded at 0.16 s a frame, so 1800
+    #: of them would have held an inference slot for almost five minutes. Measured on
+    #: the same machine, 1800 frames of 1280 x 720 take about 2 s. A liveness check
+    #: then needs ~15 s of inference (60 frames at ~154 ms on top of ~5.6 s, see
+    #: `liveness_max_sampled_frames`) and a caller gives up at 45 s, so a clip still
+    #: being read after 20 s has spent the time its own answer needed. 0 = no limit.
+    video_decode_budget_seconds: float = Field(default=20.0, ge=0, allow_inf_nan=False)
     #: Longest side of the scored frame returned to the caller, when asked for.
     #: Small on purpose: it travels inline, base64-encoded, in a JSON response.
     best_frame_max_side: int = 640

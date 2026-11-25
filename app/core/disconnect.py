@@ -17,7 +17,9 @@ What is done about it depends on how far the request got:
 * inside a native call     - left to finish. ONNX Runtime and CTranslate2 cannot be
                              interrupted from outside, and killing a thread that is
                              inside one is not safe. Its slot is held until it returns
-                             and released then, once; its result is thrown away.
+                             and released then, once; its result is thrown away. Reading
+                             a clip is many such calls - one per frame - and is stopped
+                             between two of them like everything else.
 
 Nothing here is hard cancellation. A request abandoned inside a native call still costs
 that call; the saving is every call after it, and every slot nobody was going to use.
@@ -191,8 +193,10 @@ class CancellableFaceEngine:
 class CancellableFrameSampler:
     """A `FrameSampler` that is not started for a client that has already gone.
 
-    Decoding a clip is one native call, so it cannot be stopped part-way: this only
-    keeps the work from beginning, and `until_disconnect` discards what it produced.
+    This keeps the work from beginning. Once it has begun, it is the sampler's own to
+    stop: `OpenCVFrameSampler` reads a clip one frame per native call and asks
+    `check_abandoned` between two of them, so what cannot be interrupted is one frame's
+    decode, not the clip's.
     """
 
     def __init__(self, inner: FrameSampler) -> None:

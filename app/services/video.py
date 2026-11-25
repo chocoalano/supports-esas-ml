@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -10,10 +11,22 @@ from typing import Protocol
 import numpy as np
 
 from app.core.config import Settings
-from app.core.errors import VideoDecodeError
+from app.core.disconnect import check_abandoned
+from app.core.errors import AppError, PayloadTooLargeError, VideoDecodeError
 from app.services.media import downscale
 
 logger = logging.getLogger(__name__)
+
+
+class VideoDecodeTimeoutError(AppError):
+    """Reading the clip took longer than a clip is given.
+
+    504 and not 422: nothing says the clip is wrong - a busy host reads an ordinary one
+    slowly too - only that the answer would have come after anybody was still waiting.
+    """
+
+    code = "processing_timeout"
+    status_code = 504
 
 
 @dataclass(frozen=True)
@@ -72,6 +85,13 @@ class OpenCVFrameSampler:
             )
 
         try:
+            # Before the first frame is read: a frame is decoded at its full size and
+            # only then shrunk, so this is the last moment the size costs nothing.
+            self._enforce_frame_size(
+                int(capture.get(cv2.CAP_PROP_FRAME_WIDTH) or 0),
+                int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0),
+            )
+
             fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
             total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
             fps = fps if 0 < fps < 240 else None
@@ -131,6 +151,23 @@ class OpenCVFrameSampler:
                 details={"duration_seconds": round(duration, 2)},
             )
 
+    def _enforce_frame_size(self, width: int, height: int) -> None:
+        """Refuse a clip whose frames hold more pixels than `frame_max_pixels`.
+
+        A photo has `image_max_pixels`; a clip had nothing, and `frame_max_side` shrinks
+        a frame only after it has been decoded whole. Five 8000 x 8000 frames in an
+        813 KB mp4 took this process from 92 MB to 1047 MB. 0 turns the check off, and
+        a size the container does not declare (0) is checked on the decoded frame.
+        """
+        limit = self._settings.frame_max_pixels
+        if limit <= 0 or width * height <= limit:
+            return
+
+        raise PayloadTooLargeError(
+            f"The video's frames are {width} x {height} pixels; the maximum is {limit} pixels.",
+            details={"width": width, "height": height, "max_pixels": limit},
+        )
+
     def _initial_stride(self, total_frames: int | None, fps: float | None, target: int) -> int:
         if total_frames:
             return max(1, total_frames // target)
@@ -143,12 +180,29 @@ class OpenCVFrameSampler:
         """The sampled frames, and whether the clip had more than the cap allowed to read."""
         import cv2
 
+        budget = self._settings.video_decode_budget_seconds
+        give_up_at = time.monotonic() + budget if budget > 0 else None
+
         kept: list[SampledFrame] = []
         index = 0
         while index < self._settings.max_decoded_frames:
+            # One `read()` is one native call and cannot be interrupted, but a clip is up
+            # to `max_decoded_frames` of them: between two is where a clip that nobody
+            # is waiting for, or that is taking longer than a clip may, is put down.
+            check_abandoned()
+            if give_up_at is not None and time.monotonic() > give_up_at:
+                raise VideoDecodeTimeoutError(
+                    f"The video was not read within {budget:g}s.",
+                    details={"stage": "video_decode", "budget_seconds": budget},
+                )
+
             ok, frame = capture.read()
             if not ok:
                 break
+            if frame is not None and frame.ndim >= 2:
+                # What the container declared was a claim, and a stream may change size
+                # part-way: every frame that was actually decoded is held to the cap.
+                self._enforce_frame_size(frame.shape[1], frame.shape[0])
             if index % stride == 0 and frame is not None and frame.size:
                 timestamp = capture.get(cv2.CAP_PROP_POS_MSEC) or 0.0
                 kept.append(
