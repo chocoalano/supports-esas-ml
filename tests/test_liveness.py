@@ -294,3 +294,27 @@ def test_face_verify_rejects_a_bad_challenge_token(client):
 
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "invalid_challenge"
+
+
+@pytest.mark.parametrize("blank", ["", " ", "\t"], ids=["empty", "a-space", "a-tab"])
+def test_a_challenge_token_that_is_sent_but_blank_is_not_the_same_as_none_sent(
+    client, blank: str
+):
+    """It used to be: the clip was scored without liveness and could come back `passed`.
+
+    A client that means to send a token and sends nothing - a variable that was never
+    filled in - then gets a pass no challenge stood behind, and the only sign is a
+    `liveness` block that is missing from an otherwise ordinary answer.
+    """
+    response = client.post(VERIFY_URL, files=build_files(), data={"challenge_token": blank})
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == "invalid_challenge"
+
+
+def test_no_challenge_token_field_at_all_is_still_a_plain_similarity_check(client):
+    response = client.post(VERIFY_URL, files=build_files())
+
+    assert response.status_code == 200
+    assert response.json()["liveness"] is None
+    assert response.json()["passed"] is True
