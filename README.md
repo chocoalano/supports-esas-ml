@@ -1072,8 +1072,13 @@ seketika dan menyebut berkas yang kurang — berlaku juga untuk `scripts/smoke_f
 `profile_face.py`, `verify_face_offline.py`, dan `benchmark_ocr.py --with-face`.
 
 `scripts/linux_validation.sh` menjalankan gerbang kompatibilitas di Linux: per versi Python,
-install penuh, perbandingan versi paket dengan install Face-only commit dasar, test, dan smoke
-nyata Face (skor identik dengan commit dasar) dan Speech.
+install penuh, perbandingan versi paket dengan install Face-only commit dasar, test (juga pada
+install ringan `requirements-test.txt`), smoke nyata Face dengan engine bawaan, Speech, dan mesin
+OCR; mode `staging` memasang ketiga unit dan nginx di VM buangan lalu menjalankan
+`smoke_deploy.py`. Smoke Face butuh `FSA_FACE_MODEL_DIR`, `FSA_FACE_MODEL_LICENSE_ACK` (dari
+operator; skrip tidak pernah mengisinya) dan `FSA_SMOKE_IMAGES` — tanpa itu ia ditandai `SKIPPED`,
+bukan lulus. Provider lama hanya diperiksa dengan `LEGACY_INSIGHTFACE=1`. **Skrip ini ditulis
+ulang setelah engine Face diganti dan belum pernah dijalankan di Linux.**
 
 ### Integrasi Speech dari Laravel
 

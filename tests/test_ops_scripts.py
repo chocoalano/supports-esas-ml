@@ -365,3 +365,162 @@ def test_the_model_profile_measures_the_default_face_engine_and_names_the_legacy
     assert "OpenCvFaceEngine" in profile_models.FACE["opencv_sface"]
     assert "InsightFaceEngine" in profile_models.FACE["insightface"]
     assert "InsightFaceEngine" not in profile_models.FACE["opencv_sface"]
+
+
+# --- linux_validation.sh: its arguments, and the arithmetic it delegates ------------------------
+
+VALIDATION = SCRIPTS / "linux_validation.sh"
+
+
+def validation(*arguments: str, home: Path, **env: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["bash", str(VALIDATION), *arguments],
+        cwd=home,
+        env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(home), **env},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+def test_the_validation_script_is_valid_bash():
+    done = subprocess.run(
+        ["bash", "-n", str(VALIDATION)], capture_output=True, text=True, check=False
+    )
+
+    assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize(
+    ("arguments", "status"),
+    [
+        ((), 2),
+        (("matrx",), 2),
+        (("staging", "extra"), 2),
+        (("benchmark", "a", "b"), 2),
+        (("--help",), 0),
+    ],
+)
+def test_a_command_line_it_cannot_use_creates_nothing(arguments, status, tmp_path):
+    """It made its results directory in the repository, and a cache under $HOME, before it had
+    looked at its first argument: asking how to use it left both behind."""
+    results = ROOT / "validation-results"
+    existed = results.exists()
+
+    done = validation(*arguments, home=tmp_path)
+
+    assert done.returncode == status
+    assert "usage" in (done.stdout + done.stderr).lower()
+    assert list(tmp_path.iterdir()) == []
+    assert results.exists() == existed
+
+
+def test_staging_refuses_before_touching_the_host_without_what_only_the_operator_can_give(
+    tmp_path,
+):
+    """Not root here, so it stops at the first gate - and that gate comes before any directory."""
+    done = validation("staging", home=tmp_path, CONFIRM_THROWAWAY_HOST="yes")
+
+    assert done.returncode != 0
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_validation_script_never_writes_the_licence_acknowledgement_itself():
+    from app.services import face_models
+
+    text = VALIDATION.read_text()
+
+    assert face_models.LICENSE_ACK not in text
+    assert "training-data-terms-unverified" not in text
+    assert "FSA_FACE_MODEL_LICENSE_ACK" in text  # taken from the operator's environment
+
+
+def test_the_validation_script_reaches_the_legacy_package_only_behind_its_flag():
+    """Every mention of insightface sits in a function or branch the legacy flag guards."""
+    guarded = False
+    for line in VALIDATION.read_text().splitlines():
+        code = line.split("#", 1)[0]
+        if "LEGACY_INSIGHTFACE" in code or code.startswith("legacy_"):
+            guarded = True
+        if code.startswith("}"):
+            guarded = False
+        if "insightface" in code and "LEGACY_INSIGHTFACE" not in code:
+            assert guarded or "requirements-legacy-insightface" in code, line
+
+
+def freeze(path: Path, **pins: str) -> Path:
+    path.write_text(
+        "".join(f"{name.replace('_', '-')}=={version}\n" for name, version in pins.items())
+    )
+
+    return path
+
+
+def helper(*arguments: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(SCRIPTS / "validation_helpers.py"), *arguments],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+def test_a_package_both_installs_have_at_different_versions_is_drift(tmp_path):
+    import json
+
+    base = freeze(tmp_path / "base.txt", numpy="2.2.6", fastapi="0.115.0", insightface="0.7.3")
+    feature = freeze(tmp_path / "feature.txt", numpy="2.2.6", fastapi="0.116.0", av="17.1.0")
+
+    done = helper("drift", str(base), str(feature), str(tmp_path / "drift.json"))
+    report = json.loads((tmp_path / "drift.json").read_text())
+
+    assert done.returncode == 1
+    assert report["drift"] == {"fastapi": ["0.115.0", "0.116.0"]}
+    assert report["only_in_base"] == ["insightface"]
+    assert report["added"] == ["av"]
+
+
+def test_a_package_only_the_base_had_is_reported_and_is_not_drift(tmp_path):
+    """The legacy model package and what it pulled in are gone from the default install on
+    purpose. That is not a version of a Face dependency moving."""
+    base = freeze(tmp_path / "base.txt", numpy="2.2.6", insightface="0.7.3", scipy="1.18.1")
+    feature = freeze(tmp_path / "feature.txt", numpy="2.2.6", pypdfium2="5.15.2")
+
+    done = helper("drift", str(base), str(feature), str(tmp_path / "drift.json"))
+
+    assert done.returncode == 0, done.stdout
+    assert "insightface" in done.stdout
+
+
+def test_scores_are_compared_case_by_case_and_any_difference_fails(tmp_path):
+    import json
+
+    same = {"cases": {"image_same_person": {"score": 0.71}}, "memory": {"rss": 1}}
+    other = {"cases": {"image_same_person": {"score": 0.72}}, "memory": {"rss": 2}}
+    for name, payload in (("a", same), ("b", same), ("c", other)):
+        (tmp_path / f"{name}.json").write_text(json.dumps(payload))
+
+    equal = helper("same-scores", str(tmp_path / "a.json"), str(tmp_path / "b.json"))
+    different = helper("same-scores", str(tmp_path / "a.json"), str(tmp_path / "c.json"))
+
+    assert equal.returncode == 0  # memory differs between runs; scores may not
+    assert different.returncode == 1
+
+
+def test_the_version_report_imports_what_the_default_install_has_and_not_the_legacy_package():
+    import json
+
+    import validation_helpers
+
+    assert "insightface" not in validation_helpers.MODULES
+    assert "insightface" in validation_helpers.LEGACY_MODULES
+
+    done = helper("versions")
+    if done.returncode != 0:
+        pytest.skip("the speech engines are not installed in this environment")
+    report = json.loads(done.stdout)
+
+    assert {"python", "numpy", "opencv-python-headless", "fastapi"} <= set(report)
+    assert "insightface" not in report
