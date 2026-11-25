@@ -36,12 +36,12 @@ from app.services.ocr.fields.normalize import (
     MINUS_SIGNS,
     Context,
     ValueRejected,
+    amount_notations,
     date_order_of,
     date_spans,
     datetime_span,
     find_dates,
     normalize,
-    number_style_of,
     to_json,
 )
 from app.services.ocr.fields.patterns import PatternTooCostly
@@ -85,7 +85,6 @@ _RATE_WORDS = frozenset(
     {"rate", "persen", "percent", "percentage", "pct", "tarif", "bunga", "interest", "diskon"}
 )
 _NUMBER_TOKEN = re.compile(rf"(?<![\w.,])[{MINUS_SIGNS}+]?\d[\d.,]*")
-_NUMBER_STYLE_TOKEN = re.compile(r"\d{1,3}(?:[.,]\d{3})+(?:[.,]\d+)?|\d+[.,]\d+")
 
 
 def family(spec: FieldSpec) -> str:
@@ -1055,13 +1054,14 @@ def _require_reference_dates(spec: FieldSpec, options: Options) -> None:
 
 
 def _infer_style(doc: DocumentModel) -> str | None:
-    """The notation the document's own numbers can only be in - when it agrees with itself."""
-    styles = {
-        style
-        for line in doc.lines
-        for token in _NUMBER_STYLE_TOKEN.findall(line.text)
-        if (style := number_style_of(token))
-    }
+    """The notation the document's own amounts can only be in - when it agrees with itself.
+
+    Only amounts (`normalize.amount_notations`): an identifier with dots in it is not evidence
+    of how the page writes a quantity, and it is the weakest hint there is in any case.
+    """
+    styles: set[str] = set()
+    for line in doc.lines:
+        styles |= amount_notations(line.text)
 
     return styles.pop() if len(styles) == 1 else None
 

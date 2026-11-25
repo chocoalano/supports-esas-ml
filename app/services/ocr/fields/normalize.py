@@ -371,6 +371,44 @@ def number_style_of(token: str) -> str | None:
     return None
 
 
+#: A figure grouped in threes that stands on its own - perhaps marked as money, perhaps in
+#: brackets or at the end of a sentence - and is not a piece of a longer code (`...8-901.000`,
+#: `ref:1.234`, `192.168.1.10`).
+_AMOUNT = re.compile(
+    r"(?<![\w.,/\-:#=])(?P<money>(?:rp\.?|idr|us\$|usd|s\$|sgd|\$|£|gbp|€|eur|myr)\s*)?"
+    r"(?P<figure>\d{1,3}(?:[.,]\d{3})+(?:[.,]\d+)?)(?![\w/]|[.,\-]\w)",
+    re.I,
+)
+
+
+def amount_notations(text: str) -> set[str]:
+    """The notations the *amounts* in `text` can only be written in.
+
+    An amount, for this, is a figure nothing else could be: thousands grouped with one separator
+    and a decimal part behind the other (`1.234.567,89`), or a figure marked as money and
+    grouped more than once (`Rp 1.500.000`). Dots and commas alone prove nothing - a tax number,
+    an IP address, a telephone number and a list of room numbers all have them - and a figure
+    with a single separator and three digits (`12.500`) is the question, not an answer to it.
+    """
+    found: set[str] = set()
+    for match in _AMOUNT.finditer(text):
+        figure, marked = match["figure"], match["money"] is not None
+        if len(figure.split(".")[0].split(",")[0]) > 1 and figure.startswith("0"):
+            continue  # `01.234.567`: a code that begins with a zero, not a quantity
+        dots, commas = figure.count("."), figure.count(",")
+        if dots and commas:
+            try:
+                _digits_to_decimal(figure, None)
+            except ValueRejected:
+                continue  # not grouped as a number is: `1.234,567.89`
+        elif not (marked and (dots > 1 or commas > 1)):
+            continue
+        if style := number_style_of(figure):
+            found.add(style)
+
+    return found
+
+
 def _digits_to_decimal(token: str, style: str | None) -> Decimal:
     dots, commas = token.count("."), token.count(",")
     if not dots and not commas:
