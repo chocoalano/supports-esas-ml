@@ -1,19 +1,22 @@
 # Face Similarity API
 
 FastAPI starter kit untuk **mengukur kemiripan wajah** antara 5 foto referensi dan sebuah
-video rekaman, plus **liveness challenge** untuk memastikan yang direkam adalah orang hidup
-di depan kamera. Stateless sepenuhnya: tidak ada database, tidak ada penyimpanan file, tidak
+video rekaman — atau satu foto — plus **liveness challenge** untuk memastikan yang direkam
+adalah orang hidup di depan kamera. Stateless sepenuhnya: tidak ada database, tidak ada penyimpanan file, tidak
 ada antrean. Satu request masuk → skor keluar, semua file sementara dihapus.
 
 - Deteksi + embedding wajah: **OpenCV YuNet + SFace** (128-d, cosine) dari dua berkas ONNX lokal;
   `buffalo_l` hanya provider lama — lihat "Face engine".
 - Video di-sample beberapa frame, tiap wajah dibandingkan ke seluruh foto referensi.
-- Liveness: server memberi aksi acak (menoleh, mendongak, buka mulut, berkedip) yang
-  ditandatangani HMAC, lalu memeriksa aksi itu benar dilakukan **dan berurutan**.
+- Liveness: server memberi aksi acak yang ditandatangani HMAC — gerakan kepala (menoleh,
+  mendongak, menunduk); buka mulut dan berkedip hanya dengan provider lama, karena YuNet hanya
+  memberi 5 titik wajah — lalu memeriksa aksi itu benar dilakukan **dan berurutan**.
 - Halaman demo dengan perekam webcam + pemandu aksi di `/demo`.
-- **Tertutup secara default.** Setiap endpoint kecuali `/health` menuntut header
-  `X-API-Key`, dan tanpa `FSA_API_KEYS` terkonfigurasi servis menolak semuanya — lihat
-  [Autentikasi](#autentikasi).
+- **Tertutup secara default.** Setiap endpoint API kecuali dua probe kesiapan (`/health`, dan
+  `/ocr/ready` di runtime OCR) menuntut header `X-API-Key`, dan tanpa `FSA_API_KEYS`
+  terkonfigurasi servis menolak semuanya — lihat [Autentikasi](#autentikasi).
+- **Modul OCR** (opsional, runtime terpisah): teks dan field dari PNG/PDF, sepenuhnya lokal —
+  lihat [Modul OCR](#modul-ocr-pngpdf--teks).
 - **Modul Speech** (opsional, runtime terpisah): speech-to-text dengan faster-whisper dan
   text-to-speech MP3, di balik kontrak yang tidak bergantung pada penyedianya — lihat
   [Modul Speech](#modul-speech-stt--tts).
@@ -26,6 +29,8 @@ ada antrean. Satu request masuk → skor keluar, semua file sementara dihapus.
 | Memanggilnya dari kode | [Autentikasi](#autentikasi) lalu [Endpoint](#endpoint) |
 | Memasangnya dari Laravel | [Integrasi dari Laravel](#integrasi-dari-laravel) |
 | Menaikkan ke server | [Deployment di server](#deployment-di-server) |
+| Memperbarui server yang sudah berjalan | [Memperbarui deployment](#9-memperbarui-deployment-yang-sudah-berjalan) |
+| Membaca dokumen (OCR) | [Modul OCR](#modul-ocr-pngpdf--teks) |
 | Menyetel ketat/longgarnya | [Menyetel threshold](#menyetel-threshold) |
 | Speech-to-text / text-to-speech | [Modul Speech](#modul-speech-stt--tts) |
 
@@ -34,20 +39,26 @@ ada antrean. Satu request masuk → skor keluar, semua file sementara dihapus.
 ## Cara kerja
 
 ```
-5 foto  ──► decode ──► deteksi wajah ──► embedding (512-d, ternormalisasi)
+5 foto  ──► decode ──► deteksi wajah ──► embedding (128-d SFace, ternormalisasi)
                                               │
                                     cohesion check (5 foto ini orang yang sama?)
                                               │
 video   ──► sampling frame ──► deteksi wajah ──► embedding ──► cosine similarity
                                     │                              │
-                                landmark 68 titik          skor = mean top-K frame
+                           5 titik wajah (YuNet)           skor = mean top-K frame
                                     │                       + rasio frame cocok
-                            yaw / pitch / mata / mulut             │
+                               yaw / pitch                         │
                                     │                     match / no_match / inconclusive
                           aksi tantangan terpenuhi?                │
                                     └──────────────┬───────────────┘
                                               passed
+
+satu foto ──► deteksi wajah ──► embedding ──► skor = mean 3 referensi terbaik
+(/face/verify-image)                          + ≥ 3 referensi setuju  ──► passed (tanpa liveness)
 ```
+
+Diagram ini menggambarkan engine bawaan (YuNet + SFace). Dengan provider lama `insightface`
+embedding-nya 512-d dan ada landmark 68 titik, sehingga mata dan mulut juga bisa diukur.
 
 Detail keputusan kemiripan:
 
@@ -57,11 +68,14 @@ Detail keputusan kemiripan:
 | Cohesion referensi | Rata-rata similarity antar foto; di bawah `0.35` → warning "bukan orang yang sama" |
 | Wajah per frame video | Kalau ada beberapa wajah, dipilih yang **paling mirip** referensi (orang lewat tidak merusak skor) |
 | Skor akhir | Rata-rata `top-K` frame terbaik (`K = max(3, 30% frame)`) — tahan terhadap frame blur/miring |
-| `match` | `score >= 0.38` **dan** `match_ratio >= 0.6` |
-| `inconclusive` | Frame berwajah < 3, atau skor terlalu dekat threshold (±0.03), atau skor lolos tapi rasio frame kurang |
+| `match` | `score >= 0.35` **dan** `match_ratio >= 0.6` |
+| `inconclusive` | Frame berwajah < 3, atau skor terlalu dekat threshold (±0.02), atau skor lolos tapi rasio frame kurang |
 | `no_match` | Selain di atas |
 
-Semua angka di atas bisa diubah lewat `.env` (lihat `.env.example`).
+`0.35` dan `±0.02` adalah bawaan engine YuNet + SFace (kalibrasi LFW, lihat "Face engine");
+provider lama `insightface` memakai `0.38` dan `±0.03` — skala skornya berbeda, jadi angkanya
+tidak boleh dipindahkan dari satu ke yang lain. Untuk satu foto (`/face/verify-image`) aturannya
+ada di bagian endpoint itu. Semua angka bisa diubah lewat `.env` (lihat `.env.example`).
 
 ---
 
@@ -143,8 +157,10 @@ Buka:
 
 ## Autentikasi
 
-Setiap endpoint kecuali `/health` menuntut header `X-API-Key` berisi salah satu nilai
-dari `FSA_API_KEYS`.
+Setiap endpoint API kecuali dua probe kesiapan — `/health`, dan `/ocr/ready` di runtime OCR —
+menuntut header `X-API-Key` berisi salah satu nilai dari `FSA_API_KEYS`. (Halaman `/`, `/demo`,
+`/docs`, `/redoc`, dan `/openapi.json` dijawab aplikasinya tanpa kunci; di produksi nginx yang
+menutupnya.)
 
 ```bash
 curl -H "X-API-Key: $FACE_API_KEY" …
@@ -235,12 +251,12 @@ Respons (dipangkas):
   "decision": "match",
   "score": 0.6412,
   "score_percent": 64.12,
-  "confidence": 0.9601,
+  "confidence": 0.9705,
   "thresholds": {
-    "match_threshold": 0.38,
-    "frame_match_threshold": 0.38,
+    "match_threshold": 0.35,
+    "frame_match_threshold": 0.35,
     "min_match_ratio": 0.6,
-    "inconclusive_band": 0.03
+    "inconclusive_band": 0.02
   },
   "reference": {
     "submitted": 5,
@@ -299,6 +315,144 @@ Field penting:
 - `warnings` — hal yang perlu ditindak: foto referensi tidak konsisten, wajah jarang terlihat,
   ada orang lain di frame, liveness gagal, dsb.
 
+### `POST /api/v1/face/verify-image`
+
+Lima foto referensi dan **satu foto** capture: kemiripan saja. Inilah endpoint Face yang dipakai
+aplikasi Laravel (lihat [Integrasi dari Laravel](#integrasi-dari-laravel)).
+
+**Endpoint ini tidak mengatakan apa pun tentang liveness.** Tidak ada blok `liveness` di
+responsnya, dan itu penolakan yang disengaja, bukan fitur yang belum ada: pose diukur antar-frame
+dan sebuah foto hanya punya satu. `passed` di sini berarti "wajah di foto ini cocok dengan himpunan
+referensi" — bukan "orangnya ada di depan kamera". Siapa pun yang memanggilnya memiliki pertanyaan
+kehadiran itu sendiri dan harus menjawabnya dengan cara lain.
+
+`multipart/form-data`:
+
+| Field | Tipe | Keterangan |
+|---|---|---|
+| `images` | file × 5 | Foto referensi satu orang. Tepat 5 (`FSA_MIN/MAX_REFERENCE_IMAGES`); JPEG/PNG/WebP/BMP (`FSA_ALLOWED_IMAGE_TYPES`), maks 8 MB/file dan 100 MP. |
+| `image` | file | Foto capture orang yang dicek. Batas yang sama dengan foto referensi. |
+| `match_threshold` | float (opsional) | Ambang kemiripan untuk permintaan ini saja, `-1`..`1`. Ambang per-referensi ikut bergeser bersamanya. Di bawah `FSA_MIN_MATCH_THRESHOLD` (bawaan SFace: `0.285`) permintaan **tidak ditolak**: ia dinilai pada lantai itu, dan `thresholds` melaporkan angka yang dipakai. |
+| `include_capture` | bool (opsional, bawaan `false`) | Kembalikan capture yang skornya diukur, sebagai JPEG base64 di `capture.image_base64`, dikecilkan ke `FSA_BEST_FRAME_MAX_SIDE` (640). |
+
+`min_match_ratio` **tidak ada** di sini: itu porsi *frame* yang harus cocok, dan sebuah foto hanya
+satu frame. Padanannya adalah jumlah foto referensi yang harus setuju, `FSA_MIN_REFERENCE_MATCHES`
+— properti cara skor dihitung, bukan sesuatu yang digeser pemanggil per permintaan. Field form yang
+tidak dikenal diabaikan.
+
+Aturan keputusan:
+
+```
+skor  = rata-rata dari 3 similarity referensi terbaik    (FSA_IMAGE_TOP_K_REFERENCES)
+match = skor >= match_threshold  DAN  matched_references >= 3   (FSA_MIN_REFERENCE_MATCHES)
+```
+
+`inconclusive` bila skor berada dalam pita `inconclusive_band` di sekitar ambang, atau skor lolos
+tetapi referensi yang setuju kurang dari tiga. Kalau capture memuat beberapa wajah, yang dinilai
+adalah wajah yang **paling mirip referensi** (bukan yang terbesar), `capture.faces_found`
+menyebut jumlahnya, dan `warnings` memuat peringatannya — pemanggil yang mengukur gestur di
+perangkat pada wajah *terbesar* sebaiknya memperlakukan `faces_found > 1` sebagai bukan cocok.
+
+```bash
+curl -s -X POST http://127.0.0.1:8001/api/v1/face/verify-image \
+  -H "X-API-Key: $FSA_KEY" -H "X-Tenant: acme" \
+  -F "images=@ref1.jpg" -F "images=@ref2.jpg" -F "images=@ref3.jpg" \
+  -F "images=@ref4.jpg" -F "images=@ref5.jpg" \
+  -F "image=@capture.jpg" -F "include_capture=true" | jq
+```
+
+Respons (dipangkas):
+
+```json
+{
+  "passed": true,
+  "match": true,
+  "decision": "match",
+  "score": 0.6412,
+  "score_percent": 64.12,
+  "confidence": 0.9705,
+  "thresholds": {
+    "match_threshold": 0.35,
+    "reference_match_threshold": 0.35,
+    "min_reference_matches": 3,
+    "top_k_references": 3,
+    "inconclusive_band": 0.02
+  },
+  "reference": {
+    "submitted": 5,
+    "accepted": 5,
+    "rejected": 0,
+    "cohesion": 0.7218,
+    "consistent": true,
+    "images": [
+      {
+        "index": 0,
+        "filename": "ref1.jpg",
+        "face_detected": true,
+        "detection_score": 0.9312,
+        "bbox": { "x": 214, "y": 96, "width": 180, "height": 232 },
+        "similarity_to_group": 0.7411,
+        "best_video_similarity": null,
+        "mean_video_similarity": null,
+        "capture_similarity": 0.6688,
+        "skip_reason": null
+      }
+    ]
+  },
+  "capture": {
+    "face_detected": true,
+    "faces_found": 1,
+    "detection_score": 0.9471,
+    "bbox": { "x": 402, "y": 128, "width": 214, "height": 268 },
+    "face_pixels": 214,
+    "similarity": 0.6688,
+    "matched": true,
+    "best_reference_index": 0,
+    "matched_references": 5,
+    "image_base64": "/9j/4AAQSkZJRgABAQ…"
+  },
+  "warnings": [],
+  "model": "yunet-2023mar+sface-2021dec",
+  "processing_ms": 141
+}
+```
+
+Field penting:
+
+- `passed` / `match` — keduanya `true` hanya bila `decision` adalah `match`. Tidak ada syarat
+  liveness di dalamnya (lihat di atas).
+- `score` — cosine similarity mentah (−1..1); simpan angka ini. **Skalanya milik model**: skor
+  SFace dan skor `buffalo_l` tidak sebanding, jadi simpan `model` bersamanya.
+- `score_percent` — `max(0, score) × 100`. Bukan probabilitas, dan **bukan** `(score + 1) / 2`:
+  pemanggil yang menghitung persentasenya sendiri dengan rumus lain mendapat angka lain untuk skor
+  yang sama.
+- `confidence` — 0..1, seberapa jauh skor dari ambang (logistik); bukan ukuran kemiripan.
+- `reference.images[].capture_similarity` — kemiripan capture dengan tiap foto referensi. Dua
+  field `*_video_similarity` selalu `null` di endpoint ini.
+- `reference.images[].skip_reason` — `no_face_detected` (foto itu tidak dipakai) atau
+  `multiple_faces_largest_used`.
+- `capture.face_pixels` — sisi terpendek kotak wajah; angka kecil adalah alasan orang yang benar
+  mendapat skor buruk (berdiri terlalu jauh).
+- `capture.matched_references` — berapa foto referensi yang lolos ambang sendiri-sendiri.
+
+Error yang khas untuk endpoint ini (bentuk dan daftar lengkapnya di [Format error](#format-error)):
+
+| Status | `code` | Arti bagi pemanggil |
+|---|---|---|
+| 422 | `reference_faces_unusable` | **Enrolment-nya** yang bermasalah: kurang dari 5 foto referensi memuat wajah yang terbaca. `details.images` menyebut foto mana. Orangnya tidak bisa memperbaiki ini dengan mengulang capture — perlu pendaftaran ulang. |
+| 422 | `no_face_detected` | **Capture-nya** yang bermasalah: tidak ada wajah yang terbaca di foto yang baru diambil. Minta mendekat/lebih terang, lalu ulangi. |
+| 422 | `invalid_upload` | Jumlah foto referensi bukan 5, berkas kosong, atau bukan gambar. |
+| 415 | `unsupported_media_type` | Content-Type salah satu berkas di luar `FSA_ALLOWED_IMAGE_TYPES`. |
+| 413 | `payload_too_large` | Salah satu berkas melewati batas ukuran atau piksel. |
+| 503 | `engine_unavailable` | Engine tidak bisa dimuat; `details.reason` menyebut sebabnya (`model_license_unverified`, `model_dir_not_set`, `detector_file_missing`, …). |
+| 503 | `busy` | Semua slot inference terpakai selama `FSA_INFERENCE_QUEUE_TIMEOUT_SECONDS`; ada header `Retry-After`. |
+
+Untuk tiga kode upload (`invalid_upload`, `unsupported_media_type`, `payload_too_large`) servis
+memakai **kode yang sama** entah yang bermasalah foto referensi atau capture; hanya `message`
+(bahasa Inggris, mis. `Reference image #3 …` atau `Capture …`) yang membedakannya. Pemanggil yang
+menerjemahkan kode-kode itu menjadi "ambil ulang foto Anda" akan salah setiap kali penyebabnya
+foto enrolment.
+
 ### `POST /api/v1/liveness/challenge`
 
 Body JSON opsional: `{"action_count": 2}`.
@@ -306,10 +460,10 @@ Body JSON opsional: `{"action_count": 2}`.
 ```json
 {
   "challenge_id": "V1v8kQ2r9m1s7pQ0dA",
-  "token": "eyJhY3QiOlsidHVybl9sZWZ0Iiwib3Blbl9tb3V0aCJdLCJj….q9C2m…",
+  "token": "eyJhY3QiOlsidHVybl9sZWZ0IiwibG9va191cCJdLCJj….q9C2m…",
   "actions": [
     { "action": "turn_left", "instruction": "Tolehkan kepala ke kiri Anda, tahan sebentar, lalu kembali menghadap kamera." },
-    { "action": "open_mouth", "instruction": "Buka mulut lebar-lebar sebentar, lalu tutup kembali." }
+    { "action": "look_up", "instruction": "…" }
   ],
   "issued_at": 1786432011,
   "expires_at": 1786432131,
@@ -321,7 +475,11 @@ Tidak ada apa pun yang disimpan: daftar aksi, `challenge_id`, dan waktu kedaluwa
 ditandatangani HMAC-SHA256 ke dalam `token`. Server cukup memverifikasi tanda tangannya
 ketika token itu kembali.
 
-Aksi yang tersedia: `turn_left`, `turn_right`, `look_up`, `look_down`, `open_mouth`, `blink`.
+Aksi yang tersedia bergantung pada provider. Engine bawaan (YuNet, 5 titik wajah):
+`turn_left`, `turn_right`, `look_up`, `look_down`. Provider lama `insightface` (68 titik)
+menambah `open_mouth` dan `blink`; dengan engine bawaan kedua aksi itu tidak bisa diukur, dan
+pool (`FSA_CHALLENGE_ACTIONS`) yang memuatnya membuat engine menolak dimuat. Teks `instruction`
+datang dari server, jadi klien cukup menampilkannya.
 
 Satu tantangan **tidak pernah** memuat dua aksi yang menggerakkan poros yang sama —
 `turn_left`/`turn_right` berbagi poros yaw, `look_up`/`look_down` berbagi pitch. Pose
@@ -332,8 +490,8 @@ alih-alih terhadap titik diam orangnya. Keduanya lalu gagal mencapai ambang dan
 rekamannya ditolak dengan menyebut aksi yang justru diperagakan dengan benar.
 
 Karena itu `action_count` dibatasi pada **jumlah poros** dalam pool, bukan jumlah
-aksinya: pool bawaan berisi lima aksi pada tiga poros, sehingga permintaan empat aksi
-dijawab tiga.
+aksinya: pool bawaan berisi empat aksi pada dua poros (yaw dan pitch), sehingga permintaan tiga
+aksi dijawab dua. (Provider lama: lima aksi pada tiga poros.)
 
 ### `POST /api/v1/liveness/verify`
 
@@ -361,13 +519,13 @@ curl -s -X POST http://127.0.0.1:8001/api/v1/liveness/verify \
       "reason": null
     },
     {
-      "action": "open_mouth",
-      "instruction": "Buka mulut lebar-lebar sebentar, …",
+      "action": "look_up",
+      "instruction": "…",
       "performed": true,
       "detected_at_seconds": 4.4,
       "frame_index": 132,
-      "measured": 0.4815,
-      "baseline": 0.0932,
+      "measured": 0.3105,
+      "baseline": 0.0221,
       "reason": null
     }
   ],
@@ -386,11 +544,12 @@ sepanjang klip), bukan sudut absolut, karena bentuk wajah dan posisi kamera terl
 |---|---|
 | `turn_left` / `turn_right` | Pergeseran horizontal ujung hidung terhadap garis mata, dibagi jarak antar mata |
 | `look_up` / `look_down` | Pergeseran vertikal ujung hidung terhadap garis mata |
-| `open_mouth` | Bukaan bibir dalam dibagi lebar mulut (MAR) |
-| `blink` | Eye aspect ratio (EAR) turun ke `0.7×` baseline |
+| `open_mouth` *(hanya provider `insightface`)* | Bukaan bibir dalam dibagi lebar mulut (MAR) |
+| `blink` *(hanya provider `insightface`)* | Eye aspect ratio (EAR) turun ke `0.7×` baseline |
 
 `reason` saat gagal: `not_detected` (aksi tidak terlihat), `not_enough_frames` (wajah terlalu
-jarang terdeteksi), `landmarks_unavailable` (`FSA_ENABLE_LANDMARKS=false`).
+jarang terdeteksi), `landmarks_unavailable` (aksi mata/mulut diminta tetapi 68 titik tidak ada:
+engine bawaan, atau provider lama dengan `FSA_ENABLE_LANDMARKS=false`).
 
 `movement_score` mendekati 0 berarti wajah nyaris tidak bergerak sepanjang klip — persis
 seperti foto yang diangkat ke depan kamera.
@@ -404,7 +563,7 @@ sehingga orang lain di frame tidak bisa "mengerjakan" tantangan untuk orang yang
 
 ### `GET /api/v1/health`
 
-Satu-satunya endpoint tanpa kunci. Probe kesiapan dipanggil oleh load balancer dan
+Endpoint tanpa kunci (bersama `/ocr/ready` di runtime OCR). Probe kesiapan dipanggil oleh load balancer dan
 orkestrator yang tidak membawa kredensial, dan yang diungkapnya — hidup, dan apakah
 modelnya selesai dimuat — sudah diketahui pemanggilnya dari kenyataan bahwa servisnya
 menjawab sama sekali.
@@ -418,7 +577,18 @@ curl -s http://127.0.0.1:8001/api/v1/health | jq
 ```
 
 `model_loaded: false` berarti worker masih memuat model atau gagal memuatnya — bedanya ada
-di log.
+di log, dan `scripts/check_deploy_env.py` menyebut sebab-sebab konfigurasinya tanpa menjalankan
+servis. Tiga hal yang mudah disalahpahami:
+
+- **Statusnya 200 selama prosesnya hidup**, juga ketika engine tidak akan pernah bisa dimuat
+  (model belum diprovision, lisensi belum diputuskan). Probe yang hanya melihat kode status
+  tidak membedakannya; lihat `model_loaded`.
+- **`model_loaded` berlaku per worker.** Dengan dua worker, dua permintaan berurutan bisa
+  menjawab berbeda sampai keduanya selesai memuat.
+- **`model` menyebut engine yang dikonfigurasi**, bukan yang termuat: `yunet-2023mar+sface-2021dec`
+  untuk engine bawaan, nama pack (`buffalo_l`) untuk provider lama. Runtime Speech dan OCR juga
+  menjawab `/health` dengan kontrak yang sama (`model_loaded: false`, mereka tidak memuat model
+  Face); itu bukan tanda kesiapan STT/TTS atau OCR — untuk OCR pakai `/ocr/ready`.
 
 ### Format error
 
@@ -436,11 +606,13 @@ Semua error domain memakai bentuk yang sama:
 | 400 | `invalid_challenge` | Token liveness rusak / tanda tangan tidak cocok |
 | 400 | `challenge_expired` | Token liveness kedaluwarsa |
 | 422 | `invalid_upload` | Jumlah foto salah, file kosong, bukan gambar |
-| 422 | `no_face_detected` | Foto referensi yang berwajah kurang dari minimum |
+| 422 | `reference_faces_unusable` | Foto **referensi** yang berwajah kurang dari minimum — enrolment-nya yang perlu diperbaiki, bukan capture. `details` memuat `accepted`, `required`, dan laporan per foto |
+| 422 | `no_face_detected` | Tidak ada wajah yang terbaca pada **capture** (`/face/verify-image`) atau klip — orangnya bisa mengulang |
 | 422 | `video_decode_failed` | Video tidak bisa dibuka / terlalu panjang (diperiksa juga setelah decode, karena WebM dari MediaRecorder sering tidak mencantumkan durasi) |
 | 413 | `payload_too_large` | Foto atau video melewati batas ukuran; untuk foto juga batas piksel (`FSA_IMAGE_MAX_PIXELS`, dihitung dari header sebelum gambar didecode — `details` memuat `width`, `height`, `max_pixels`) |
 | 415 | `unsupported_media_type` | Content-type tidak diizinkan |
-| 503 | `engine_unavailable` | Model gagal dimuat |
+| 503 | `engine_unavailable` | Engine tidak bisa dimuat. `details.reason`: `model_license_unverified`, `challenge_actions_need_landmarks`, `model_dir_not_set`, `model_dir_missing`, `detector_file_missing`, `recognizer_hash_mismatch`, … — `scripts/check_deploy_env.py` menyebut semuanya sekaligus sebelum servis dijalankan |
+| 499 | `client_disconnected` | Klien memutus koneksi; tidak ada yang membaca jawabannya |
 | 503 | `busy` | Tidak ada slot inference yang kosong dalam `FSA_INFERENCE_QUEUE_TIMEOUT_SECONDS`; header `Retry-After` dan `details.retry_after_seconds` menyebut kapan mencoba lagi. Ini bukan `429`: yang penuh service-nya, bukan pemanggil yang terlalu sering meminta |
 
 ---
@@ -480,7 +652,10 @@ jawabannya, panggil endpoint, catat `score`, lalu pilih ambang sesuai toleransi
 false-accept vs false-reject. Endpoint ini mengembalikan skor mentah justru supaya kalibrasi
 seperti ini bisa dilakukan tanpa mengubah kode.
 
-Panduan kasar `score`: `> 0.6` sangat mirip · `0.4–0.6` mirip · `0.3–0.4` abu-abu · `< 0.3` beda orang.
+Panduan kasar `score` **pada skala `buffalo_l`**: `> 0.6` sangat mirip · `0.4–0.6` mirip ·
+`0.3–0.4` abu-abu · `< 0.3` beda orang. Untuk SFace jangan memakai panduan ini: pada LFW rerata
+skor pasangan asli 0,659 dan tingkat terima 0,37 — lihat tabel kalibrasi di "Face engine", lalu
+ukur pada tangkapan Anda sendiri.
 
 Untuk liveness, kalau banyak orang gagal padahal menoleh dengan benar, turunkan
 `FSA_LIVENESS_YAW_DELTA` ke `0.22`; kalau video foto-diangkat malah lolos, naikkan.
@@ -490,53 +665,95 @@ Untuk liveness, kalau banyak orang gagal padahal menoleh dengan benar, turunkan
 ## Integrasi dari Laravel
 
 Sudah terpasang di `../tenancy-app`, dan kodenya ada di satu tempat:
-`App\Support\Hrms\FaceApiClient`. Aturannya, tiga hal ini milik pemanggil dan tidak bisa
-diambil alih servis yang stateless:
+`App\Support\Hrms\Attendance\FaceApiClient`. Bagian ini menggambarkan apa yang **benar-benar
+dilakukan** pemanggil itu (dibaca dari kodenya pada 2026-11-25; repositori ini tidak mengubahnya).
 
-1. **Foto referensi.** Servis ini tidak menyimpan siapa pun; fotonya ada di disk tenant.
-2. **Sekali pakainya tantangan.** Tanda tangan HMAC membuktikan sebuah token asli, bukan
-   bahwa ia belum pernah dipakai. Di tenancy-app, `challenge_id` adalah kolom unik pada
-   `attendance_face_verifications` dan barisnya ditulis **sebelum** servis dipanggil —
-   itulah yang membuat dua permintaan berbalapan pada satu token tidak bisa lolos berdua.
-3. **Apa yang dilakukan pada `inconclusive`.** Antrekan ke manusia; jangan tolak otomatis.
+**Yang dipanggil hanya dua endpoint:** `POST /face/verify-image` dan `GET /health`. Alurnya:
+
+1. **Tantangan milik Laravel, gestur diukur di perangkat.** Laravel menerbitkan tantangannya
+   sendiri (`CaptureChallenge`, ditandatangani dengan kuncinya sendiri) dan aplikasi di ponsel
+   mengukur gesturnya (ML Kit), lalu mengirim **satu foto** beserta pernyataan bahwa gestur
+   dilakukan. Servis ini tidak terlibat di langkah ini.
+2. **Sekali pakainya tantangan.** `challenge_id` — dibaca dari token yang ditandatangani, bukan
+   dari field kiriman klien — adalah kolom unik pada `attendance_face_verifications`, dan
+   barisnya ditulis **sebelum** servis dipanggil. Itulah yang membuat dua permintaan berbalapan
+   pada satu token tidak bisa lolos berdua.
+3. **Satu panggilan ke `/face/verify-image`**: lima foto referensi dari disk tenant + foto capture,
+   `include_capture=true`, dan `match_threshold` hanya bila `FACE_API_MATCH_THRESHOLD` diisi (satu
+   nilai per pemasangan). Header `X-API-Key` dan `X-Tenant` (id tenant). Timeout **45 detik**,
+   connect 10 detik — di atas `FSA_INFERENCE_QUEUE_TIMEOUT_SECONDS` (20), sehingga `503 busy`
+   sampai selagi pemanggil masih mendengarkan.
+4. **Putusan akhir milik Laravel.** Ia membaca `decision`, `score`, `confidence`, `warnings`,
+   `model`, `processing_ms`, `capture.image_base64`, `capture.faces_found`,
+   `capture.matched_references`, dan `reference.cohesion` — dan menghitung `passed`-nya sendiri:
+   cocok **dan** gestur lengkap **dan** hanya satu wajah di foto. `passed` milik servis tidak dipakai.
 
 ```php
-use Illuminate\Support\Facades\Http;
+// Garis besar App\Support\Hrms\Attendance\FaceApiClient::verifyImage()
+$request = Http::acceptJson()
+    ->timeout(45)->connectTimeout(10)
+    ->withHeader('X-API-Key', config('services.face_api.key'))
+    ->withHeader('X-Tenant', tenant('id'))
+    ->asMultipart();
 
-$base = config('services.face_api.url');
-$key = config('services.face_api.key');
-
-// 1. Ambil tantangan, kirim `actions` ke aplikasi untuk dipandu ke user.
-$challenge = Http::withHeader('X-API-Key', $key)
-    ->post("{$base}/api/v1/liveness/challenge", ['action_count' => 2])
-    ->throw()
-    ->json();
-
-// 2. Klaim challenge_id-nya lebih dulu — indeks unik, bukan pengecekan.
-$verification = FaceVerification::create(['challenge_id' => $challenge['challenge_id'], ...]);
-
-// 3. Setelah aplikasi mengirim rekamannya:
-$request = Http::withHeader('X-API-Key', $key)->timeout(120)->asMultipart();
-
-foreach ($referencePaths as $path) {
-    $request = $request->attach('images', fopen($path, 'r'), basename($path));
+foreach ($referencePaths as $path) {            // lima, di-stream dari disk tenant
+    $request = $request->attach('images', $disk->readStream($path), basename($path));
 }
 
 $result = $request
-    ->attach('video', fopen($videoPath, 'r'), 'recording.mp4')
-    ->post("{$base}/api/v1/face/verify", array_filter([
-        'challenge_token' => $challenge['token'],
-        // Ambang milik workspace ini, kalau memang berbeda.
-        'match_threshold' => config('services.face_api.match_threshold'),
-        'min_match_ratio' => config('services.face_api.min_match_ratio'),
+    ->attach('image', $disk->readStream($capturePath), basename($capturePath))
+    ->post("{$base}/api/v1/face/verify-image", array_filter([
+        'match_threshold' => config('services.face_api.match_threshold'),   // null = bawaan servis
+        'include_capture' => 'true',
     ]))
-    ->throw()
     ->json();
 
-if ($result['passed']) {
-    // wajah cocok dan aksi liveness terpenuhi
-}
+// $result['decision'] === 'match' saja belum cukup bagi pemanggil: ia masih menuntut gestur
+// lengkap dan satu wajah, dan skor di bawah garis auto-accept-nya masuk antrean review.
 ```
+
+Cara pemanggil memetakan error: `reference_faces_unusable` → 409 "hubungi HR untuk pendaftaran
+ulang"; `no_face_detected` → "dekatkan wajah, coba lagi"; `invalid_upload` /
+`unsupported_media_type` / `payload_too_large` → "ambil ulang foto"; 401/403/429 dan semua 5xx →
+"layanan verifikasi wajah tidak tersedia". Header `Retry-After` pada `503 busy` tidak dibaca.
+
+Akibat yang perlu diketahui di sisi sini:
+
+- **`/face/verify`, `/liveness/challenge`, dan `/liveness/verify` tidak punya pemanggil** di
+  tenancy-app. Ketiganya tetap tersedia dan teruji, untuk pemanggil lain atau bila alurnya kelak
+  kembali ke video.
+- **Kehadiran orangnya tidak dibuktikan oleh servis ini** pada alur itu. `/face/verify-image`
+  hanya menjawab kemiripan; gesturnya diukur di perangkat dan tiba di Laravel sebagai klaim yang
+  — menurut komentar di kode pemanggil sendiri — tidak bisa diverifikasi server. Batas liveness
+  servis ini (5 titik wajah, tidak terkalibrasi) tidak berpengaruh pada alur tersebut.
+
+Tiga hal tetap milik pemanggil dan tidak bisa diambil alih servis yang stateless:
+
+1. **Foto referensi.** Servis ini tidak menyimpan siapa pun; fotonya ada di disk tenant.
+2. **Sekali pakainya tantangan** (butir 2 di atas). Berlaku juga bagi pemanggil yang memakai
+   `/liveness/challenge` milik servis ini: klaim `challenge_id` dari payload token, pada indeks
+   unik, sebelum permintaan dikirim.
+3. **Apa yang dilakukan pada `inconclusive`.** Antrekan ke manusia; jangan tolak otomatis.
+
+Pemanggil lain yang ingin alur video + liveness sisi server:
+
+```php
+// 1. Ambil tantangan, tampilkan `actions[].instruction` ke pengguna.
+$challenge = Http::withHeader('X-API-Key', $key)
+    ->post("{$base}/api/v1/liveness/challenge", ['action_count' => 2])->throw()->json();
+
+// 2. Klaim challenge_id-nya lebih dulu — indeks unik, bukan pengecekan.
+// 3. Kirim rekamannya bersama token:
+$result = Http::withHeader('X-API-Key', $key)->timeout(190)->asMultipart()
+    ->attach('images', fopen($ref, 'r'), basename($ref))   // × 5
+    ->attach('video', fopen($videoPath, 'r'), 'recording.mp4')
+    ->post("{$base}/api/v1/face/verify", ['challenge_token' => $challenge['token']])
+    ->throw()->json();
+
+if ($result['passed']) { /* wajah cocok DAN aksi liveness terpenuhi */ }
+```
+
+Timeout pemanggil untuk jalur video harus di atas `proxy_read_timeout` nginx Face (180 detik).
 
 ---
 
@@ -657,16 +874,47 @@ tidak melaporkan liveness; bukan pertahanan terhadap deepfake real-time.
 Service ini **tidak menyimpan embedding** (stateless): aplikasi pemanggil menyimpan foto referensi
 dan mengirimnya lagi tiap request; embedding dihitung ulang dengan mesin yang sedang aktif. Maka
 tidak ada data embedding lama yang bisa dibandingkan keliru di sisi service, dan tidak ada migrasi
-data yang destruktif. Yang perlu ditinjau pemanggil (belum diverifikasi terhadap kode `tenancy-app`,
-yang sengaja tidak disentuh):
+data yang destruktif.
 
-1. Kolom/field `model` yang dicatat per verifikasi berganti nilai; skor lama dan baru tidak sebanding.
-2. Foto referensi yang tidak terdeteksi YuNet akan menjawab `reference_faces_unusable` (kode terpisah
-   dari `no_face_detected`): karyawan itu perlu mengambil ulang foto — tidak ada re-enrollment massal.
-3. `match_threshold` per-workspace yang disetel untuk skala `buffalo_l` (mis. 0,38) tetap dihormati
-   (lebih ketat dari bawaan 0,35) tetapi harus ditinjau; nilai di bawah 0,285 dinaikkan ke lantai.
-4. Challenge tak lagi memuat `open_mouth`; instruksi datang dari server sehingga klien tak perlu ubah.
-5. Jangan menjalankan dua versi mesin pada satu deployment sambil membandingkan skor lintas-mesin.
+Daftar di bawah adalah **pekerjaan di repositori Laravel (`tenancy-app`), yang tidak diubah oleh
+repositori ini**. Statusnya diperiksa terhadap kode tenancy-app pada 2026-11-25, baca-saja.
+
+| # | Yang perlu ditinjau pemanggil | Keadaan di tenancy-app |
+|---|---|---|
+| 1 | Kolom `model` per verifikasi berganti nilai; skor lama dan baru tidak sebanding | `model` tersimpan otomatis. **Tidak ada** yang memisahkan baris dua engine (lihat butir 8) |
+| 2 | Foto referensi yang tidak terbaca YuNet menjawab `reference_faces_unusable`: karyawan itu perlu foto ulang; tidak ada re-enrollment massal | Ditangani: dipetakan ke 409 `face_references_unusable` |
+| 3 | `match_threshold` yang disetel untuk skala `buffalo_l` (mis. 0,38) tetap dihormati (lebih ketat dari 0,35) tetapi harus ditinjau; di bawah 0,285 dinaikkan ke lantai | Satu nilai per pemasangan (`FACE_API_MATCH_THRESHOLD`), bukan per workspace; kosong = bawaan servis |
+| 4 | Challenge servis tak lagi memuat `open_mouth`/`blink` | Tidak berlaku: pemanggil memakai tantangannya sendiri dan tidak memanggil `/liveness/*` |
+| 5 | Jangan menjalankan dua versi mesin pada satu deployment sambil membandingkan skor lintas-mesin | Tidak ada yang perlu dikerjakan |
+
+**Tiga hal yang masih terbuka di sisi pemanggil** — ditemukan saat pemeriksaan itu, belum
+dikerjakan, dan harus diputuskan **sebelum atau bersamaan** dengan perpindahan engine:
+
+6. **Garis auto-accept Laravel berada pada skala skor `buffalo_l`.**
+   `hrms.face.auto_accept_score_percent` (bawaan 80) menentukan kecocokan mana yang langsung
+   mencatat absensi dan mana yang masuk antrean review manusia (`202 face_pending_review`). Persen
+   itu dihitung Laravel sendiri dengan `(score + 1) / 2 × 100` — **bukan** `score_percent` milik
+   servis (`max(0, score) × 100`), walau komentar di kodenya mengatakan sama — jadi 80% berarti
+   cosine **0,60**. Garis itu dipasang ketika skor berasal dari `buffalo_l`. Pada SFace rerata
+   skor pasangan asli di LFW adalah 0,659, turun ke 0,60–0,64 pada blur atau gelap: sebagian
+   kecocokan yang benar — berapa banyak belum diukur — akan jatuh di bawah garis dan menunggu
+   peninjau. Menurunkan garisnya
+   mengubah kompromi keamanan yang sudah disepakati. Angkanya perlu **dikalibrasi ulang pada
+   tangkapan nyata deployment**; dokumen ini sengaja tidak menyarankan angka.
+7. **Enrolment menerima tipe gambar yang ditolak servis, dan penolakannya disalahkan ke capture.**
+   Form enrolment (`FaceReferenceForm`, `->image()`) menerima tipe gambar apa pun; servis hanya
+   menerima `FSA_ALLOWED_IMAGE_TYPES` (JPEG, PNG, WebP, BMP). Foto referensi GIF/AVIF/TIFF
+   membuat **setiap** absensi orang itu dijawab `415 unsupported_media_type` — kode yang sama
+   untuk foto referensi maupun capture — dan pemanggil menerjemahkannya menjadi "Foto tidak dapat
+   dibaca. Coba ambil ulang." Karyawan disuruh mengulang foto yang bukan penyebabnya: persis
+   keadaan yang hendak diakhiri `reference_faces_unusable`. Perbaikannya di pemanggil: batasi tipe
+   saat enrolment, dan jangan memetakan 415/413/`invalid_upload` ke "ambil ulang" tanpa melihat
+   apakah `message` menyebut `Reference image`.
+8. **Nilai tersimpan yang mengandaikan satu model.** `user_face_references.cohesion` disalin dari
+   servis sekali (saat masih kosong) dan hanya dikosongkan bila fotonya diganti, jadi setelah
+   perpindahan tabel admin menampilkan cohesion `buffalo_l` di samping skor SFace. Antrean review
+   memuat baris dari kedua engine tanpa pemisah, padahal `score` keduanya tidak sebanding. Yang
+   perlu: kosongkan `cohesion` saat engine berganti, dan tampilkan/saring `model` di antrean.
 
 ### Sumber daya (macOS, host tenang; bukan Linux 1 vCPU/1 GB)
 
@@ -2418,9 +2666,23 @@ Suite memakai engine palsu, jadi tidak perlu mengunduh model:
 
 ```bash
 make install-test    # atau: pip install -r requirements-test.txt
-make test            # 1654 test: 206 Face/Liveness, 326 Speech, 1122 OCR (654 di antaranya ekstraksi field)
+make test
 make lint
 ```
+
+Jumlah test sengaja tidak ditulis sebagai angka tetap di sini — ia berubah setiap pekerjaan dan
+angka yang tertinggal menyesatkan. Hitung sendiri:
+
+```bash
+.venv/bin/python -m pytest --collect-only -q | tail -1
+```
+
+(Sebagai patokan bertanggal: 1.889 test terkumpul pada 2026-11-25 di branch `fix/ops-audit`.)
+Sebanyak 22 di antaranya (`tests/test_face_opencv_real.py`) memakai bobot YuNet + SFace
+sungguhan dan **dilewati** kecuali `FSA_TEST_FACE_MODEL_DIR` menunjuk direktori hasil
+`scripts/provision_face_models.py`. `requirements-test.txt` memuat semua yang diimpor suite,
+termasuk uvicorn — beberapa test menyalakan uvicorn sungguhan di socket sungguhan — dan
+`tests/test_requirements_cover_imports.py` menjaganya tetap begitu.
 
 Yang dicakup: keputusan match/no-match, frame tanpa wajah, orang lain di frame, foto
 referensi campuran, validasi upload (jumlah, ukuran, content-type, file rusak), matematika
@@ -2431,7 +2693,15 @@ servis tanpa kunci terkonfigurasi yang menutup diri, `/health` yang tetap terbuk
 per kunci, dan ambang per-permintaan yang mengubah putusan.
 
 Engine palsu membangun landmark 68 titik yang **benar secara geometris** untuk tiap pose,
-jadi yang diuji tetap matematika produksi — hanya jaringan sarafnya yang diganti.
+jadi yang diuji tetap matematika produksi — hanya jaringan sarafnya yang diganti. Engine bawaan
+(YuNet + SFace) diuji terpisah: logikanya terhadap pengganti kedua jaringannya, gerakan kepala
+dari 5 titik, dan — bila bobotnya disediakan — terhadap berkas aslinya.
+
+Template deployment dan skrip operasional juga diuji sejauh bisa tanpa Linux: unit systemd,
+konfigurasi nginx, dan berkas env dibaca sebagai teks lalu dibandingkan dengan setting aplikasi
+(`tests/test_deploy_artifacts.py`), `--help` setiap skrip dijalankan dari direktori lain, dan
+`scripts/check_deploy_env.py` punya suite sendiri. Yang **tidak** teruji di sini: apakah nginx
+dan systemd sungguhan menerima berkas-berkas itu — belum ada yang menjalankannya di Linux.
 
 Untuk Speech, mesin STT/TTS diganti tiruan (tidak perlu faster-whisper, edge-tts, maupun
 jaringan), tapi validator audionya asli: PyAV ada di `requirements-test.txt` dan file uji
@@ -2477,7 +2747,8 @@ app/
   api/routes/speech.py     /speech/transcribe, /synthesize, /voices, /capabilities
   schemas/speech.py        kontrak request/respons Speech (ketat)
 deploy/                    template systemd, nginx, env (contoh, bukan sizing)
-scripts/                   provisioning model, smoke test, benchmark, validasi Linux
+scripts/                   provisioning model, check_deploy_env (periksa berkas env sebelum
+                           restart), smoke test, benchmark, validasi Linux
 static/index.html          halaman demo perekam webcam
 tests/                     engine & sampler palsu + test HTTP
 ```
@@ -2491,8 +2762,11 @@ video hanya di-decode dan dideteksi **sekali** untuk kedua pemeriksaan.
 ## Deployment di server
 
 Tidak ada Docker di repo ini — jalankan langsung sebagai service Python di belakang nginx.
-Bagian ini tentang runtime Face; runtime Speech dipasang terpisah dengan template di
-`deploy/` — lihat [Modul Speech → Deployment](#deployment).
+Bagian ini tentang runtime Face; runtime Speech dan OCR dipasang terpisah dengan template di
+`deploy/` — lihat [Modul Speech → Deployment](#deployment) dan
+[Perfil `low_resource` → Server Linux](#server-linux-pemasangan-manual-dan-batas-sumber-daya).
+**Template di `deploy/` adalah sumbernya**; potongan di bawah menjelaskan isinya dan bisa
+tertinggal dari berkasnya — salin berkasnya, bukan potongannya.
 Contoh berikut untuk Ubuntu 22.04/24.04, dengan servis mendengarkan di `127.0.0.1:8001`
 dan nginx sebagai satu-satunya yang menghadap keluar.
 
@@ -2518,9 +2792,11 @@ sudo apt install -y ffmpeg
 `build-essential` hanya diperlukan bila provider lama `insightface` dipasang (dibuild dari sdist). `libglib2.0-0` dan
 `libgomp1` adalah dependensi runtime OpenCV dan ONNX Runtime.
 
-**Ukuran mesin.** Tiap worker memuat salinan modelnya sendiri: ±600 MB RAM dengan landmark
-aktif, di atas ±325 MB berkas model di disk. Dua worker pada 4 vCPU / 4 GB RAM adalah titik
-awal yang masuk akal.
+**Ukuran mesin.** Tiap worker memuat salinan modelnya sendiri. Engine bawaan (YuNet + SFace):
+±160–180 MiB per proses, ±39 MB berkas model di disk (diukur di macOS, 1 thread — lihat "Face
+engine → Sumber daya"; Linux belum diukur). Provider lama `buffalo_l`: ±650–850 MB RAM per worker
+dan ±325 MB di disk. Dua worker pada 4 vCPU / 4 GB RAM adalah titik awal yang longgar untuk
+keduanya.
 
 ### 2. Deploy kodenya
 
@@ -2530,16 +2806,17 @@ sudo -u faceapi git clone <repo> /opt/face-api/app     # atau rsync
 cd /opt/face-api/app
 
 sudo -u faceapi python3.12 -m venv /opt/face-api/venv
-sudo -u faceapi /opt/face-api/venv/bin/pip install --upgrade pip "cython<3.1" "numpy<2.3"
+sudo -u faceapi /opt/face-api/venv/bin/pip install --upgrade pip
 sudo -u faceapi /opt/face-api/venv/bin/pip install -r requirements.txt
 ```
 
 `requirements.txt`, bukan `requirements-dev.txt`: yang pertama adalah runtime saja, yang
 kedua menambahkan pytest dan ruff yang tidak ada gunanya di server.
 
-`cython` dan `numpy` (hanya provider lama) dipasang lebih dulu dan dipatok karena `insightface` dibuild dari
-sdist saat pip menemuinya — tanpa keduanya build-nya gagal di tengah dengan pesan yang
-tidak menyebut sebabnya.
+Hanya untuk provider lama: `pip install "cython<3.1" "numpy<2.3"` lebih dulu, lalu
+`pip install -r requirements-legacy-insightface.txt`. `insightface` dibuild dari sdist saat pip
+menemuinya — tanpa kedua paket itu build-nya gagal di tengah dengan pesan yang tidak menyebut
+sebabnya.
 
 ### 3. Konfigurasi
 
@@ -2567,8 +2844,11 @@ FSA_RATE_LIMIT_PER_MINUTE=60
 # permintaan mendarat di worker lain.
 FSA_CHALLENGE_SECRET=Xq2…
 
-# Supaya model tidak ikut home direktori sementara milik systemd.
-FSA_MODEL_ROOT=/opt/face-api/models
+# Engine Face: provider ditulis eksplisit, direktori model hasil provisioning (di bawah),
+# dan keputusan lisensi - lihat "Face engine". Tanpa ketiganya setiap verifikasi dijawab 503.
+FSA_FACE_PROVIDER=opencv_sface
+FSA_FACE_MODEL_DIR=/opt/face-api/models/face
+FSA_FACE_MODEL_LICENSE_ACK=<kalimat tetap; keputusan operator, bukan bawaan>
 
 # Hanya relevan kalau ada browser yang memanggil langsung. Kalau pemanggilnya cuma Laravel,
 # biarkan sempit — dan ingat CORS bukan kendali akses: curl mengabaikannya.
@@ -2583,9 +2863,23 @@ cocok; kalau tidak, setiap absensi wajah berakhir dengan `503 face_service_unava
 > dan tanda `#` di tengah baris ikut terbaca sebagai nilai. Taruh komentar di barisnya
 > sendiri.
 
-Sediakan model Face dengan `scripts/provision_face_models.py --dir /opt/face-api/models/face --check-load`
-(bawaan, YuNet + SFace; lihat "Face engine"). Untuk provider lama `buffalo_l`, unduh lebih dulu supaya
-permintaan pertama tidak menunggu ±30 detik:
+Sediakan model Face (bawaan, YuNet + SFace; lihat "Face engine"), sebagai pengguna layanan:
+
+```bash
+sudo -u faceapi /opt/face-api/venv/bin/python scripts/provision_face_models.py \
+    --dir /opt/face-api/models/face --check-load
+```
+
+Lalu periksa berkas env **sebelum** servis dijalankan — skrip ini menyebut semua yang salah
+sekaligus dan tidak menjalankan apa pun:
+
+```bash
+sudo -u faceapi /opt/face-api/venv/bin/python scripts/check_deploy_env.py \
+    --env-file /opt/face-api/app/.env --role face
+```
+
+Untuk provider lama `buffalo_l` (`FSA_FACE_PROVIDER=insightface`, `FSA_MODEL_ROOT=/opt/face-api/models`),
+unduh modelnya lebih dulu supaya permintaan pertama tidak menunggu ±30 detik:
 
 ```bash
 sudo -u faceapi FSA_MODEL_ROOT=/opt/face-api/models /opt/face-api/venv/bin/python -c \
@@ -2600,42 +2894,49 @@ kepala — lihat "Face engine".
 
 ### 4. systemd
 
-`/etc/systemd/system/face-api.service`:
+Salin `deploy/systemd/fsa-face.service` ke `/etc/systemd/system/`. Intinya:
 
 ```ini
-[Unit]
-Description=Face Similarity API
-After=network.target
-
 [Service]
 Type=exec
 User=faceapi
 Group=faceapi
 WorkingDirectory=/opt/face-api/app
 EnvironmentFile=/opt/face-api/app/.env
-ExecStart=/opt/face-api/venv/bin/uvicorn app.main:app \
+# Role dipatok di baris perintah lewat env(1), bukan di `Environment=`: systemd membiarkan
+# EnvironmentFile menimpa `Environment=`, apa pun urutan kedua barisnya.
+ExecStart=/usr/bin/env FSA_RUNTIME_ROLE=face FSA_STT_ENABLED=false FSA_TTS_ENABLED=false \
+    /opt/face-api/venv/bin/uvicorn app.main:app \
     --host 127.0.0.1 --port 8001 --workers 2 --timeout-keep-alive 65
 Restart=always
 RestartSec=5
-# Model butuh waktu dimuat saat start.
-TimeoutStartSec=120
 
-# Pengetatan dasar
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/opt/face-api/models
-
-[Install]
-WantedBy=multi-user.target
+# Hanya provider lama yang menulis ke sini; awalan `-` = direktori yang belum ada dilewati.
+ReadWritePaths=-/opt/face-api/models
 ```
 
 ```bash
+sudo cp deploy/systemd/fsa-face.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now face-api
-sudo journalctl -u face-api -f
+sudo systemctl enable --now fsa-face
+sudo journalctl -u fsa-face -f
 ```
+
+(Pemasangan lama menamai unitnya `face-api.service` dan tidak mematok role. Ganti isinya dengan
+template ini; perintah di dokumen ini berlaku juga dengan nama lama itu.)
+
+**Apa yang dipatok unit, dan apa yang tidak.** `FSA_RUNTIME_ROLE` (ketiga unit) dan
+`HF_HUB_OFFLINE=1` (unit Speech) ditetapkan di baris perintah, di dalam proses yang menjadi
+uvicorn: tidak ada baris di berkas env yang bisa mengubahnya, jadi `ocr.env` yang tersalin dari
+`.env.example` tetap menjalankan runtime OCR. Sakelar fitur — `FSA_STT_ENABLED`,
+`FSA_TTS_ENABLED` di unit Speech, `FSA_OCR_ENABLED` di unit OCR — sengaja hanya **nilai bawaan**
+(`Environment=`): baris bernama sama di berkas env menimpanya, supaya deployment yang tidak boleh
+mengirim teks ke penyedia suara online cukup menulis `FSA_TTS_ENABLED=false` di `speech.env`.
+Direktori kerja unit Speech dan OCR (`/run/fsa-speech`, `/run/fsa-ocr`) dibuat systemd sendiri.
 
 `PrivateTmp=true` penting dan bukan sekadar pengetatan: setiap upload ditulis ke berkas
 sementara sebelum di-decode, lalu dihapus. Dengan `/tmp` privat, potongan video orang tidak
@@ -2645,9 +2946,9 @@ pernah berbagi direktori dengan proses lain di mesin itu.
 yang melakukannya, dan mengikat ke `0.0.0.0` berarti port polos itu tetap terjangkau
 seandainya firewall salah setel.
 
-**Jumlah worker.** Tiap worker memuat salinan modelnya sendiri (±600 MB RAM dengan landmark
-aktif) dan ONNX Runtime sendiri memakai beberapa thread per inference. Mulai dari
-`--workers 2` pada mesin 4 vCPU, dan biarkan `FSA_MAX_CONCURRENT_INFERENCES=2`. Menaikkan
+**Jumlah worker.** Tiap worker memuat salinan modelnya sendiri (lihat "Ukuran mesin" di atas)
+dan OpenCV memakai beberapa thread per inference kecuali `FSA_FACE_ENGINE_THREADS` membatasinya.
+Mulai dari `--workers 2` pada mesin 4 vCPU, dan biarkan `FSA_MAX_CONCURRENT_INFERENCES=2`. Menaikkan
 worker melebihi jumlah core hanya membuat request saling berebut CPU dan memperlambat semua.
 
 Satu akibat yang perlu diingat: `FSA_RATE_LIMIT_PER_MINUTE` dihitung **di dalam satu
@@ -2659,79 +2960,62 @@ memanggilnya lewat HTTP.
 
 ### 5. nginx
 
-Zona pembatas didefinisikan di konteks `http` (biasanya `/etc/nginx/nginx.conf`), bukan di
-dalam `server`:
+Dua berkas, disalin apa adanya lalu disesuaikan (`server_name`, sertifikat, laju):
+
+```bash
+sudo cp deploy/nginx/fsa-zones.conf /etc/nginx/conf.d/           # konteks http: zona + upstream
+sudo cp deploy/nginx/fsa.conf /etc/nginx/sites-available/fsa.conf
+sudo ln -s /etc/nginx/sites-available/fsa.conf /etc/nginx/sites-enabled/fsa.conf
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+`fsa.conf` merutekan `/api/v1/face/`, `/api/v1/liveness/`, dan `/api/v1/health` ke runtime Face,
+`/api/v1/speech/` ke Speech, `/api/v1/ocr/` ke OCR, dan menjawab **404** untuk semua yang lain —
+`/`, `/demo`, `/docs`, `/redoc`, `/openapi.json`, yang oleh aplikasinya sendiri dijawab tanpa
+kunci. Pemasangan yang hanya punya runtime Face cukup menghapus dua blok `location` lainnya.
+
+**Batas ukuran dan waktu** (angka di `fsa.conf` adalah pasangan dari angka di aplikasi):
+
+| Lokasi | `client_max_body_size` | `proxy_read_timeout` | Mengapa |
+|---|---|---|---|
+| `/api/v1/face/`, `/api/v1/liveness/` | `128m` | `180s` | 5 foto × 8 MB + video 64 MB = 104 MB, ditambah overhead multipart. Lebih kecil dari itu menolak unggahan yang diizinkan servisnya, dengan 413 dari nginx yang tidak pernah sampai ke log aplikasi |
+| `/api/v1/speech/` | `32m` | `120s` | `FSA_STT_MAX_AUDIO_BYTES` (25 MB) + margin |
+| `/api/v1/ocr/` | `25m` | `180s` | `FSA_OCR_MAX_UPLOAD_BYTES` (20 MiB) + margin; waktu di atas permintaan OCR terpanjang (165 detik — lihat "Modul OCR → Batas, kapasitas, dan waktu") |
+
+**Dua macam batas laju, dan sebuah permintaan harus lolos keduanya** (`fsa-zones.conf`):
 
 ```nginx
-# Dihitung per kunci API DAN per workspace (header X-Tenant) - bucket yang sama dengan
-# yang dihitung aplikasinya. Bukan per alamat IP: seluruh trafik datang dari satu server
-# Laravel. Bukan pula per kunci saja: satu pemasangan Laravel adalah satu kunci, sehingga
-# semua penyewa akan berbagi satu jatah dan perusahaan pertama yang absen pukul 08:00
-# menghabiskannya untuk semua yang lain.
-#
-# Permintaan tanpa kunci tidak dihitung: ia tidak memakan inference dan dijawab 401.
+# 1. Per workspace: dikunci pada apa yang DIKATAKAN permintaan itu tentang dirinya.
 map $http_x_api_key $fsa_workspace {
     ""      "";
     default "$http_x_api_key|$http_x_tenant";
 }
+limit_req_zone $fsa_workspace zone=faceapi:10m rate=60r/m;     # satu zona per runtime
 
-limit_req_zone $fsa_workspace zone=faceapi:10m rate=60r/m;
+# 2. Per pengirim: dikunci pada alamat koneksi, apa pun yang dikatakan permintaannya.
+limit_req_zone  $fsa_sender zone=fsa_sender:10m      rate=600r/m;
+limit_conn_zone $fsa_sender zone=fsa_sender_conn:10m;
 ```
 
-`X-Tenant` diisi pemanggil, jadi zona di atas membatasi satu workspace, bukan kunci yang
-menyebutkannya. Bila deployment menginginkan batas agregat per kunci, tambahkan zona kedua
-yang dikunci pada `$http_x_api_key` dan baris `limit_req` kedua di `location` yang sama —
-nginx menerapkan keduanya. Lajunya keputusan deployment: ia harus di atas total permintaan
-semua workspace pada menit tersibuknya, atau jatah bersama tadi kembali lagi. Contohnya ada
-(dikomentari) di `deploy/nginx/fsa-zones.conf`.
+- **Per workspace** (`faceapi`, `speech`, `ocr`) dihitung per kunci API **dan** per header
+  `X-Tenant` — ember yang sama dengan yang dihitung aplikasinya. Bukan per kunci saja: satu
+  pemasangan Laravel adalah satu kunci, sehingga semua penyewa akan berbagi satu jatah dan
+  perusahaan pertama yang absen pukul 08:00 menghabiskannya untuk semua yang lain. Zona ini
+  **tidak** membatasi pengirim tanpa kunci: tanpa kunci tidak dihitung, kunci karangan mendapat
+  ember sendiri.
+- **Per pengirim** (`fsa_sender`, `limit_conn`) itulah yang membatasi pengirim tanpa kunci: setiap
+  permintaan ke server ini dihitung terhadap alamatnya dan ditolak sebelum body-nya dibaca.
+  **Angkanya adalah kenop yang harus berada di atas pemanggil yang sah**: seluruh trafik semua
+  workspace datang dari SATU alamat (server Laravel), jadi `rate` ≥ jumlah workspace pada menit
+  tersibuk × laju per-workspace (600r/m = sepuluh workspace yang masing-masing memakai 60r/m
+  penuh). Pilihan yang lebih baik: daftarkan alamat server Laravel di blok `geo` pada berkas itu
+  — alamat terdaftar tidak dihitung sama sekali, dan angkanya lalu hanya mengikat orang asing.
+  Tidak ada yang dikecualikan secara bawaan, termasuk loopback. Di belakang proxy lain, atur
+  `real_ip_header` lebih dulu, atau yang dihitung adalah alamat proxy itu.
 
-```nginx
-server {
-    # Bentuk lama, karena nginx di Ubuntu 22.04 (1.18) dan 24.04 (1.24) belum
-    # mengenal direktif `http2 on;` yang baru ada sejak 1.25.1. Pada nginx yang
-    # lebih baru, pisahkan menjadi `listen 443 ssl;` dan `http2 on;`.
-    listen 443 ssl http2;
-    server_name face-api.example.com;
-
-    ssl_certificate     /etc/letsencrypt/live/face-api.example.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/face-api.example.com/privkey.pem;
-
-    # 5 foto × 8 MB + video 64 MB = 104 MB, ditambah overhead multipart. Angka yang lebih
-    # kecil dari ini menolak unggahan yang justru diizinkan servisnya, dengan 413 dari
-    # nginx yang tidak pernah sampai ke log aplikasi.
-    client_max_body_size 128m;
-    client_body_timeout  120s;
-
-    # Probe kesiapan: tanpa kunci, tanpa pembatas laju. Load balancer tidak membawa
-    # kredensial, dan yang diungkap endpoint ini — hidup, dan apakah modelnya selesai
-    # dimuat — sudah diketahui pemanggilnya dari kenyataan bahwa servisnya menjawab.
-    location = /api/v1/health {
-        proxy_pass http://127.0.0.1:8001;
-        proxy_set_header Host $host;
-        access_log off;
-    }
-
-    # Halaman demo dan Swagger tidak punya alasan untuk ada di server produksi.
-    location ~ ^/(demo|docs|redoc|openapi\.json)$ {
-        return 404;
-    }
-
-    location / {
-        limit_req zone=faceapi burst=20 nodelay;
-        limit_req_status 429;
-
-        proxy_pass http://127.0.0.1:8001;
-        proxy_set_header Host              $host;
-        proxy_set_header X-Real-IP         $remote_addr;
-        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-
-        # Inference bisa memakan waktu pada klip panjang.
-        proxy_read_timeout 180s;
-        proxy_request_buffering on;
-    }
-}
-```
+`X-Tenant` diisi pemanggil, jadi zona per-workspace membatasi satu workspace, bukan kunci yang
+menyebutkannya. Bila deployment menginginkan batas agregat per kunci, contohnya ada (dikomentari)
+di `fsa-zones.conf`. Penolakan oleh nginx — dari zona mana pun — dijawab `429`.
 
 Kalau API ini hanya dipanggil dari backend Laravel dan bukan dari browser, yang paling aman
 adalah tidak mengeksposnya ke publik sama sekali: biarkan mendengarkan di `127.0.0.1` bila
@@ -2740,12 +3024,19 @@ jaringan privat bukan alasan untuk melewatkannya.
 
 ### 6. Verifikasi setelah deploy
 
-Empat perintah, dan masing-masing memeriksa hal yang berbeda:
+Lima perintah, dan masing-masing memeriksa hal yang berbeda:
 
 ```bash
+# 0. Berkas env, sebelum (dan sesudah) servis dijalankan: semua masalahnya sekaligus.
+sudo -u faceapi /opt/face-api/venv/bin/python scripts/check_deploy_env.py \
+    --env-file /opt/face-api/app/.env --role face
+#    -> "no errors, ..." dan exit 0
+
 # 1. Hidup, dan modelnya benar-benar termuat.
 curl -s https://face-api.example.com/api/v1/health | jq
-#    -> {"status":"ok", ..., "model_loaded":true}
+#    -> {"status":"ok", ..., "model":"yunet-2023mar+sface-2021dec", "model_loaded":true}
+#    200 saja tidak cukup: /health menjawab 200 juga saat engine tidak bisa dimuat.
+#    `model_loaded` berlaku per worker; ulangi beberapa kali bila worker lebih dari satu.
 
 # 2. Tanpa kunci harus ditolak. Kalau ini menjawab 200, FSA_API_KEYS tidak terbaca.
 curl -s -o /dev/null -w '%{http_code}\n' \
@@ -2756,10 +3047,15 @@ curl -s -o /dev/null -w '%{http_code}\n' \
 curl -s -X POST https://face-api.example.com/api/v1/liveness/challenge \
   -H "X-API-Key: $FSA_KEY" | jq '.actions[].action'
 
-# 4. Halaman demo tidak boleh terbuka.
-curl -s -o /dev/null -w '%{http_code}\n' https://face-api.example.com/demo
-#    -> 404
+# 4. Halaman demo dan dokumentasi tidak boleh terbuka.
+for path in / /demo /docs /redoc /openapi.json; do
+  curl -s -o /dev/null -w "$path %{http_code}\n" "https://face-api.example.com$path"
+done
+#    -> semuanya 404
 ```
+
+Untuk pemasangan lengkap (Face + Speech + OCR di belakang nginx), `scripts/smoke_deploy.py`
+menjalankan semua ini dan lebih banyak — lihat [Modul Speech → Deployment](#deployment).
 
 Pemeriksaan nomor 2 adalah yang paling mudah terlewat. Servis yang `FSA_API_KEYS`-nya gagal
 terbaca **tidak** menjadi terbuka — ia menjawab `503 api_keys_not_configured` untuk
@@ -2769,19 +3065,44 @@ membuat permintaan tanpa kunci dilayani.
 
 ### 7. Daftar periksa sebelum go-live
 
-- [ ] `FSA_API_KEYS` terisi, dan kunci yang sama ada di `FACE_API_KEY` milik tenancy-app
-- [ ] `FSA_CHALLENGE_SECRET` terisi, identik di semua worker
-- [ ] `FSA_DEBUG=false`
-- [ ] `.env` ber-mode `600` dan dimiliki `faceapi`
-- [ ] Model sudah diunduh ke `FSA_MODEL_ROOT`, `model_loaded: true`
-- [ ] `client_max_body_size` minimal `128m`
-- [ ] `/demo` dan `/docs` menjawab 404
-- [ ] TLS aktif — yang lewat di sini adalah foto wajah orang
+**Semua runtime**
+
+- [ ] `scripts/check_deploy_env.py --env-file <berkas> --role <role>` keluar 0 untuk setiap berkas env yang dipasang
+- [ ] Setiap berkas env ber-mode `600` dan dimiliki `faceapi`; `FSA_DEBUG=false`
+- [ ] `FSA_API_KEYS` terisi dengan kunci buatan sendiri (bukan `GANTI-DENGAN-KUNCI-ACAK`), satu kunci per runtime, dan kunci yang sama ada di sisi pemanggil
+- [ ] TLS aktif — yang lewat di sini adalah foto wajah, suara, dan dokumen orang
+- [ ] `/`, `/demo`, `/docs`, `/redoc`, dan `/openapi.json` menjawab 404 lewat nginx
+- [ ] Zona per-pengirim (`fsa_sender`) diberi laju di atas total trafik server Laravel, atau alamat server itu didaftarkan di blok `geo`
+- [ ] Nama server tidak terbuka ke internet bila pemanggilnya hanya server Laravel
+
+**Face**
+
+- [ ] `FSA_FACE_PROVIDER` ditulis eksplisit
+- [ ] Model sudah diprovision ke `FSA_FACE_MODEL_DIR` (`scripts/provision_face_models.py`), dan `/health` menjawab `model_loaded: true` di setiap worker
 - [ ] Lisensi model Face sudah diputuskan: `FSA_FACE_MODEL_LICENSE_ACK` hanya diisi setelah tinjauan (lihat "Face engine" — hak komersial SFace/YuNet tidak terverifikasi; `buffalo_l` non-komersial)
+- [ ] `FSA_CHALLENGE_SECRET` terisi dan identik di semua worker (bila ada yang memanggil `/liveness/*`)
+- [ ] Tidak ada angka `buffalo_l` (`0.38`, `0.03`, `0.55`) yang tertinggal di `.env` untuk engine SFace, kecuali memang dikalibrasi
+- [ ] `client_max_body_size` minimal `128m` untuk `/api/v1/face/` dan `/api/v1/liveness/`
+- [ ] Sisi pemanggil sudah meninjau [daftar serah terima](#embedding-migrasi-dan-serah-terima-ke-aplikasi-pemanggil) — terutama garis auto-accept, yang berada pada skala skor engine lama
+
+**Speech** (bila dipasang)
+
+- [ ] Model STT sudah diprovision (`scripts/provision_stt_model.py --env-file /opt/face-api/speech.env`) dan unit berjalan dengan `HF_HUB_OFFLINE=1`
+- [ ] Keputusan soal TTS sudah diambil: teks yang disintesis dikirim ke penyedia online; `FSA_TTS_ENABLED=false` di `speech.env` mematikannya
+- [ ] `FSA_STT_MAX_AUDIO_SECONDS` cukup pendek sehingga satu transkripsi selesai di bawah `proxy_read_timeout` (120 detik) pada mesin itu
+- [ ] `/api/v1/speech/capabilities` (dengan kunci) melaporkan fitur dan batas yang dimaksud
+
+**OCR** (bila dipasang)
+
+- [ ] Tesseract terpasang dari sistem operasi dan data bahasa diprovision sebagai pengguna layanan (`scripts/provision_ocr_languages.py --env-file /opt/face-api/ocr.env`)
+- [ ] `GET /api/v1/ocr/ready` menjawab 200
+- [ ] `proxy_read_timeout`, `TimeoutStopSec`, dan timeout pemanggil berada di atas permintaan OCR terpanjang — dan dinaikkan bersama bila salah satu tenggat di `ocr.env` dinaikkan
+- [ ] Model semantik (bila dinyalakan) sudah ditinjau lisensinya; bawaannya mati
+- [ ] Di host 1 vCPU / 1 GB: mulai dari `deploy/env/ocr-low-resource.env.example`, bukan `.env.example`, dan drop-in `low-resource.conf` terpasang
 
 ### 8. Operasi harian
 
-- **Log.** Semuanya ke stdout, jadi `journalctl -u face-api` sudah cukup. Tiap permintaan
+- **Log.** Semuanya ke stdout, jadi `journalctl -u fsa-face` sudah cukup. Tiap permintaan
   menulis satu baris ringkasan: label kunci pemanggil, decision, skor, jumlah frame, durasi.
   Tidak ada foto, tidak ada kunci, dan tidak ada embedding yang ikut tertulis.
 - **Memutar kunci.** Tambahkan kunci baru di samping yang lama
