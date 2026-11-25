@@ -25,6 +25,7 @@ from app.services.ocr.fields.document import DocumentModel, Label, Ref
 from app.services.ocr.fields.lexicon import coverage, phrase_tokens, remainder, similarity
 from app.services.ocr.fields.matcher import (
     ACCEPT,
+    MAX_REMEMBERED,
     QUALIFIED_SCORE,
     RIVAL_MARGIN,
     Matcher,
@@ -679,7 +680,10 @@ class FieldEngine:
                 if parent is not None and parent.path
                 else 0.0
             )
-            st.ranks[key] = (score, score.combined + 0.5 * ctx)
+            found = (score, score.combined + 0.5 * ctx)
+            if len(st.ranks) >= MAX_REMEMBERED:
+                return found  # worked out again next time rather than kept: see `matcher.py`
+            st.ranks[key] = found
 
         return st.ranks[key]
 

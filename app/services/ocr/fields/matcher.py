@@ -45,6 +45,10 @@ SEMANTIC_MARGIN = 0.02
 RIVAL_MARGIN = 0.1
 #: A label that says only part of the field's name, with a heading above it that says the rest.
 QUALIFIED_SCORE = 0.80
+#: Entries each of a run's memos of label texts may hold. Past it a score is worked out again
+#: instead of kept: the answer is the same, and a page of a hundred thousand different labels
+#: against two hundred fields cannot be turned into as many million remembered pairs.
+MAX_REMEMBERED = 100_000
 
 
 @dataclass(frozen=True)
@@ -103,7 +107,15 @@ class Matcher:
         self._allow_only = allow_semantic_only
         #: Texts that really label something. A sentence is not a rival of a label.
         self._competitors = competitors
-        self._sem: dict[tuple[str, str], float] = {}
+        # The model's score of every (field, label text): one row per field, one column per
+        # text. A table and two indexes, not a dictionary of pairs - at the configured maxima
+        # that was 800,000 entries and 106 MB for one request.
+        self._best: np.ndarray | None = None
+        self._row: dict[str, int] = {}
+        self._column: dict[str, int] = {}
+        self._tops: dict[str, tuple[float, float] | None] = {}
+        self._row_tops: dict[str, tuple[int, float, float]] = {}
+        self._worded: dict[tuple[str, str], bool] = {}
         self.semantic_used = False
         self.semantic_partial = False
         self._section: dict[int, str | None] = {}
@@ -119,10 +131,12 @@ class Matcher:
             self._embed(scorer, labels, max_texts)
 
     def _embed(self, scorer: SemanticScorer, labels: list[Label], max_texts: int) -> None:
-        texts = list(dict.fromkeys(label.text for label in labels))
-        if len(texts) > max_texts:
-            texts, self.semantic_partial = texts[:max_texts], True
+        """Embed what the schema calls its fields and what the document prints as labels.
 
+        `max_texts` is one budget for both. The schema is the caller's too: its phrases take at
+        most half, so a schema of many aliases cannot spend what was meant for the document, and
+        what does not fit is left to the lexicon and reported (`semantic_partial`).
+        """
         queries: dict[str, list[str]] = {}
         for spec in [*self._leaves, *self._extra]:
             wanted = phrases(spec, bare=False)
@@ -131,17 +145,37 @@ class Matcher:
             queries[spec.path] = wanted
 
         flat = list(dict.fromkeys(q for group in queries.values() for q in group))
+        if len(flat) > max_texts // 2:
+            flat, self.semantic_partial = flat[: max_texts // 2], True
+        texts = list(dict.fromkeys(label.text for label in labels))
+        room = max(max_texts - len(flat), 0)
+        if len(texts) > room:
+            texts, self.semantic_partial = texts[:room], True
+        if not flat or not texts:
+            return
+
         label_vectors = scorer.embed(texts)
         query_vectors = scorer.embed(flat)
         position = {q: i for i, q in enumerate(flat)}
         matrix = query_vectors @ label_vectors.T  # (queries, labels)
 
+        rows = []
         for path, group in queries.items():
-            rows = matrix[[position[q] for q in group]]
-            best = np.max(rows, axis=0)
-            for column, text in enumerate(texts):
-                self._sem[(path, text)] = float(best[column])
+            known = [position[q] for q in group if q in position]
+            if known:
+                self._row[path] = len(rows)
+                rows.append(np.max(matrix[known], axis=0))
+        self._best = np.vstack(rows)
+        self._column = {text: column for column, text in enumerate(texts)}
         self.semantic_used = True
+
+    def _semantic(self, path: str, text: str) -> float | None:
+        """The model's score for this field and this label text, or None if it has none."""
+        row, column = self._row.get(path), self._column.get(text)
+        if self._best is None or row is None or column is None:
+            return None
+
+        return float(self._best[row, column])
 
     # -- scores --------------------------------------------------------------------------------
 
@@ -150,7 +184,8 @@ class Matcher:
         found = self._lexical.get(key)
         if found is None:
             found = max((similarity(p, text) for p in phrases(spec)), default=0.0)
-            self._lexical[key] = found
+            if len(self._lexical) < MAX_REMEMBERED:
+                self._lexical[key] = found
 
         return found
 
@@ -159,7 +194,8 @@ class Matcher:
         found = self._named.get(text)
         if found is None:
             found = any(self.lexical(leaf, text) >= ACCEPT for leaf in self._leaves)
-            self._named[text] = found
+            if len(self._named) < MAX_REMEMBERED:
+                self._named[text] = found
 
         return found
 
@@ -167,13 +203,15 @@ class Matcher:
         key = (spec.path, spec.name, text)
         found = self._scores.get(key)
         if found is None:
-            found = self._scores[key] = self._score(spec, text)
+            found = self._score(spec, text)
+            if len(self._scores) < MAX_REMEMBERED:
+                self._scores[key] = found
 
         return found
 
     def _score(self, spec: FieldSpec, text: str) -> Score:
         lex = self.lexical(spec, text)
-        sem = self._sem.get((spec.path, text))
+        sem = self._semantic(spec.path, text)
         if sem is None:
             return Score(lex, None, lex)
 
@@ -206,41 +244,64 @@ class Matcher:
     def _clear_top(self, spec: FieldSpec, text: str) -> bool:
         """Among every label in the document, this one is the model's choice for this field,
         by a margin - the only way the model's numbers mean anything, as they sit in a band."""
-        mine = {
-            label: v
-            for (path, label), v in self._sem.items()
-            if path == spec.path and (self._competitors is None or label in self._competitors)
-        }
-        if text not in mine:
+        mine = self._semantic(spec.path, text)
+        if mine is None or (self._competitors is not None and text not in self._competitors):
             return False
 
-        ordered = sorted(mine.values(), reverse=True)
-        runner_up = ordered[1] if len(ordered) > 1 else -1.0
+        tops = self._top_two(spec.path)
+        if tops is None:
+            return False
+        best, runner_up = tops
 
-        return mine[text] == ordered[0] and ordered[0] - runner_up >= SEMANTIC_MARGIN
+        return mine == best and best - runner_up >= SEMANTIC_MARGIN
+
+    def _top_two(self, path: str) -> tuple[float, float] | None:
+        """The field's best and second-best score among the labels that really label something.
+        Worked out once per field: it was once worked out per pair, over every pair."""
+        if path not in self._tops:
+            row = self._best[self._row[path]]
+            if self._competitors is not None:
+                columns = [c for text, c in self._column.items() if text in self._competitors]
+                row = row[columns]
+            if row.size == 0:
+                self._tops[path] = None
+            elif row.size == 1:
+                self._tops[path] = (float(row[0]), -1.0)
+            else:
+                second, first = np.partition(row, -2)[-2:]
+                self._tops[path] = (float(first), float(second))
+
+        return self._tops[path]
 
     def _semantic_only(self, spec: FieldSpec, text: str, sem: float) -> bool:
         """Only a clear, two-way best, and only for a field no label matches in words."""
         if sem < SEMANTIC_ONLY_MIN:
             return False
 
-        mine = sorted(
-            (v for (path, label), v in self._sem.items() if path == spec.path and label != text),
-            reverse=True,
-        )
-        if mine and sem - mine[0] < SEMANTIC_MARGIN:
-            return False
+        row, column = self._row[spec.path], self._column[text]
+        scores = self._best[row]
+        if scores.size > 1:
+            if spec.path not in self._row_tops:
+                order = np.argsort(scores)
+                self._row_tops[spec.path] = (
+                    int(order[-1]),
+                    float(scores[order[-1]]),
+                    float(scores[order[-2]]),
+                )
+            at, first, second = self._row_tops[spec.path]
+            if sem - (second if at == column else first) < SEMANTIC_MARGIN:
+                return False  # another label is as much the model's choice for this field
 
-        others = [
-            v for (path, label), v in self._sem.items() if label == text and path != spec.path
-        ]
-        if others and sem - max(others) < SEMANTIC_MARGIN:
-            return False
+        others = np.delete(self._best[:, column], row)
+        if others.size and sem - float(others.max()) < SEMANTIC_MARGIN:
+            return False  # another field is as much the model's choice for this label
 
         # a field that some label already names in words does not need a guess
-        return not any(
-            path == spec.path and self.lexical(spec, label) >= FLOOR for (path, label) in self._sem
-        )
+        key = (spec.path, spec.name)
+        if key not in self._worded:
+            self._worded[key] = any(self.lexical(spec, label) >= FLOOR for label in self._column)
+
+        return not self._worded[key]
 
     def rival(self, spec: FieldSpec, text: str, rank: float) -> bool:
         """Does a different field name this label clearly better than `spec` does?"""
@@ -288,7 +349,8 @@ class Matcher:
                 for phrase in phrases(spec)
                 if label_coverage(phrase, text) >= 0.99 and (words := remainder(phrase, text))
             )
-            self._missing[key] = found
+            if len(self._missing) < MAX_REMEMBERED:
+                self._missing[key] = found
 
         return found
 

@@ -168,3 +168,33 @@ def test_a_real_deadline_ends_an_adversarial_request_within_a_small_margin():
 
     # either it is now cheap enough to finish, or the deadline stopped it close to its time
     assert took < 0.4 + 1.0, f"{ended} after {took:.2f}s"
+
+
+def test_what_a_run_remembers_about_label_texts_is_bounded_and_changes_no_answer(monkeypatch):
+    schema = {
+        "nama": "string",
+        "alamat": "string",
+        "telepon": "string",
+        **{f"isian_{i}": {"type": "string", "aliases": [f"kata{i}"]} for i in range(10)},
+    }
+    rows = form(*[(f"Label{i}", f"nilai {i}") for i in range(20)], ("Nama", "ANDI"))
+    rows += form(("Alamat", "Jl. Mawar 1"), ("Telepon", "0812-3456-7890"))
+
+    remembered = run(schema, rows, None)
+
+    monkeypatch.setattr(matcher_module, "MAX_REMEMBERED", 7)
+    seen: list = []
+    real_init = matcher_module.Matcher.__init__
+
+    def keep(self, *args, **kwargs):
+        seen.append(self)
+        real_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(matcher_module.Matcher, "__init__", keep)
+    forgetful = run(schema, rows, None)
+
+    assert forgetful.data == remembered.data
+    assert forgetful.data["nama"] == "ANDI" and forgetful.data["telepon"] == "0812-3456-7890"
+    (used,) = seen
+    for memo in (used._lexical, used._scores, used._missing, used._named):
+        assert 0 < len(memo) <= 7
