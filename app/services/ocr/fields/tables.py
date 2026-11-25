@@ -1225,10 +1225,15 @@ def _fill_row(
     st: Any,
     titled: set[str] | None = None,
     proof: _Proof | None = None,
+    absent: str = "empty_cell",
 ) -> dict[str, Any]:
-    """One record: every field of the item resolved from its cell (or its absence)."""
+    """One record: every field of the item resolved from its cell (or its absence).
+
+    `absent` is why a field with no cell has none: a blank cell of a table, or a label a record
+    under a heading does not have. It is an argument and not a key among the cells - the cells
+    are keyed by field names, and a caller may name a field anything."""
     st.tick()
-    return _fill_fields(engine, _row_spec(spec, index), "", cells, st, titled, proof)
+    return _fill_fields(engine, _row_spec(spec, index), "", cells, st, titled, proof, absent)
 
 
 def _fill_fields(
@@ -1239,6 +1244,7 @@ def _fill_fields(
     st: Any,
     titled: set[str] | None,
     proof: _Proof | None = None,
+    absent: str = "empty_cell",
 ) -> dict[str, Any]:
     """The fields of one object of a record. A nested object is filled from the same cells, its
     fields keyed under its name (`lahir_tanggal`) as `_leaves` named their columns."""
@@ -1253,7 +1259,9 @@ def _fill_fields(
         if child.type == "object" and any(
             name.startswith(f"{key}_") for name in (flattened | _wanted(child, key))
         ):
-            nested[child.name] = _fill_fields(engine, child, f"{key}_", cells, st, titled, proof)
+            nested[child.name] = _fill_fields(
+                engine, child, f"{key}_", cells, st, titled, proof, absent
+            )
             continue
         if not child.is_scalar:
             st.results[child.path] = FieldResult(
@@ -1262,13 +1270,13 @@ def _fill_fields(
             nested[child.name] = None
             continue
         if key not in cells:
-            reason = "empty_cell"
+            reason = absent
             if titled is not None and key not in titled:
                 reason = "column_not_found"  # no title for this field: not that its cell is blank
             result = FieldResult(
                 path=child.path,
                 status=NOT_FOUND,
-                reason=cells.get("__reason__") or reason,
+                reason=reason,
                 required=child.required,
             )
         else:
@@ -1367,6 +1375,11 @@ def _finish(spec: FieldSpec, st: Any, records: list[dict[str, Any]], reason: str
 
 
 def _object_array(engine: Any, spec: FieldSpec, st: Any) -> Any:
+    if not _leaves(spec.item):
+        # Nothing a column could be titled for and nothing a label could name: with no field to
+        # find, every row "has all the titles asked for" and any page would be an empty table.
+        return _unavailable(spec, st, "unsupported_item_structure")
+
     found = _find_table(engine, spec, st)
     if found == "several_tables":
         return _unavailable(spec, st, "several_tables", "ambiguous")
@@ -1402,7 +1415,7 @@ def _object_array(engine: Any, spec: FieldSpec, st: Any) -> Any:
         return _unavailable(spec, st, "too_many_rows", INVALID)
 
     records = [
-        _fill_row(engine, spec, i, {**block, "__reason__": "not_in_record"}, st)
+        _fill_row(engine, spec, i, block, st, absent="not_in_record")
         for i, block in enumerate(blocks)
     ]
 
@@ -1431,6 +1444,8 @@ def _blocks(spec: FieldSpec, st: Any) -> list[dict[str, list[Ref]]] | None:
         return None
 
     fields = [c for c in spec.item.children if c.is_scalar]
+    if not fields:
+        return None  # records under a heading are made of labels, and no label names an object
     position = labels.index(anchors[0])
     records: list[dict[str, list[Ref]]] = []
     current: dict[str, list[Ref]] = {}

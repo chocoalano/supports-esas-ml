@@ -453,7 +453,27 @@ def _item(node: Any, name: str, path: str, depth: int, counter: _Counter) -> Fie
         raise _refuse("nested_array", item_path)
 
     counter.fields -= 1  # `_field` counts every node; an element is the array's own content
-    return _field(node, name, item_path, depth, counter)
+    item = _field(node, name, item_path, depth, counter)
+
+    # A table has one column per field of the item, nested objects flattened into it
+    # (`lahir.tanggal` is the column `lahir_tanggal`). Two fields that flatten to one name would
+    # be one column read twice, as two types: said here, not decided on the page.
+    names = _flattened(item, "")
+    if len(names) != len(set(names)):
+        raise _refuse("item_name_collision", item_path)
+
+    return item
+
+
+def _flattened(item: FieldSpec, prefix: str) -> list[str]:
+    names: list[str] = []
+    for child in item.children:
+        if child.is_scalar:
+            names.append(prefix + child.name)
+        elif child.type == "object":
+            names.extend(_flattened(child, f"{prefix}{child.name}_"))
+
+    return names
 
 
 def _is_descriptor(node: dict) -> bool:
