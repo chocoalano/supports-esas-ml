@@ -81,12 +81,11 @@ _GUARDED = {
 )
 async def extract(
     request: Request,
-    response: Response,
     caller: GuardDep,
     settings: SettingsDep,
     service: OcrServiceDep,
     form: Annotated[OcrExtractForm, Form()],
-) -> OcrResponse:
+) -> Response:
     """Stateless: the document is read and forgotten. The answer is the pages, in order.
 
     A request is all or nothing - a page that cannot be read, or a deadline that runs out,
@@ -94,7 +93,6 @@ async def extract(
     `page_from`/`page_to` is the scope of the request, not a partial result.
     """
     request_id = _request_id(request)
-    response.headers[REQUEST_ID_HEADER] = request_id
     started = time.perf_counter()
     outcome, status = "cancelled", 499  # what it stays if the client goes before an answer
     extraction: Extraction | None = None
@@ -112,8 +110,12 @@ async def extract(
         )
         body = _present(extraction, request_id, form.detail)
 
-        size = len(body.model_dump_json(exclude_unset=True))
-        if size > settings.ocr_max_response_bytes:
+        # Serialised once, here, and sent as it is: the limit is on the bytes that leave, and
+        # the length of a string is not that - text outside ASCII is two to four bytes a
+        # character. Handing the model back instead would have the framework serialise it
+        # again, for a body that can be megabytes.
+        payload = body.model_dump_json(exclude_unset=True).encode("utf-8")
+        if len(payload) > settings.ocr_max_response_bytes:
             raise PayloadTooLargeError(
                 "The extracted text is larger than this service returns; read fewer pages "
                 "at a time with page_from and page_to.",
@@ -121,7 +123,11 @@ async def extract(
             )
 
         outcome, status = "ok", 200
-        return body
+        return Response(
+            content=payload,
+            media_type="application/json",
+            headers={REQUEST_ID_HEADER: request_id},
+        )
     except AppError as exc:
         outcome, status = exc.code, exc.status_code
         raise

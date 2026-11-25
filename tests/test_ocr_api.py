@@ -428,6 +428,34 @@ def test_an_answer_larger_than_the_limit_is_an_error_not_a_cut_down_answer(
     assert error_of(response)["details"] == {"limit": "response_bytes", "max": 400}
 
 
+def test_the_answer_limit_is_in_bytes_as_its_name_says_not_in_characters(
+    ocr_settings, ocr_engine
+):
+    """The limit was compared with the length of a string. Text outside ASCII is two to four
+    bytes a character on the wire: measured, a 3000-"byte" limit let 4531 bytes through."""
+    accented = samples.digital_pdf(["\xe9\xe8\xea\xeb " * 12] * 20)  # 960 two-byte characters
+
+    with make_ocr_client(ocr_settings, ocr_engine) as client:
+        free = post_document(client, accented, detail="page", mode="native")
+    characters, on_the_wire = len(free.text), len(free.content)
+    assert free.status_code == 200 and on_the_wire > characters + 500
+
+    between = (characters + on_the_wire) // 2  # more than its characters, fewer than its bytes
+    with make_ocr_client(limited(ocr_settings, ocr_max_response_bytes=between), ocr_engine) as c:
+        refused = post_document(c, accented, detail="page", mode="native")
+    with make_ocr_client(
+        limited(ocr_settings, ocr_max_response_bytes=on_the_wire + 16), ocr_engine
+    ) as c:
+        allowed = post_document(c, accented, detail="page", mode="native")
+
+    assert refused.status_code == 413
+    assert error_of(refused)["details"] == {"limit": "response_bytes", "max": between}
+    assert allowed.status_code == 200
+    assert len(allowed.content) <= on_the_wire + 16  # what was measured is what was sent
+    assert allowed.headers["content-type"] == "application/json"
+    assert allowed.headers["x-request-id"] == allowed.json()["request_id"]
+
+
 # -- reading a PDF -------------------------------------------------------------------------------
 
 
