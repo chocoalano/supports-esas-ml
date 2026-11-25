@@ -18,6 +18,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from app.services.speech import model_manifest
 from app.services.speech.audio import SAMPLE_RATE, AudioSamples
 
 
@@ -32,6 +33,8 @@ class WhisperRecord:
     #: Times a model was *built*, whether or not it came up: `constructed` holds the ones
     #: that did.
     attempts: int = 0
+    #: The revision every lookup asked for; None is "whatever was provisioned".
+    revisions: list[str | None] = field(default_factory=list)
 
 
 class LocalEntryNotFoundError(Exception):
@@ -45,11 +48,16 @@ MODEL_FILES = ("model.bin", "config.json", "tokenizer.json", "vocabulary.json")
 CPU_COMPUTE_TYPES = {"int8", "int8_float32", "float32"}
 
 
-def write_model_files(directory: Path) -> Path:
-    """Make `directory` look like a provisioned model: every file the engine checks for."""
+def write_model_files(directory: Path, *, revision: str | None = None) -> Path:
+    """Make `directory` look like a provisioned model: every file the engine checks for,
+    and the manifest the provisioning script would have written beside them."""
     directory.mkdir(parents=True, exist_ok=True)
     for name in MODEL_FILES:
         (directory / name).write_bytes(b"weights")
+    model_manifest.write(
+        directory,
+        model_manifest.build(directory, model="small", repository="stub/model", revision=revision),
+    )
 
     return directory
 
@@ -62,6 +70,7 @@ def install_faster_whisper(
     missing: bool = False,
     broken: bool = False,
     cuda_devices: int = 0,
+    revision: str | None = None,
 ) -> WhisperRecord:
     """`missing=True`: the model is not provisioned and may not be downloaded.
     `broken=True`: it is on disk and the library cannot load it.
@@ -70,11 +79,14 @@ def install_faster_whisper(
     `cuda_devices` says otherwise.
     """
     record = WhisperRecord(model_dir=tempfile.mkdtemp(prefix="fsa-stub-model-"))
-    write_model_files(Path(record.model_dir))
+    write_model_files(Path(record.model_dir), revision=revision)
     lock = threading.Lock()
 
-    def download_model(name: str, *, local_files_only: bool = False, cache_dir=None, **_):
+    def download_model(
+        name: str, *, local_files_only: bool = False, cache_dir=None, revision=None, **_
+    ):
         record.resolved.append((name, local_files_only, cache_dir))
+        record.revisions.append(revision)
         if missing:
             raise LocalEntryNotFoundError("outgoing traffic has been disabled")
         return record.model_dir

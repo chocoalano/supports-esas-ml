@@ -213,20 +213,28 @@ def _start_speech(settings: Settings) -> None:
             settings.runtime_role.value,
         )
 
-    if settings.stt_enabled and settings.stt_warm_up_on_startup:
-        try:
-            get_stt_engine().load()
-        except Exception:  # pragma: no cover - startup must not hard-fail
-            logger.exception("Speech-to-text warm-up failed; it will retry on first request.")
-    elif settings.stt_enabled and (problem := stt_provisioning_problem(settings)):
-        # A disk lookup, not a model load. Logged rather than fatal: TTS in the
-        # same runtime does not need the model, and every transcription will
-        # say what is missing with a fast 503 rather than a download.
+    if settings.stt_enabled:
+        _start_stt(settings)
+
+
+def _start_stt(settings: Settings) -> None:
+    # The one place the model's files are read against their manifest: once, here, so
+    # that neither the first transcription nor a readiness probe pays for it. Not a
+    # model load. Logged rather than fatal: TTS in the same runtime does not need the
+    # model, and every transcription will say what is wrong with a fast 503.
+    if problem := stt_provisioning_problem(settings, verify_contents=True):
         logger.error(
             "Speech-to-text is enabled but cannot load as configured: %s. Transcriptions "
             "will be refused with 503 until this is fixed.",
             problem,
         )
+        return
+
+    if settings.stt_warm_up_on_startup:
+        try:
+            get_stt_engine().load()
+        except Exception:  # pragma: no cover - startup must not hard-fail
+            logger.exception("Speech-to-text warm-up failed; it will retry on first request.")
 
 
 def create_app() -> FastAPI:

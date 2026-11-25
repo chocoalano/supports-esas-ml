@@ -32,11 +32,14 @@ def build_tts_engine(settings: Settings) -> TextToSpeechEngine:
     raise SpeechEngineUnavailableError(f"Unknown TTS provider '{settings.tts_provider}'.")
 
 
-def stt_provisioning_problem(settings: Settings) -> str | None:
-    """Why the configured STT model is not ready to load, checked on disk only."""
+def stt_provisioning_problem(settings: Settings, *, verify_contents: bool = False) -> str | None:
+    """Why the configured STT model is not ready to load, checked on disk only.
+
+    `verify_contents` also reads the model's files against their manifest - for boot.
+    """
     if settings.stt_provider == "faster_whisper":
         from app.services.speech.providers.faster_whisper import provisioning_problem
 
-        return provisioning_problem(settings)
+        return provisioning_problem(settings, verify_contents=verify_contents)
 
     return None

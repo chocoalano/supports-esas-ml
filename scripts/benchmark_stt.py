@@ -223,11 +223,12 @@ def run_worker(args: argparse.Namespace) -> None:
     }
 
     if args.prefetch:
-        # The engine never downloads: fetching is the provisioning script's, here too.
+        # The engine never downloads, and loads only a model with a manifest: fetching
+        # and recording it is the provisioning script's, here too.
         sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from provision_stt_model import download
+        from provision_stt_model import provision
 
-        download(settings)
+        provision(settings)
 
     started = time.perf_counter()
     engine.load()

@@ -140,6 +140,7 @@ VOICE_GENDERS = ("male", "female", "neutral")
 # `re.match("^...$")` accepts "+0%\n" - which then reaches `int()`, or a header.
 _VOICE_ALIAS_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 LANGUAGE_CODE = re.compile(r"[a-z]{2,3}")
+_COMMIT = re.compile(r"[0-9a-f]{40}")
 #: What a provider's name for a voice may be made of, whichever provider it is. The name
 #: goes into the request the provider's library builds - for Edge, an SSML attribute it
 #: does not escape - so a quote or an angle bracket in it is markup, not a name. It only
@@ -517,6 +518,12 @@ class Settings(BaseSettings):
     #: Where model weights are cached (HuggingFace cache when unset). Set it in
     #: systemd, or `PrivateTmp`/a home-less service user loses the download.
     stt_model_root: str | None = None
+    #: The revision of `stt_model` this deployment runs: a full commit hash of the
+    #: model's repository, as `scripts/provision_stt_model.py` prints it. Unset, the
+    #: script fetches the publisher's latest and the service loads whatever was
+    #: provisioned last; set, both use this snapshot and a model directory provisioned at
+    #: another revision is refused. A branch or a tag is not accepted: it can move.
+    stt_model_revision: str | None = None
     stt_device: str = "cpu"
     #: int8 is the smallest footprint on CPU.
     stt_compute_type: str = "int8"
@@ -824,7 +831,9 @@ class Settings(BaseSettings):
 
         return data
 
-    @field_validator("stt_default_language", "stt_model_root", mode="before")
+    @field_validator(
+        "stt_default_language", "stt_model_root", "stt_model_revision", mode="before"
+    )
     @classmethod
     def _blank_is_unset(cls, value: object) -> object:
         """`FSA_STT_DEFAULT_LANGUAGE=` as shipped means "not set", not the empty language."""
@@ -1042,6 +1051,13 @@ def speech_config_problems(settings: Settings) -> list[str]:
     model = settings.stt_model.strip()
     if not model:
         problems.append("FSA_STT_MODEL must name a model or the absolute path of one")
+
+    revision = settings.stt_model_revision
+    if revision is not None and not _COMMIT.fullmatch(revision):
+        problems.append(
+            "FSA_STT_MODEL_REVISION must be a full 40-character commit hash, as "
+            "scripts/provision_stt_model.py prints it (a branch or a tag can move)"
+        )
 
     if not settings.stt_allowed_audio_types:
         # An empty list does not mean "anything" - `*` does. It means every upload that

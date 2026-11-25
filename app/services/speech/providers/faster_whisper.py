@@ -10,10 +10,12 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from app.core.config import Settings
 from app.core.errors import LanguageNotSupportedError, SpeechEngineUnavailableError
+from app.services.speech import model_manifest
 from app.services.speech.audio import AudioSamples
 from app.services.speech.stt import TranscribeOptions, Transcript, TranscriptSegment
 
@@ -30,6 +32,29 @@ WHISPER_SAMPLE_RATE = 16_000
 REQUIRED_FILES = ("model.bin", "tokenizer.json")
 #: The vocabulary comes as either, depending on what converted the model.
 VOCABULARY_FILES = ("vocabulary.json", "vocabulary.txt")
+
+#: What a caller is told for each reason. The reason is the contract (`details.reason`);
+#: the path, the library and the file that was wrong are in the log.
+MESSAGES = {
+    "model_not_provisioned": "The speech-to-text model is not provisioned on this server.",
+    "model_not_verified": "The speech-to-text model on this server could not be verified.",
+}
+
+
+@dataclass(frozen=True)
+class Problem:
+    """Why the model cannot be served: a reason code for callers, the detail for the log."""
+
+    reason: str
+    detail: str
+
+
+#: Model directories whose contents were hashed against their manifest in this process,
+#: as (directory, manifest fingerprint). Hashing half a gigabyte takes seconds, so it is
+#: done once - by the boot check - and a load that finds its directory here compares sizes
+#: only. A directory that failed is not remembered: it is read again when it is next tried.
+_VERIFIED: set[tuple[str, str]] = set()
+_VERIFIED_LOCK = threading.Lock()
 
 
 class FasterWhisperEngine:
@@ -101,37 +126,21 @@ class FasterWhisperEngine:
             ) from exc
 
         settings = self._settings
-        try:
-            model_path = _model_path(settings, download_model)
-        except Exception as exc:
-            # A filesystem lookup that fails in milliseconds - never a download,
-            # and never a network timeout. The operator needs the detail; the
-            # caller does not.
+        found = _located_model(settings, download_model, verify_contents=True)
+        if isinstance(found, Problem):
+            # Before the library sees the directory: handed one without a tokenizer it
+            # does not fail, it downloads one. The operator needs the detail; the caller
+            # does not.
             logger.error(
-                "Speech-to-text model '%s' is not available in %s: %r. Provision it "
-                "with scripts/provision_stt_model.py before starting the Speech runtime.",
+                "Speech-to-text model '%s' cannot be used: %s. Provision it with "
+                "scripts/provision_stt_model.py before starting the Speech runtime.",
                 settings.stt_model,
-                settings.stt_model_root or "the HuggingFace cache",
-                exc,
+                found.detail,
             )
             raise SpeechEngineUnavailableError(
-                "The speech-to-text model is not provisioned on this server.",
-                details={"reason": "model_not_provisioned"},
-            ) from exc
-
-        if problem := _files_problem(Path(model_path)):
-            # Before the library sees the directory: handed one without a tokenizer
-            # it does not fail, it downloads one.
-            logger.error(
-                "Speech-to-text model '%s' is incomplete: %s. Provision it again with "
-                "scripts/provision_stt_model.py.",
-                settings.stt_model,
-                problem,
+                MESSAGES[found.reason], details={"reason": found.reason}
             )
-            raise SpeechEngineUnavailableError(
-                "The speech-to-text model is not provisioned on this server.",
-                details={"reason": "model_not_provisioned"},
-            )
+        model_path = str(found)
 
         logger.info(
             "Loading faster-whisper model '%s' (device=%s, compute_type=%s)...",
@@ -243,36 +252,101 @@ def _model_path(settings: Settings, download_model) -> str:  # noqa: ANN001
         settings.stt_model,
         local_files_only=True,
         cache_dir=settings.stt_model_root,
+        # The snapshot that was pinned, when one is: without it the lookup follows the
+        # cache's `main`, which is whatever was provisioned last.
+        revision=settings.stt_model_revision,
     )
 
 
-def provisioning_problem(settings: Settings) -> str | None:
+def _located_model(
+    settings: Settings,
+    download_model,  # noqa: ANN001 - the library's function, imported lazily by the caller
+    *,
+    verify_contents: bool,
+) -> Path | Problem:
+    """The model directory, if it is one this service may load - else why not.
+
+    On disk; holding the files a load needs; and matching the manifest written when it
+    was provisioned. Names and sizes are compared every time. Contents are read only
+    with `verify_contents`, and then only for a directory this process has not already
+    verified: the boot check pays for it, the first transcription does not.
+    """
+    try:
+        directory = Path(_model_path(settings, download_model))
+    except Exception as exc:
+        # A filesystem lookup that fails in milliseconds - never a download, and never
+        # a network timeout.
+        return Problem(
+            "model_not_provisioned",
+            f"model '{settings.stt_model}' is not in "
+            f"{settings.stt_model_root or 'the HuggingFace cache'} ({type(exc).__name__})",
+        )
+
+    if problem := _files_problem(directory):
+        return Problem("model_not_provisioned", problem)
+
+    manifest = model_manifest.read(directory)
+    if isinstance(manifest, str):
+        return Problem(
+            "model_not_verified",
+            f"model directory {directory} has no usable {model_manifest.MANIFEST_FILE} "
+            f"({manifest}): run scripts/provision_stt_model.py, with --write-manifest for a "
+            "model that is already on disk and trusted",
+        )
+
+    pinned = settings.stt_model_revision
+    if pinned and manifest.revision != pinned:
+        return Problem(
+            "model_not_verified",
+            f"model directory {directory} was provisioned at revision "
+            f"{manifest.revision or 'unknown'}, but FSA_STT_MODEL_REVISION={pinned}",
+        )
+
+    if problem := model_manifest.size_problem(directory, manifest):
+        return Problem("model_not_verified", f"model directory {directory}: {problem}")
+
+    if verify_contents:
+        key = (str(directory), manifest.fingerprint)
+        with _VERIFIED_LOCK:
+            verified = key in _VERIFIED
+        if not verified:
+            if problem := model_manifest.content_problem(directory, manifest):
+                return Problem("model_not_verified", f"model directory {directory}: {problem}")
+            with _VERIFIED_LOCK:
+                _VERIFIED.add(key)
+
+    return directory
+
+
+def provisioning_status(settings: Settings, *, verify_contents: bool = False) -> Problem | None:
     """Why the configured model could not be loaded right now, as configured, or None.
 
-    For boot: whether the device and compute type exist here, and whether the
-    model is on disk - never a download and never a model load. It costs
-    milliseconds and no memory beyond importing the library, and it turns
-    `FSA_STT_DEVICE=cuda` on a host without a GPU into a line in the boot log
-    instead of a 503 on the first transcription.
+    Whether the library is there, whether the device and compute type exist here, and
+    whether the model on disk is the one that was provisioned - never a download and
+    never a model load. Without `verify_contents` it costs a few `stat` calls: that is
+    what a readiness probe asks. With it, every file is read once per process: that is
+    what boot asks, and it turns a damaged model into a line in the boot log instead of
+    a transcript nobody can explain.
     """
     try:
         import ctranslate2
         from faster_whisper.utils import download_model
     except ImportError as exc:
-        return f"faster-whisper is not installed ({exc})"
+        return Problem("engine_not_installed", f"faster-whisper is not installed ({exc})")
 
     if problem := _compute_problem(settings, ctranslate2):
-        return problem
+        return Problem("device_unavailable", problem)
 
-    try:
-        path = _model_path(settings, download_model)
-    except Exception as exc:
-        return (
-            f"model '{settings.stt_model}' is not in "
-            f"{settings.stt_model_root or 'the HuggingFace cache'} ({type(exc).__name__})"
-        )
+    found = _located_model(settings, download_model, verify_contents=verify_contents)
 
-    return _files_problem(Path(path))
+    return found if isinstance(found, Problem) else None
+
+
+def provisioning_problem(settings: Settings, *, verify_contents: bool = False) -> str | None:
+    """`provisioning_status`, as the sentence for the boot log."""
+    status = provisioning_status(settings, verify_contents=verify_contents)
+
+    return None if status is None else status.detail
 
 
 def _files_problem(directory: Path) -> str | None:
