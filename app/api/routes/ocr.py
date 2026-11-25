@@ -8,9 +8,7 @@ says no more than whether OCR could read a document right now.
 from __future__ import annotations
 
 import logging
-import re
 import time
-import uuid
 from typing import Annotated
 
 from anyio import Lock, to_thread
@@ -18,6 +16,7 @@ from fastapi import APIRouter, Form, Request, Response
 from fastapi.responses import JSONResponse
 
 from app.api.deps import GuardDep, OcrEngineDep, OcrServiceDep, SettingsDep
+from app.api.request_id import REQUEST_ID_HEADER, request_id_of
 from app.core.disconnect import until_disconnect
 from app.core.errors import AppError, PayloadTooLargeError
 from app.schemas.ocr import (
@@ -42,8 +41,6 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/ocr", tags=["ocr"])
 
-REQUEST_ID_HEADER = "X-Request-ID"
-_REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{8,64}")
 
 _GUARDED = {
     401: {"model": ErrorResponse, "description": "Missing or unrecognised API key"},
@@ -196,10 +193,11 @@ def _readiness(code: int, engine: str, version: str | None, reason: str | None) 
 
 
 def _request_id(request: Request) -> str:
-    """The caller's own correlation id when it is a sane one, else a fresh one."""
-    supplied = request.headers.get(REQUEST_ID_HEADER, "")
+    """The caller's own correlation id when it is a sane one, else a fresh one.
 
-    return supplied if _REQUEST_ID.fullmatch(supplied) else uuid.uuid4().hex
+    Decided once per request, at the door (`app/api/request_id.py`), so that the header on the
+    answer - a refusal included - the body and the log line all carry the same one."""
+    return request_id_of(request)
 
 
 def _box(box: Box | None) -> BoxOut | None:

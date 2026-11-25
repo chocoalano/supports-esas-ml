@@ -19,6 +19,7 @@ from app.api.deps import (
     get_semantic_scorer,
     get_stt_engine,
 )
+from app.api.request_id import OcrRequestId
 from app.api.routes import health, liveness, ocr, ocr_fields, speech, verify
 from app.core.config import RuntimeRole, Settings, get_settings, ocr_profile_overrides
 from app.core.errors import register_exception_handlers
@@ -266,6 +267,10 @@ def create_app() -> FastAPI:
         # An oversized upload or a full queue is answered from the request's head, before the
         # framework has taken the body in. Only an OCR runtime has it.
         app.add_middleware(OcrAdmission, prefix=settings.api_prefix)
+        # Added after it, so it wraps it: the early 413 and 503 carry the request id as well,
+        # like every other answer under /ocr/ - a refusal is the answer a caller most needs to
+        # match with a log line.
+        app.add_middleware(OcrRequestId, prefix=settings.api_prefix)
 
     app.add_middleware(
         CORSMiddleware,

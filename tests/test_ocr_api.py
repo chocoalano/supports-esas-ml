@@ -160,6 +160,80 @@ def test_the_callers_request_id_is_kept_when_sane_and_replaced_when_not(ocr_clie
     assert re.fullmatch(r"[0-9a-f]{32}", junk.json()["request_id"])
 
 
+# An answer that is an error is the one a caller most needs to match with a log line - and it
+# was the one without the id: the header was set on a response object that an exception throws
+# away. Measured: a 422 sent with `X-Request-ID: corr-12345678` came back with no such header,
+# while the log said `request_id=corr-12345678`.
+
+BAD_DOCUMENT = {"file": ("a.png", b"not a document at all", "image/png")}
+
+
+def test_a_refusal_carries_the_request_id_the_log_line_has(ocr_client, caplog):
+    with caplog.at_level("INFO", logger="app.api.routes.ocr"):
+        refused = ocr_client.post(
+            EXTRACT, files=BAD_DOCUMENT, headers={"X-Request-ID": "corr-12345678"}
+        )
+
+    assert refused.status_code == 422
+    assert refused.headers["x-request-id"] == "corr-12345678"
+    assert "request_id=corr-12345678" in caplog.text
+
+
+def test_a_refusal_with_no_id_from_the_caller_carries_the_one_this_service_made(
+    ocr_client, caplog
+):
+    with caplog.at_level("INFO", logger="app.api.routes.ocr"):
+        refused = ocr_client.post(EXTRACT, files=BAD_DOCUMENT)
+
+    made = refused.headers["x-request-id"]
+    assert re.fullmatch(r"[0-9a-f]{32}", made)
+    assert f"request_id={made}" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("headers", "data", "status"),
+    [
+        ({"X-API-Key": "not-the-key"}, {}, 401),  # refused by the guard, before the route
+        ({}, {"detail": "everything"}, 422),  # refused by the form's own validation
+        ({}, {"languages": "xyz"}, 422),  # refused by the route, before the document
+    ],
+    ids=["unknown-key", "invalid-form", "unknown-language"],
+)
+def test_every_kind_of_refusal_carries_a_request_id(ocr_client, headers, data, status):
+    refused = ocr_client.post(
+        EXTRACT,
+        files={"file": ("a.png", FAKTUR, "image/png")},
+        data=data,
+        headers={"X-Request-ID": "corr-87654321", **headers},
+    )
+
+    assert refused.status_code == status
+    assert refused.headers["x-request-id"] == "corr-87654321"
+
+
+def test_a_request_id_that_is_not_sane_is_never_echoed_back(ocr_client):
+    refused = ocr_client.post(EXTRACT, files=BAD_DOCUMENT, headers={"X-Request-ID": "a b c"})
+
+    assert re.fullmatch(r"[0-9a-f]{32}", refused.headers["x-request-id"])
+
+
+def test_field_extraction_refusals_carry_the_request_id_by_the_same_means(ocr_client):
+    """Not a line in that route: every answer under /ocr/ gets its id in one place."""
+    refused = ocr_client.post(
+        "/api/v1/ocr/extract-fields",
+        files=BAD_DOCUMENT,
+        data={"schema": "this is not json"},
+        headers={"X-Request-ID": "corr-fields-01"},
+    )
+
+    assert refused.status_code == 422
+    assert refused.headers["x-request-id"] == "corr-fields-01"
+
+
+def test_a_route_that_is_not_ocr_is_given_no_request_id(ocr_client):
+    assert "x-request-id" not in ocr_client.get("/api/v1/health").headers
+
+
 # -- languages -----------------------------------------------------------------------------------
 
 
