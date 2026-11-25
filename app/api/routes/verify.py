@@ -14,6 +14,7 @@ from app.schemas.verification import (
     ImageVerificationResponse,
     VerificationResponse,
 )
+from app.services.challenge import Challenge, ChallengeService, ChallengeTokenError
 from app.services.media import ensure_content_type, read_upload, temp_file
 from app.services.verification import ReferenceUpload, ThresholdOverrides
 
@@ -79,7 +80,7 @@ async def verify_face(
         ThresholdOverrides(match_threshold=match_threshold, min_match_ratio=min_match_ratio)
     )
 
-    challenge = challenges.verify_token(challenge_token) if challenge_token else None
+    challenge = await _challenge_sent_with(request, challenge_token, challenges)
 
     references: list[ReferenceUpload] = []
     for index, upload in enumerate(images):
@@ -198,6 +199,30 @@ async def verify_face_image(
         result.processing_ms,
     )
     return result
+
+
+async def _challenge_sent_with(
+    request: Request, token: str | None, challenges: ChallengeService
+) -> Challenge | None:
+    """The challenge this clip answers, or None when the request carries no token field.
+
+    A field that is there and empty is not "no challenge". It used to be taken for
+    one: the clip was scored on similarity alone and could come back `passed: true`,
+    so a client that meant to send a token and sent an unfilled variable was told
+    yes with nothing behind it but a `liveness` block quietly missing. The framework
+    hands an empty form field over as if it had never been sent, so the form itself
+    is asked whether the field was there (it is already parsed; this reads nothing).
+    """
+    if token is not None:
+        return challenges.verify_token(token)
+
+    if "challenge_token" in await request.form():
+        raise ChallengeTokenError(
+            "The challenge token is empty. Send the token from /liveness/challenge, or "
+            "leave the field out for a check without liveness."
+        )
+
+    return None
 
 
 def _ensure_image_count(images: list[UploadFile], settings: SettingsDep) -> None:

@@ -1,8 +1,10 @@
-"""What an upload's own name may do to the temp file it is written to.
+"""What an upload's own name may do to the temp file it is written to: nothing.
 
-The video is handed to OpenCV by path, and the extension is kept because the
-decoder weighs it. The name comes off the wire, though, so only a plain extension
-survives: anything else must not decide whether the request is a 4xx or a 500.
+The video is handed to OpenCV by path. A plain extension used to be kept, because the
+decoder weighs it - which is exactly why it no longer is: `x.m3u8` made the decoder read
+the upload as a playlist of other files (see tests/test_video_containers.py). The name
+comes off the wire, so no part of it reaches the file system, and it cannot decide
+whether the request is a 4xx or a 500 either.
 """
 
 from __future__ import annotations
@@ -30,14 +32,14 @@ async def suffix_used_for(filename: str | None) -> tuple[str, bool, bool]:
 @pytest.mark.parametrize(
     ("filename", "suffix"),
     [
-        ("clip.webm", ".webm"),
-        ("CLIP.MP4", ".MP4"),
-        ("archive.tar.gz", ".gz"),
+        ("clip.webm", ".bin"),
+        ("CLIP.MP4", ".bin"),
+        ("archive.tar.gz", ".bin"),
         (None, ".bin"),
         ("no-extension", ".bin"),
     ],
 )
-def test_a_plain_extension_is_kept_and_anything_else_is_not_needed(filename, suffix):
+def test_not_even_a_plain_extension_is_kept(filename, suffix):
     assert asyncio.run(suffix_used_for(filename)) == (suffix, True, True)
 
 

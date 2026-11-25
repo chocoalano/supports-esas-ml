@@ -15,6 +15,7 @@ from pydantic import (
     ConfigDict,
     Field,
     ValidationError,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -234,6 +235,17 @@ def _default_voice_aliases() -> list[VoiceAlias]:
     ]
 
 
+class AccessConfigError(RuntimeError):
+    """`FSA_API_KEYS` cannot mean what was written. Raised at boot.
+
+    Deliberately not a `ValueError`. pydantic wraps a `ValueError` from a validator in
+    a `ValidationError` whose message repeats the input it was given - here the keys
+    themselves - and that message goes to the boot log. Any other exception type
+    propagates untouched, carrying only the text it was raised with, which names
+    labels and never keys.
+    """
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -365,6 +377,21 @@ class Settings(BaseSettings):
     max_video_seconds: float = 60.0
     #: Downscale frames whose longest side exceeds this before detection.
     frame_max_side: int = 1280
+    #: Refuse a clip whose frames hold more pixels than this, from the size its
+    #: container declares and before a frame is decoded. `frame_max_side` shrinks a
+    #: frame only *after* decoding it and `max_video_bytes` counts the file: an 813 KB
+    #: mp4 of five 8000 x 8000 frames took the sampler from 92 MB to 1047 MB. 10
+    #: megapixels admits 4K (4096 x 2160) and refuses 8K; 0 turns the check off.
+    frame_max_pixels: int = 10_000_000
+    #: How long reading one clip's frames may take before the request is refused
+    #: with a 504 `processing_timeout`. `max_decoded_frames` bounds the number of
+    #: frames, not what each costs: the clip above decoded at 0.16 s a frame, so 1800
+    #: of them would have held an inference slot for almost five minutes. Measured on
+    #: the same machine, 1800 frames of 1280 x 720 take about 2 s. A liveness check
+    #: then needs ~15 s of inference (60 frames at ~154 ms on top of ~5.6 s, see
+    #: `liveness_max_sampled_frames`) and a caller gives up at 45 s, so a clip still
+    #: being read after 20 s has spent the time its own answer needed. 0 = no limit.
+    video_decode_budget_seconds: float = Field(default=20.0, ge=0, allow_inf_nan=False)
     #: Longest side of the scored frame returned to the caller, when asked for.
     #: Small on purpose: it travels inline, base64-encoded, in a JSON response.
     best_frame_max_side: int = 640
@@ -455,6 +482,22 @@ class Settings(BaseSettings):
     liveness_blink_ratio: float = 0.7
     #: Mouth aspect ratio must rise this much above baseline to count as open.
     liveness_mouth_delta: float = 0.12
+    #: In `/face/verify`, measure the challenge only on frames whose face matched the
+    #: reference photos - the same per-frame test `match_ratio` counts.
+    #:
+    #: A frame's face used to be measured whether or not it matched anybody, while the
+    #: verdict asks only that `min_match_ratio` of the frames match. So a photograph of
+    #: the victim held still for two thirds of a clip carried the match and the
+    #: attacker's own face, shown for the rest, carried the challenge: `passed: true`
+    #: with no warning. With this on, frames of a face that is not the person being
+    #: verified say nothing about whether that person moved.
+    #:
+    #: The trade-off, and why it is a setting: nothing here was measured on real video.
+    #: A head turned far enough can score below `frame_match_threshold` on some cameras,
+    #: and then the very frames that show the action are the ones left out and a genuine
+    #: person fails the challenge (the response says how many frames were left out).
+    #: Turn it off only for such a deployment, knowing what that reopens.
+    liveness_require_matching_frames: bool = True
 
     # --- Speech: speech-to-text ------------------------------------------------
     #
@@ -834,16 +877,50 @@ class Settings(BaseSettings):
         not should be visible as a misconfiguration, not as a 401 nobody can
         explain.
         """
-        mapping: dict[str, str] = {}
+        return {label: key for label, key in self._labelled_api_keys() if key}
+
+    def _labelled_api_keys(self) -> list[tuple[str, str]]:
+        """Every configured entry as (label, key), the key empty when it has none."""
+        labelled: list[tuple[str, str]] = []
 
         for index, entry in enumerate(self.api_keys):
             label, separator, key = entry.partition(":")
             if separator:
-                mapping[label.strip() or f"key-{index}"] = key.strip()
+                labelled.append((label.strip() or f"key-{index}", key.strip()))
             else:
-                mapping[f"default-{index}" if index else "default"] = label.strip()
+                labelled.append((f"default-{index}" if index else "default", label.strip()))
 
-        return {label: key for label, key in mapping.items() if key}
+        return labelled
+
+    @model_validator(mode="after")
+    def _one_key_per_label(self) -> Settings:
+        """Refuse to boot with two entries under one label.
+
+        The later one used to replace the earlier one without a word. An operator
+        rotating a key as `laravel:old,laravel:new` - both meant to work until the
+        callers had moved - cut off every caller still on the old key, and the 401s
+        that followed had nothing in the boot log to explain them. An empty second
+        entry (`laravel:key,laravel:`) erased the key altogether.
+        """
+        seen: set[str] = set()
+        repeated: list[str] = []
+        for label, _ in self._labelled_api_keys():
+            if label in seen and label not in repeated:
+                repeated.append(label)
+            seen.add(label)
+
+        if repeated:
+            # The labels, never the keys: this reaches the boot log.
+            raise AccessConfigError(
+                "FSA_API_KEYS gives more than one key to the label"
+                f"{'s' if len(repeated) > 1 else ''} "
+                + ", ".join(repr(label) for label in repeated)
+                + ". Only one of them could work. Give each key its own label "
+                "(for a rotation: `laravel:old-key,laravel-next:new-key`); a key written "
+                "without a label is called `default`, then `default-<position>`."
+            )
+
+        return self
 
     @property
     def malformed_api_keys(self) -> list[str]:
@@ -875,7 +952,7 @@ class Settings(BaseSettings):
         mode="before",
     )
     @classmethod
-    def _split_csv(cls, value: object) -> object:
+    def _split_csv(cls, value: object, info: ValidationInfo) -> object:
         """Allow `FSA_CORS_ORIGINS=a,b` in addition to JSON lists.
 
         These fields are annotated `NoDecode` because this validator alone
@@ -896,6 +973,9 @@ class Settings(BaseSettings):
         text = value.strip()
 
         if text.startswith("["):
+            if info.field_name == "api_keys":
+                return _api_keys_from_json(text)
+
             return json.loads(text)
 
         return [item.strip() for item in text.split(",") if item.strip()]
@@ -1172,6 +1252,30 @@ def ocr_config_problems(settings: Settings) -> list[str]:
         )
 
     return problems
+
+
+def _api_keys_from_json(text: str) -> list[str]:
+    """`FSA_API_KEYS` written as a JSON list, or an error that does not repeat it.
+
+    Left to `json.loads` and pydantic, a list that was not valid JSON -
+    `[laravel:the-key]`, a bracket never closed - or not a list of strings was
+    reported with the input in the message: `input_value='[laravel:the-key]'`, in the
+    boot log. For this one setting the input is the secret, so the error says what
+    is wrong with its shape and nothing of what it holds.
+    """
+    try:
+        entries = json.loads(text)
+    except ValueError:
+        entries = None
+
+    if not isinstance(entries, list) or not all(isinstance(entry, str) for entry in entries):
+        raise AccessConfigError(
+            "FSA_API_KEYS starts with '[' but is not a JSON list of strings. Write it as "
+            'label:key,label:key or as ["label:key", "label:key"]. (Its value is not '
+            "shown here on purpose.)"
+        )
+
+    return entries
 
 
 @lru_cache

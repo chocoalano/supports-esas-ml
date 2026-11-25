@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import re
 import struct
 import tempfile
 from collections.abc import AsyncIterator
@@ -19,9 +18,9 @@ CHUNK_SIZE = 1024 * 1024
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
-#: What `temp_file` keeps of an upload's own name: a dot and a short run of
-#: letters and digits. `fullmatch`, because `$` also matches before a newline.
-_PLAIN_EXTENSION = re.compile(r"\.[A-Za-z0-9]{1,10}")
+#: What every upload's temp file is called after the random part. Nothing of the
+#: upload's own name: see `temp_file`.
+TEMP_SUFFIX = ".bin"
 
 IMAGE_MAGIC: tuple[tuple[bytes, str], ...] = (
     (b"\xff\xd8\xff", "image/jpeg"),
@@ -58,15 +57,16 @@ async def read_upload(upload: UploadFile, *, max_bytes: int, label: str) -> byte
 @asynccontextmanager
 async def temp_file(upload: UploadFile, *, max_bytes: int, label: str) -> AsyncIterator[Path]:
     """Stream an upload to a temp file that is removed on exit."""
-    suffix = Path(upload.filename or "").suffix
-    if not _PLAIN_EXTENSION.fullmatch(suffix):
-        # The name is the caller's. A suffix that is not a plain extension - 300
-        # characters, a NUL byte, a space - has no business in a path, and the
-        # first two used to raise out of `tempfile` as an unhandled 500.
-        suffix = ".bin"
+    # The name is the caller's, and none of it is used. A suffix of 300 characters or
+    # one holding a NUL byte used to raise out of `tempfile` as an unhandled 500, so
+    # only a plain extension was kept - and that was still too much: the decoder
+    # weighs a file's extension when deciding what it is, and `x.m3u8` made it read
+    # the upload as a playlist and decode whatever file on this server it named.
+    # What a clip is gets decided from its content (`video.container_of`).
+    #
     # Not a `with` block: the file must outlive the write loop and be handed to
     # OpenCV by path, so cleanup is done in the `finally` below instead.
-    handle = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)  # noqa: SIM115
+    handle = tempfile.NamedTemporaryFile(suffix=TEMP_SUFFIX, delete=False)  # noqa: SIM115
     path = Path(handle.name)
     total = 0
     try:
@@ -243,7 +243,14 @@ def decode_image(payload: bytes, *, max_side: int, max_pixels: int, label: str) 
             )
 
     buffer = np.frombuffer(payload, dtype=np.uint8)
-    image = cv2.imdecode(buffer, cv2.IMREAD_COLOR)
+    try:
+        image = cv2.imdecode(buffer, cv2.IMREAD_COLOR)
+    except cv2.error:
+        # Most pictures it cannot read come back as None. One whose side is over 2^20
+        # pixels does not: OpenCV raises on it, and 2,000,000 x 4 - a megabyte as a
+        # 1-bit BMP, 8 megapixels and so under `max_pixels` - was an unhandled error
+        # and a 500 where every other unreadable picture is a 422.
+        image = None
     if image is None:
         raise InvalidUploadError(f"{label} could not be decoded as an image.")
     return downscale(image, max_side=max_side)

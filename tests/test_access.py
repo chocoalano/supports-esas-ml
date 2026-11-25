@@ -333,3 +333,16 @@ def test_a_workspace_header_cannot_mint_unbounded_buckets(
     assert first.status_code == 200
     # Truncated to the same bucket: the first 64 characters are identical.
     assert second.status_code == 429
+
+
+def test_a_429_reaches_the_caller_with_a_retry_after_header(settings, engine, sampler, challenges):
+    configured = settings.model_copy(update={"rate_limit_per_minute": 1})
+
+    with make_client(configured, engine, sampler, challenges) as client:
+        client.post(CHALLENGE, json={}, headers={"X-API-Key": API_KEY})
+        refused = client.post(CHALLENGE, json={}, headers={"X-API-Key": API_KEY})
+
+    assert refused.status_code == 429
+    seconds = int(refused.headers["retry-after"])
+    assert 1 <= seconds <= 61
+    assert refused.json()["error"]["details"]["retry_after_seconds"] == seconds
