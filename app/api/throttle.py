@@ -62,6 +62,10 @@ class FixedWindowLimiter:
                 raise RateLimitedError(
                     f"Too many requests. Try again in {retry_after}s.",
                     details={"retry_after_seconds": retry_after, "limit": self._limit},
+                    # In the header as well as the body, as `503 busy` has it: a
+                    # client or a proxy that honours `Retry-After` and found none
+                    # retried at once, and was refused again for the whole window.
+                    headers={"Retry-After": str(retry_after)},
                 )
 
             self._hits[caller] = (started, count + 1)
