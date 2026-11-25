@@ -191,3 +191,68 @@ def test_the_smoke_test_stops_before_it_loads_anything_when_a_photograph_is_miss
     assert done.returncode != 0
     assert "Tom_Hanks_54745" in done.stderr and "Traceback" not in done.stderr
     assert not output.exists()
+
+
+# --- provisioning: a model file the service user can read ---------------------------------------
+
+
+class _Download:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    def __enter__(self) -> _Download:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return self._data
+
+
+def test_the_semantic_model_is_installed_readable_by_the_service_user(monkeypatch, tmp_path):
+    """`mkstemp` makes a file only its owner can read, and a rename keeps that. Provisioned by
+    one user and read by another - root and the service account - the model was on disk, the
+    script had just said it loads, and the service could not open it."""
+    import hashlib
+
+    import provision_semantic_model as provision
+
+    data = b"model bytes"
+    monkeypatch.setattr(provision.urllib.request, "urlopen", lambda *a, **k: _Download(data))
+
+    provision.fetch("model.onnx", "onnx/model.onnx", hashlib.sha256(data).hexdigest(), tmp_path)
+
+    assert (tmp_path / "model.onnx").read_bytes() == data
+    assert (tmp_path / "model.onnx").stat().st_mode & 0o777 == 0o644
+    assert [path.name for path in tmp_path.iterdir()] == ["model.onnx"]
+
+
+def test_a_semantic_download_that_does_not_match_its_pin_leaves_nothing_behind(
+    monkeypatch, tmp_path
+):
+    import provision_semantic_model as provision
+
+    monkeypatch.setattr(provision.urllib.request, "urlopen", lambda *a, **k: _Download(b"other"))
+
+    with pytest.raises(SystemExit):
+        provision.fetch("model.onnx", "onnx/model.onnx", "0" * 64, tmp_path)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_face_models_are_installed_readable_by_the_service_user(monkeypatch, tmp_path):
+    import hashlib
+    from dataclasses import replace
+
+    import provision_face_models as provision
+
+    from app.services import face_models
+
+    data = b"onnx bytes"
+    model = replace(face_models.YUNET, sha256=hashlib.sha256(data).hexdigest(), size=len(data))
+    monkeypatch.setattr(provision.urllib.request, "urlopen", lambda *a, **k: _Download(data))
+
+    provision.fetch(model, tmp_path)
+
+    assert (tmp_path / model.filename).stat().st_mode & 0o777 == 0o644
