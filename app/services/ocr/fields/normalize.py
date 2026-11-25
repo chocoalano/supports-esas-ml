@@ -9,6 +9,7 @@ string, and keeps every character it had.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -21,7 +22,10 @@ from app.services.ocr.fields.patterns import PatternTooCostly
 from app.services.ocr.fields.schema import DATE_FORMATS, FieldSpec
 
 _DECIMALS = DecimalContext(prec=80)
+#: Digits a number may have, before and after the point together - read from the page or derived.
 MAX_NUMBER_DIGITS = 40
+#: Wide enough to strip the zeros of any number this module is handed without rounding it.
+_WIDE = DecimalContext(prec=2000)
 
 MONTHS = {
     "januari": 1, "jan": 1, "january": 1,
@@ -531,8 +535,33 @@ def _only_a_unit_follows(after: str, *, money: bool) -> None:
         raise ValueRejected("magnitude_word")
 
 
+def within_digits(number: Decimal) -> Decimal:
+    """`number`, if it has no more digits than a number may have; else `number_too_large`.
+
+    What is read from the page is bounded by its text. What is computed from it is bounded here,
+    so that a derivation of derivations cannot grow a figure without end."""
+    if not number.is_finite():
+        raise ValueRejected("number_too_large")
+    if number.adjusted() >= MAX_NUMBER_DIGITS:
+        raise ValueRejected("number_too_large")
+
+    plain = number.normalize(_WIDE)
+    whole = max(plain.adjusted() + 1, 1)
+    fraction = max(-plain.as_tuple().exponent, 0)
+    if whole + fraction > MAX_NUMBER_DIGITS:
+        raise ValueRejected("number_too_large")
+
+    return number
+
+
 def coerce_number(spec: FieldSpec, number: Decimal) -> Any:
-    """The decimal as the field's own type, and inside its bounds. Never rounds."""
+    """The decimal as the field's own type, and inside its bounds - exactly, or not at all.
+
+    An `integer` is the whole number and a `decimal` keeps every digit it has. A `number` is a
+    float, which holds 15 to 17 significant digits: a figure it cannot hold exactly
+    (`12345678901234567.89`) is refused with `number_not_exact`, not returned as the nearest
+    float. A caller that needs every digit of such a figure asks for a `decimal`.
+    """
     if spec.minimum is not None and number < spec.minimum:
         raise ValueRejected("below_minimum")
     if spec.maximum is not None and number > spec.maximum:
@@ -545,7 +574,13 @@ def coerce_number(spec: FieldSpec, number: Decimal) -> Any:
         return int(number)
 
     if spec.type == "number":
-        return float(number)
+        as_float = float(number)
+        if math.isinf(as_float) or math.isnan(as_float):
+            raise ValueRejected("number_too_large")
+        if Decimal(repr(as_float)) != number:
+            raise ValueRejected("number_not_exact")
+
+        return as_float
 
     if number.as_tuple().exponent > -2:
         number = number.quantize(Decimal("0.01"), context=_DECIMALS)

@@ -133,6 +133,9 @@ DERIVE_OPERATIONS = {
     "product": ("numeric", NUMERIC),
 }
 DERIVE_KEYWORDS = {"operation", "from", "to", "operands", "as_of"}
+#: How many derivations may stand on one another: `total` from `subtotal` from `qty x price` is
+#: three. Every derived value is bounded on its own; this bounds how far a mistake can travel.
+MAX_DERIVE_DEPTH = 8
 OPTION_KEYS = {"evidence", "semantic", "date_order", "number_style", "reference_date"}
 
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
@@ -748,3 +751,14 @@ def _no_cycle(graph: dict[str, tuple[str, ...]], path: str) -> None:
 
     for node in graph:
         visit(node)
+
+    depths: dict[str, int] = {}
+
+    def depth(node: str) -> int:
+        if node not in depths:
+            depths[node] = 1 + max((depth(n) for n in graph[node] if n in graph), default=0)
+        return depths[node]
+
+    for node in graph:
+        if depth(node) > MAX_DERIVE_DEPTH:
+            raise _refuse("derive_chain_too_deep", _join(path, node))

@@ -39,6 +39,7 @@ from app.services.ocr.fields.results import DERIVED, EXTRACTED, FieldResult, ove
 from app.services.ocr.fields.schema import (
     DERIVE_OPERATIONS,
     DESCRIPTOR_KEYWORDS,
+    MAX_DERIVE_DEPTH,
     TYPE_NAMES,
     FieldSpec,
     SchemaSpec,
@@ -157,6 +158,7 @@ async def capabilities(settings: SettingsDep, service: FieldServiceDep) -> Field
             "depth": settings.ocr_schema_max_depth,
             "array_items": settings.ocr_schema_max_array_items,
             "derive_dependencies": settings.ocr_schema_max_derive_dependencies,
+            "derive_depth": MAX_DERIVE_DEPTH,
             "document_characters": settings.ocr_extract_max_chars,
             "output_bytes": settings.ocr_extract_max_output_bytes,
             "deadline_seconds": settings.ocr_extract_deadline_seconds,
