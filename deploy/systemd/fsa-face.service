@@ -16,11 +16,12 @@ User=faceapi
 Group=faceapi
 WorkingDirectory=/opt/face-api/app
 EnvironmentFile=/opt/face-api/app/.env
-# Set here, after the env file, so no value in it can change what this unit is.
-Environment=FSA_RUNTIME_ROLE=face
-Environment=FSA_STT_ENABLED=false
-Environment=FSA_TTS_ENABLED=false
-ExecStart=/opt/face-api/venv/bin/uvicorn app.main:app \
+# What this unit *is* goes on the command line, through env(1), and not in an `Environment=`
+# line: systemd lets an EnvironmentFile replace `Environment=` whatever the order of the two
+# lines, so a role written that way was a default any line of the env file could change.
+# A variable set by env(1) is set inside the process that becomes uvicorn, after both.
+ExecStart=/usr/bin/env FSA_RUNTIME_ROLE=face FSA_STT_ENABLED=false FSA_TTS_ENABLED=false \
+    /opt/face-api/venv/bin/uvicorn app.main:app \
     --host 127.0.0.1 --port 8001 --workers 2 --timeout-keep-alive 65
 Restart=always
 RestartSec=5

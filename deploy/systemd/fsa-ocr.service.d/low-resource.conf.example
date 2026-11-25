@@ -51,7 +51,9 @@ RestartSec=5
 # The kernel's OOM killer prefers this unit over sshd and the shell you would fix it from.
 OOMScoreAdjust=300
 
-# One worker, always. The application also refuses to boot with WEB_CONCURRENCY above 1.
+# One worker. A default (a WEB_CONCURRENCY line in ocr.env replaces it), and one that cannot be
+# raised by accident: with FSA_OCR_PROFILE=low_resource the application refuses to boot when
+# WEB_CONCURRENCY is above 1, and says which variable.
 Environment=WEB_CONCURRENCY=1
 
 # The OCR runtime needs no network but localhost (README, "Kebijakan OCR"). Not yet verified on

@@ -49,6 +49,36 @@ class Checks:
         return [name for name, result in self.results.items() if not result["ok"]]
 
 
+# -- what a unit's process was really started with ----------------------------------------
+
+
+def parse_environ(raw: bytes) -> dict[str, str]:
+    """`/proc/<pid>/environ`: NAME=value entries separated by NUL bytes."""
+    environment: dict[str, str] = {}
+    for entry in raw.split(b"\0"):
+        name, separator, value = entry.decode("utf-8", "replace").partition("=")
+        if separator and name:
+            environment[name] = value
+
+    return environment
+
+
+def process_environment(pid: str, proc: Path = Path("/proc")) -> dict[str, str]:
+    """The environment a running process was given, or {} when it cannot be read.
+
+    Not `systemctl show -p Environment`: that prints the unit's `Environment=` lines, which an
+    EnvironmentFile replaces and which say nothing of what env(1) set on the command line. It
+    showed the role a unit *asked* for whatever the process had actually received. Linux only,
+    and needs the rights to read another user's process (root).
+    """
+    if not pid.isdigit() or pid == "0":
+        return {}
+    try:
+        return parse_environ((proc / pid / "environ").read_bytes())
+    except OSError:
+        return {}
+
+
 # -- audio fixtures ----------------------------------------------------------------------
 
 
@@ -306,9 +336,20 @@ def systemd_checks(checks: Checks, verify_face, transcribe, wav: bytes) -> None:
     # fail: reported so the result says what was running.
     for prop in ("MemoryMax", "CPUWeight", "OOMScoreAdjust"):
         checks.info(f"speech_{prop}", show("fsa-speech", prop))
-    environment = show("fsa-speech", "Environment")
-    checks.record("speech_offline_mode", "HF_HUB_OFFLINE=1" in environment)
-    checks.record("speech_role_pinned_by_unit", "FSA_RUNTIME_ROLE=speech" in environment)
+    # The environment of the running process, not the unit file's view of it.
+    environment = process_environment(show("fsa-speech", "MainPID"))
+    checks.record(
+        "speech_offline_mode",
+        environment.get("HF_HUB_OFFLINE") == "1",
+        found=environment.get("HF_HUB_OFFLINE"),
+    )
+    checks.record(
+        "speech_runs_as_the_speech_role",
+        environment.get("FSA_RUNTIME_ROLE") == "speech",
+        found=environment.get("FSA_RUNTIME_ROLE"),
+    )
+    face_role = process_environment(show("fsa-face", "MainPID")).get("FSA_RUNTIME_ROLE")
+    checks.record("face_runs_as_the_face_role", face_role == "face", found=face_role)
 
     # Face latency before, Speech stopped, Speech restarted, Face latency after.
     before = [verify_face()[1] for _ in range(5)]

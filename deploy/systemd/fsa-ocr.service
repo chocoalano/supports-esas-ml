@@ -30,10 +30,15 @@ Group=faceapi
 # and the Face runtime's `.env` must not leak into this one.
 WorkingDirectory=/opt/face-api/ocr
 EnvironmentFile=/opt/face-api/ocr.env
-# Set here, after the env file, so nothing in it can turn this runtime into something else.
-Environment=FSA_RUNTIME_ROLE=ocr
+# A default: a line of the same name in the EnvironmentFile replaces an `Environment=` line,
+# whatever their order here, so ocr.env can take OCR out of service (FSA_OCR_ENABLED=false:
+# every request is a 503 that says so, and /ocr/ready answers `disabled`).
 Environment=FSA_OCR_ENABLED=true
-ExecStart=/opt/face-api/venv/bin/uvicorn app.main:app --app-dir /opt/face-api/app \
+# The role is what this unit is, and is set by env(1) on the command line instead: inside the
+# process that becomes uvicorn, after the env file, where nothing in ocr.env can change it. An
+# ocr.env copied from .env.example says `face`, and would otherwise serve /face/* on this port.
+ExecStart=/usr/bin/env FSA_RUNTIME_ROLE=ocr \
+    /opt/face-api/venv/bin/uvicorn app.main:app --app-dir /opt/face-api/app \
     --host 127.0.0.1 --port 8003 --timeout-keep-alive 65
 Restart=on-failure
 RestartSec=5
