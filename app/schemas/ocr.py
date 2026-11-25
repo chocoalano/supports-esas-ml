@@ -122,5 +122,10 @@ class OcrReadiness(BaseModel):
     status: Literal["ready", "not_ready"]
     engine: str
     engine_version: str | None = None
-    #: Why not: `disabled`, `engine_not_installed`, `engine_failed_to_run`, `language_data_missing`.
+    #: Why not: `disabled`, `image_library_not_installed`, `pdf_reader_not_installed`,
+    #: `temp_dir_unusable`, `engine_not_installed`, `engine_failed_to_run`,
+    #: `language_data_missing`, `language_data_unreadable`, `language_data_not_loadable`.
+    #: With `ready` it is null, or what is degraded: `orientation_data_missing` or
+    #: `orientation_data_not_loadable` (auto-rotate is on and the engine's `osd` data is absent
+    #: or unusable, so a sideways page is read as it lies).
     reason: str | None = None

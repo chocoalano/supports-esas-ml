@@ -26,6 +26,7 @@ from app.core.logging import configure_logging
 from app.services.ocr.factory import library_problem
 from app.services.ocr.fields.semantic import semantic_problem
 from app.services.ocr.service import sweep_stale_workdirs
+from app.services.ocr.workdir import workdir_problem
 from app.services.speech.providers import stt_provisioning_problem
 
 logger = logging.getLogger(__name__)
@@ -161,12 +162,23 @@ def _start_ocr(settings: Settings) -> None:
         )
 
     status = get_ocr_engine().readiness()
-    problem = library_problem() or (None if status.ready else status.reason)
+    problem = (
+        library_problem()
+        or workdir_problem(settings.ocr_temp_dir)
+        or (None if status.ready else status.reason)
+    )
     if problem:
         logger.error(
             "OCR is enabled but cannot read documents: %s. Requests will be refused with 503 "
             "until this is fixed. See scripts/provision_ocr_languages.py.",
             problem,
+        )
+    elif status.degraded:
+        logger.warning(
+            "OCR reads documents, but not as configured: %s. FSA_OCR_AUTO_ROTATE is on and the "
+            "engine has no `osd` data, so a page lying on its side is read as it lies. Provision "
+            "it with scripts/provision_ocr_languages.py, or turn FSA_OCR_AUTO_ROTATE off.",
+            status.degraded,
         )
 
     _start_semantic(settings)

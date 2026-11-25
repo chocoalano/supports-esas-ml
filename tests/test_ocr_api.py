@@ -976,6 +976,76 @@ def test_probes_that_arrive_together_are_answered_one_at_a_time(ocr_settings):
     assert inside["most"] == 1
 
 
+# A wrong FSA_OCR_TEMP_DIR - a directory that is not there, or one the unit's sandbox made
+# read-only - used to leave the probe saying "ready" while every request was a plain-text 500.
+
+
+@pytest.fixture(params=["missing", "a_file", "read_only"])
+def unusable_temp_dir(request, tmp_path):
+    if request.param == "missing":
+        return tmp_path / "not" / "there"
+    if request.param == "a_file":
+        (tmp_path / "file").write_text("not a directory")
+        return tmp_path / "file"
+    if os.geteuid() == 0:
+        pytest.skip("root writes anywhere")
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o500)
+    request.addfinalizer(lambda: locked.chmod(0o700))
+    return locked
+
+
+def test_a_working_directory_that_cannot_be_used_makes_the_probe_say_so(
+    ocr_settings, unusable_temp_dir
+):
+    settings = limited(ocr_settings, ocr_temp_dir=str(unusable_temp_dir))
+
+    with make_ocr_client(settings, FakeOcrEngine()) as client:
+        probe = client.get("/api/v1/ocr/ready")
+
+    assert (probe.status_code, probe.json()["reason"]) == (503, "temp_dir_unusable")
+    assert "/" not in json.dumps(probe.json())  # the reason, never the path
+
+
+def test_a_working_directory_that_cannot_be_used_is_a_503_with_a_reason_not_a_500(
+    ocr_settings, unusable_temp_dir
+):
+    settings = limited(ocr_settings, ocr_temp_dir=str(unusable_temp_dir))
+
+    with make_ocr_client(settings, FakeOcrEngine(), raise_server_exceptions=False) as client:
+        response = post_document(client, FAKTUR, "faktur.png", "image/png")
+
+    assert response.status_code == 503, response.text
+    assert error_of(response)["code"] == "ocr_engine_unavailable"
+    assert error_of(response)["details"] == {"reason": "temp_dir_unusable"}
+    assert str(unusable_temp_dir) not in response.text
+
+
+def test_a_usable_working_directory_is_left_as_it_was_by_the_probe(ocr_settings):
+    from pathlib import Path
+
+    with make_ocr_client(ocr_settings, FakeOcrEngine()) as client:
+        assert client.get("/api/v1/ocr/ready").status_code == 200
+
+    assert list(Path(ocr_settings.ocr_temp_dir).iterdir()) == []
+
+
+def test_an_engine_that_cannot_turn_pages_is_ready_and_says_what_is_missing(ocr_settings):
+    class NoOrientation(FakeOcrEngine):
+        def readiness(self):
+            from app.services.ocr.engine import EngineReadiness
+
+            return EngineReadiness(True, None, ("eng", "ind"), degraded="orientation_data_missing")
+
+    with make_ocr_client(ocr_settings, NoOrientation()) as client:
+        probe = client.get("/api/v1/ocr/ready")
+
+    assert probe.status_code == 200
+    assert probe.json()["status"] == "ready"
+    assert probe.json()["reason"] == "orientation_data_missing"
+
+
 def test_a_departed_client_error_is_a_499_with_its_own_code():
     assert ClientDisconnectedError.status_code == 499
 

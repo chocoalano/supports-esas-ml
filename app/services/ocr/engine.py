@@ -16,9 +16,14 @@ if TYPE_CHECKING:
 class EngineReadiness:
     ready: bool
     #: A short stable code, never a path or a library message: `engine_not_installed`,
-    #: `engine_failed_to_run`, `language_data_missing`.
+    #: `engine_failed_to_run`, `language_data_missing`, `language_data_unreadable`,
+    #: `language_data_not_loadable`, `temp_dir_unusable`.
     reason: str | None = None
     languages: tuple[str, ...] = ()
+    #: Set only when `ready`: documents are read, but not as configured. Auto-rotate is on and
+    #: the engine's `osd` data is absent (`orientation_data_missing`) or cannot be used
+    #: (`orientation_data_not_loadable`), so a sideways page is read as it lies.
+    degraded: str | None = None
 
 
 class OcrEngine(Protocol):

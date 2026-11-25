@@ -36,6 +36,7 @@ from app.services.ocr.engine import OcrEngine
 from app.services.ocr.factory import library_problem
 from app.services.ocr.service import Extraction
 from app.services.ocr.types import Box, Page
+from app.services.ocr.workdir import workdir_problem
 
 logger = logging.getLogger(__name__)
 
@@ -150,19 +151,22 @@ async def ready(request: Request, settings: SettingsDep, engine: OcrEngineDep) -
     # the others wait here, on the loop, and then find the answer cached. Without the lock each
     # of them would hold a thread of the pool the documents are read on.
     async with _probe_lock(request):
-        code, version, reason = await to_thread.run_sync(_probe, engine)
+        code, version, reason = await to_thread.run_sync(_probe, engine, settings.ocr_temp_dir)
 
     return _readiness(code, engine.name, version, reason)
 
 
-def _probe(engine: OcrEngine) -> tuple[int, str, str | None]:
+def _probe(engine: OcrEngine, temp_dir: str | None) -> tuple[int, str, str | None]:
     version = engine.version()
-    if problem := library_problem():
+    if problem := library_problem() or workdir_problem(temp_dir):
         return 503, version, problem
 
     status = engine.readiness()
+    if status.ready:
+        # Ready and still something to say: documents are read, but not as configured.
+        return 200, version, status.degraded
 
-    return (200, version, None) if status.ready else (503, version, status.reason)
+    return 503, version, status.reason
 
 
 def _probe_lock(request: Request) -> Lock:

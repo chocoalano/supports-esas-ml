@@ -80,6 +80,12 @@ FAKE = textwrap.dedent(
         print('List of available languages in "/x" (' + str(len(mode.split(","))) + "):")
         print("\\n".join(mode.split(",")))
         sys.exit(0)
+    unloadable = here / "unloadable"
+    if "-l" in argv and unloadable.exists():
+        if argv[argv.index("-l") + 1] in unloadable.read_text().split(","):
+            sys.stderr.write("Error opening data file /x/it.traineddata\\n")
+            sys.stderr.write("Failed loading language 'it'\\n")
+            sys.exit(1)
     if mode == "sleep":
         time.sleep(60)
     elif mode in ("tsv", "osd"):
@@ -97,6 +103,8 @@ FAKE = textwrap.dedent(
     elif mode == "too_few":
         sys.stderr.write("Too few characters. Skipping this page\\n")
         sys.exit(1)
+    elif (here / "reads").exists() and "--psm" in argv and argv[argv.index("--psm") + 1] == "3":
+        sys.stdout.write((here / "reads").read_text())  # what any page reads as, when set
     """
 )
 
@@ -128,6 +136,10 @@ def fake(tmp_path):
         def mode(self, mode: str, answer: str = "") -> None:
             (folder / "mode").write_text(mode)
             (folder / "answer").write_text(answer)
+
+        def unloadable(self, *codes: str) -> None:
+            """Languages the stand-in lists but cannot load, as an unreadable file would be."""
+            (folder / "unloadable").write_text(",".join(codes))
 
         def calls(self) -> list[dict]:
             log = folder / "calls.log"
@@ -470,6 +482,122 @@ def test_ready_means_the_default_languages_are_installed(fake, tmp_path, install
     status = engine_for(fake, tmp_path).readiness()
 
     assert (status.ready, status.reason) == (ready, reason)
+
+
+# `--list-langs` lists file names. A file the service user cannot read (the provisioning script
+# once installed them mode 0600, as root), or one that is not a model at all, is listed all the
+# same - and readiness said "ready" while every request was refused with 503.
+
+
+def loads(fake) -> list[str]:
+    """The language of every call that asked the stand-in to read with one."""
+    return [
+        c["argv"][c["argv"].index("-l") + 1]
+        for c in fake.calls()
+        if "-l" in c["argv"] and "--list-langs" not in c["argv"]
+    ]
+
+
+def test_ready_means_each_default_language_loads_not_that_a_file_has_its_name(fake, tmp_path):
+    fake.mode("eng,ind,osd")
+    fake.unloadable("ind")
+
+    status = engine_for(fake, tmp_path).readiness()
+
+    assert (status.ready, status.reason) == (False, "language_data_not_loadable")
+    assert "ind" in loads(fake)  # it was asked to read with it, which is how it knows
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file")
+def test_a_language_file_this_process_cannot_read_is_named_without_starting_the_engine(
+    fake, tmp_path
+):
+    fake.mode("eng,ind,osd")
+    tessdata = tmp_path / "tessdata"
+    tessdata.mkdir()
+    for code in ("eng", "ind"):
+        (tessdata / f"{code}.traineddata").write_bytes(b"model")
+    (tessdata / "ind.traineddata").chmod(0o000)
+
+    status = engine_for(fake, tmp_path).readiness()
+
+    assert (status.ready, status.reason) == (False, "language_data_unreadable")
+    assert loads(fake) == []
+
+
+def test_the_proof_that_a_language_loads_is_kept_until_its_file_changes(fake, tmp_path):
+    fake.mode("eng,ind,osd")
+    tessdata = tmp_path / "tessdata"
+    tessdata.mkdir()
+    for code in ("eng", "ind"):
+        (tessdata / f"{code}.traineddata").write_bytes(b"model")
+    engine = engine_for(fake, tmp_path)
+
+    for _ in range(5):
+        assert engine.readiness().ready
+    # Once each, not once per probe - `osd` among them: it is what turns a page upright.
+    assert sorted(loads(fake)) == ["eng", "ind", "osd"]
+
+    (tessdata / "ind.traineddata").write_bytes(b"another model, another size")
+    assert engine.readiness().ready
+    assert sorted(loads(fake)) == ["eng", "ind", "ind", "osd"]  # the changed one, again
+
+
+def test_a_language_that_did_not_load_is_asked_again_once_a_request_has_failed_on_it(
+    fake, tmp_path
+):
+    """What a request finds out beats what was proved earlier: the data may have been removed."""
+    fake.mode("eng,ind,osd")
+    engine = engine_for(fake, tmp_path)
+    assert engine.readiness().ready
+
+    fake.unloadable("ind", "eng")
+    with pytest.raises(OcrLanguageDataMissingError):
+        engine.recognize(PICTURE, ("ind",), Deadline(10))
+
+    assert engine.readiness().reason == "language_data_not_loadable"
+
+
+@pytest.mark.parametrize(
+    ("auto_rotate", "degraded"), [(True, "orientation_data_missing"), (False, None)]
+)
+def test_without_orientation_data_the_engine_is_ready_but_says_pages_are_not_turned(
+    fake, tmp_path, auto_rotate, degraded
+):
+    """`osd` is what turns a sideways page upright. Without it documents are still read - a
+    sideways one as nonsense - so this is not "not ready", but it is not nothing either."""
+    fake.mode("eng,ind")
+
+    status = engine_for(fake, tmp_path, ocr_auto_rotate=auto_rotate).readiness()
+
+    assert (status.ready, status.reason, status.degraded) == (True, None, degraded)
+
+
+def test_orientation_data_that_is_listed_but_does_not_load_is_said_too(fake, tmp_path):
+    fake.mode("eng,ind,osd")
+    fake.unloadable("osd")
+
+    status = engine_for(fake, tmp_path).readiness()
+
+    assert (status.ready, status.degraded) == (True, "orientation_data_not_loadable")
+
+
+def test_a_temporary_directory_that_is_not_there_is_the_engine_unavailable_with_a_reason(
+    fake, tmp_path
+):
+    fake.mode("tsv", SAMPLE_TSV)
+    engine = TesseractEngine(
+        Settings(
+            _env_file=None,
+            ocr_tesseract_binary=str(fake.path),
+            ocr_temp_dir=str(tmp_path / "not" / "there"),
+        )
+    )
+
+    with pytest.raises(OcrEngineUnavailableError) as refusal:
+        engine.recognize(PICTURE, ("eng",), Deadline(10))
+
+    assert refusal.value.details == {"reason": "temp_dir_unusable"}
 
 
 def test_without_the_engine_readiness_says_so_and_does_not_raise(tmp_path):
