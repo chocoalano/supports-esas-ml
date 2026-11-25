@@ -171,6 +171,15 @@ class _Run:
     #: Where each cell of a table came from: its table, record, column, page and spans. Internal.
     provenance: dict[str, dict[str, Any]] = field(default_factory=dict)
 
+    def tick(self) -> None:
+        """One small unit of work is done: is the time up, has the client left?
+
+        Asked per label, per line and per row, not only per field: one field against a long
+        document is thousands of units, and the deadline has to be able to fall between them.
+        """
+        if self.deadline is not None:
+            self.deadline.checkpoint()
+
 
 class FieldEngine:
     def __init__(
@@ -221,19 +230,34 @@ class FieldEngine:
         table_fields: list[FieldSpec] = []
         _collect(schema.root, leaves, objects, parents, table_fields)
 
+        def tick() -> None:
+            if deadline is not None:
+                deadline.checkpoint()
+
+        named: dict[str, bool] = {}
+
+        def names_a_field(text: str) -> bool:
+            tick()
+            if text not in named:
+                named[text] = any(
+                    max((similarity(p, text) for p in phrases(leaf)), default=0.0) >= ACCEPT
+                    for leaf in leaves
+                )
+            return named[text]
+
         labels = doc.labels(include_bare=True)
         # `Rute - Batam - Tanjung Pinang`: a dash makes a label only of a word a field is asked for.
-        labels += doc.dash_labels(
-            lambda text: any(
-                max((similarity(p, text) for p in phrases(leaf)), default=0.0) >= ACCEPT
-                for leaf in leaves
-            )
-        )
+        labels += doc.dash_labels(names_a_field)
+        competitors: set[str] = set()
+        for label in labels:
+            tick()
+            if doc.stands_as_label(label):
+                competitors.add(label.text)
         scorer = self._scorer if options.semantic != "off" else None
         matcher = Matcher(
             leaves=leaves,
             extra_leaves=table_fields,
-            competitors={lb.text for lb in labels if doc.stands_as_label(lb)},
+            competitors=competitors,
             objects=objects,
             labels=labels,
             scorer=scorer,
@@ -655,12 +679,13 @@ class FieldEngine:
         return self._is_label_like(st, st.doc.text_of(ref) or "")
 
     def _is_label_like(self, st: _Run, text: str) -> bool:
-        return any(st.matcher.lexical(leaf, text) >= ACCEPT for leaf in st.leaves)
+        return st.matcher.names_a_field(text)
 
     def _candidates(self, spec: FieldSpec, st: _Run) -> list[Cand]:
         out: list[Cand] = []
 
         for label in st.labels:
+            st.tick()
             score, rank = self._rank(st, spec, label)
             if score.combined < ACCEPT:
                 continue
@@ -733,6 +758,7 @@ class FieldEngine:
         score = Score(1.0, None, PATTERN_SCORE, "pattern")
         found: list[Cand] = []
         for line in st.doc.lines:
+            st.tick()
             position = 0
             for word in line.text.split(" "):
                 start = position
@@ -757,6 +783,7 @@ class FieldEngine:
         )
 
         for line in st.doc.lines:
+            st.tick()
             if family(spec) == "date":
                 spans = [(h.start, h.end) for h in find_dates(line.text, st.ctx.date_order)]
             else:

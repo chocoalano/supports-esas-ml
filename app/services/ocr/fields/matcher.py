@@ -107,6 +107,13 @@ class Matcher:
         self.semantic_used = False
         self.semantic_partial = False
         self._section: dict[int, str | None] = {}
+        # What a field and a label's *text* have to do with each other is the same wherever on
+        # the page the text stands, so it is worked out once per text - a page that prints one
+        # label five thousand times is one label to score, not five thousand. Kept for the run.
+        self._lexical: dict[tuple[str, str, str], float] = {}
+        self._scores: dict[tuple[str, str, str], Score] = {}
+        self._missing: dict[tuple[str, str, str], tuple[str, ...]] = {}
+        self._named: dict[str, bool] = {}
 
         if scorer is not None and (leaves or self._extra) and labels:
             self._embed(scorer, labels, max_texts)
@@ -139,9 +146,32 @@ class Matcher:
     # -- scores --------------------------------------------------------------------------------
 
     def lexical(self, spec: FieldSpec, text: str) -> float:
-        return max((similarity(p, text) for p in phrases(spec)), default=0.0)
+        key = (spec.path, spec.name, text)
+        found = self._lexical.get(key)
+        if found is None:
+            found = max((similarity(p, text) for p in phrases(spec)), default=0.0)
+            self._lexical[key] = found
+
+        return found
+
+    def names_a_field(self, text: str) -> bool:
+        """Is this text what one of the requested fields is called - a label, then, not a value?"""
+        found = self._named.get(text)
+        if found is None:
+            found = any(self.lexical(leaf, text) >= ACCEPT for leaf in self._leaves)
+            self._named[text] = found
+
+        return found
 
     def score(self, spec: FieldSpec, text: str) -> Score:
+        key = (spec.path, spec.name, text)
+        found = self._scores.get(key)
+        if found is None:
+            found = self._scores[key] = self._score(spec, text)
+
+        return found
+
+    def _score(self, spec: FieldSpec, text: str) -> Score:
         lex = self.lexical(spec, text)
         sem = self._sem.get((spec.path, text))
         if sem is None:
@@ -240,16 +270,27 @@ class Matcher:
         are needed - a bare `Name` under no heading, or under `SUPPLIER` for `customer_name`, is
         not enough - and the match is never better than `QUALIFIED_SCORE`.
         """
-        for phrase in phrases(spec):
-            if label_coverage(phrase, label.text) < 0.99:
-                continue
-            missing = remainder(phrase, label.text)
-            if not missing:
-                continue
-            if any(similarity(missing, h) >= ACCEPT for h in doc.headings_above(label)):
-                return True
+        missing = self._left_unsaid(spec, label.text)
+        if not missing:
+            return False  # the usual case, and one that needs nothing of where the label stands
 
-        return False
+        headings = doc.headings_above(label)
+
+        return any(similarity(words, h) >= ACCEPT for words in missing for h in headings)
+
+    def _left_unsaid(self, spec: FieldSpec, text: str) -> tuple[str, ...]:
+        """For each name of the field that the label says only a part of: the part it leaves out."""
+        key = (spec.path, spec.name, text)
+        found = self._missing.get(key)
+        if found is None:
+            found = tuple(
+                words
+                for phrase in phrases(spec)
+                if label_coverage(phrase, text) >= 0.99 and (words := remainder(phrase, text))
+            )
+            self._missing[key] = found
+
+        return found
 
     def section(self, doc: DocumentModel, label: Label) -> str | None:
         key = id(label)

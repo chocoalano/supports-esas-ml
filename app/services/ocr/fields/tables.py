@@ -547,9 +547,7 @@ def _column_for(box: Box, columns: list[Column]) -> Column | None:
 
 
 def _is_outside_label(seg: Segment, st: Any) -> bool:
-    return any(st.matcher.lexical(leaf, seg.text) >= ACCEPT for leaf in st.leaves) or (
-        st.doc.labels_in(seg) is not None
-    )
+    return st.matcher.names_a_field(seg.text) or st.doc.labels_in(seg) is not None
 
 
 def _overlap(a: Column, b: Column) -> float:
@@ -583,6 +581,7 @@ def _find_table(engine: Any, spec: FieldSpec, st: Any) -> Table | str | None:
     for page in st.doc.page_numbers():
         last_header = -2
         for row in st.doc.rows(page):
+            st.tick()
             table = _header_of(row, fields, st)
             if table is None:
                 continue
@@ -599,7 +598,8 @@ def _find_table(engine: Any, spec: FieldSpec, st: Any) -> Table | str | None:
 
     first = found[0]
     same = [t for t in found if t is first or _same_table(first, t)]
-    if any(t not in same and len(t.fields) >= 2 for t in found):
+    kept = {id(t) for t in same}
+    if any(id(t) not in kept and len(t.fields) >= 2 for t in found):
         return "several_tables"
 
     fullest = max(same, key=lambda t: len(t.fields))
@@ -788,6 +788,7 @@ def _table_rows(spec: FieldSpec, table: Table, st: Any) -> list[_Record]:
             start = first[0] + (1 if first[1] is not None else 0)
 
         for row in rows[start:]:
+            st.tick()
             if _header_of(row, fields, st, sentences=True) is not None:
                 continue
 
@@ -1226,6 +1227,7 @@ def _fill_row(
     proof: _Proof | None = None,
 ) -> dict[str, Any]:
     """One record: every field of the item resolved from its cell (or its absence)."""
+    st.tick()
     return _fill_fields(engine, _row_spec(spec, index), "", cells, st, titled, proof)
 
 
@@ -1435,10 +1437,11 @@ def _blocks(spec: FieldSpec, st: Any) -> list[dict[str, list[Ref]]] | None:
     engine_like = st.matcher
 
     for label in labels[position + 1 :]:
+        st.tick()
         scores = [(engine_like.score(f, label.text).combined, f) for f in fields]
         best, field_spec = max(scores, key=lambda s: s[0])
         if best < ACCEPT:
-            if any(engine_like.lexical(leaf, label.text) >= ACCEPT for leaf in st.leaves):
+            if engine_like.names_a_field(label.text):
                 break  # one of the document's own fields: the records are over
             continue
 
@@ -1517,6 +1520,7 @@ def _primitive_array(engine: Any, spec: FieldSpec, st: Any) -> Any:
 
     values: list[Any] = []
     for index, ref in enumerate(pieces):
+        st.tick()
         item = replace(spec.item, path=f"{spec.path}[{index}]")
         text = st.doc.text_of(ref) or ""
         result = engine.decide(item, [Cand(None, [ref], text, "cell", TABLE_SCORE, 1.0)], st)
