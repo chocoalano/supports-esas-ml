@@ -3,19 +3,29 @@
 Every operation is arithmetic on typed values the document supplied (dates and numbers), done
 here with `date` and `Decimal` - never handed to a model, never evaluated from text. The
 result carries what it was computed from, so the response can say `derived` and show why.
+
+The arithmetic is exact or it is refused. It runs in a context wide enough for any operands a
+schema can name and that *traps* an inexact result instead of rounding it; the result may have
+no more digits than a number read from the page may (`MAX_NUMBER_DIGITS`), so a derivation of
+derivations cannot grow without end; and a `number` (float) result that a float cannot hold
+exactly is refused like a written one. Whatever the operands, what leaves here is a value or a
+`ValueRejected` with a reason - never another exception, never `inf`.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Context, Decimal
+from decimal import Context, Decimal, DecimalException, Inexact, InvalidOperation, Overflow
 from typing import Any
 
-from app.services.ocr.fields.normalize import ValueRejected, coerce_number
+from app.services.ocr.fields.normalize import ValueRejected, coerce_number, within_digits
 from app.services.ocr.fields.schema import Derive, FieldSpec
 
 _PRECISE = Context(prec=80)
+#: Sums and products of the operands a schema can name fit this exactly; if one ever did not,
+#: the context raises rather than rounds.
+_EXACT = Context(prec=1000, traps=[Inexact, InvalidOperation, Overflow])
 
 
 @dataclass(frozen=True)
@@ -40,8 +50,14 @@ def _number(value: Any) -> Decimal:
         return value
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueRejected("not_a_number")
+    if isinstance(value, int):
+        return Decimal(value)  # exact, and no detour through text
 
-    return Decimal(str(value))
+    number = Decimal(repr(value))
+    if not number.is_finite():
+        raise ValueRejected("number_too_large")
+
+    return number
 
 
 def compute(
@@ -77,16 +93,23 @@ def compute(
         return Derived(coerce_number(spec, Decimal(amount)), (f"derived:{operation}",), used)
 
     operands = [_number(values[name]) for name in derive.sources]
-    if operation == "sum":
-        result = sum(operands, Decimal(0))
-    elif operation == "difference":
-        result = operands[0] - operands[1]
-    else:
-        result = Decimal(1)
-        for operand in operands:
-            result *= operand
+    try:
+        if operation == "sum":
+            result = Decimal(0)
+            for operand in operands:
+                result = _EXACT.add(result, operand)
+        elif operation == "difference":
+            result = _EXACT.subtract(operands[0], operands[1])
+        else:
+            result = Decimal(1)
+            for operand in operands:
+                result = _EXACT.multiply(result, operand)
+        value = _tidy(coerce_number(spec, within_digits(result)))
+    except (DecimalException, ArithmeticError):
+        # not reachable with operands of `MAX_NUMBER_DIGITS` - and if it ever is, it is a reason
+        raise ValueRejected("number_too_large") from None
 
-    return Derived(_tidy(coerce_number(spec, result)), (f"derived:{operation}",))
+    return Derived(value, (f"derived:{operation}",))
 
 
 def _tidy(value: Any) -> Any:
@@ -101,5 +124,7 @@ def _tidy(value: Any) -> Any:
         return value
 
     reduced = value.normalize(_PRECISE)
+    if reduced.as_tuple().exponent <= -2:
+        return reduced
 
-    return reduced if reduced.as_tuple().exponent <= -2 else reduced.quantize(Decimal("0.01"))
+    return reduced.quantize(Decimal("0.01"), context=_PRECISE)

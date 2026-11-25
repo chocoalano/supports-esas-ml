@@ -20,12 +20,12 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.core.errors import InvalidSchemaError
 from app.services.ocr import glyphs as shapes
 from app.services.ocr.fields.document import DocumentModel, Label, Ref
 from app.services.ocr.fields.lexicon import coverage, phrase_tokens, remainder, similarity
 from app.services.ocr.fields.matcher import (
     ACCEPT,
+    MAX_REMEMBERED,
     QUALIFIED_SCORE,
     RIVAL_MARGIN,
     Matcher,
@@ -33,15 +33,18 @@ from app.services.ocr.fields.matcher import (
     phrases,
 )
 from app.services.ocr.fields.normalize import (
+    MINUS_SIGNS,
     Context,
     ValueRejected,
+    amount_notations,
     date_order_of,
     date_spans,
+    datetime_span,
     find_dates,
     normalize,
-    number_style_of,
     to_json,
 )
+from app.services.ocr.fields.patterns import PatternTooCostly
 from app.services.ocr.fields.results import (
     AMBIGUOUS,
     CONFLICT,
@@ -54,7 +57,13 @@ from app.services.ocr.fields.results import (
     CandidateInfo,
     FieldResult,
 )
-from app.services.ocr.fields.schema import NUMERIC, FieldSpec, Options, SchemaSpec
+from app.services.ocr.fields.schema import (
+    NUMERIC,
+    FieldSpec,
+    Options,
+    SchemaSpec,
+    require_reference_dates,
+)
 from app.services.ocr.fields.semantic import SemanticScorer
 from app.services.ocr.fields.verify import verify
 
@@ -81,8 +90,7 @@ _SEPARATORS = " \t,;/|:-–—"
 _RATE_WORDS = frozenset(
     {"rate", "persen", "percent", "percentage", "pct", "tarif", "bunga", "interest", "diskon"}
 )
-_NUMBER_TOKEN = re.compile(r"(?<![\w.,])[-+]?\d[\d.,]*")
-_NUMBER_STYLE_TOKEN = re.compile(r"\d{1,3}(?:[.,]\d{3})+(?:[.,]\d+)?|\d+[.,]\d+")
+_NUMBER_TOKEN = re.compile(rf"(?<![\w.,])[{MINUS_SIGNS}+]?\d[\d.,]*")
 
 
 def family(spec: FieldSpec) -> str:
@@ -170,6 +178,15 @@ class _Run:
     #: Where each cell of a table came from: its table, record, column, page and spans. Internal.
     provenance: dict[str, dict[str, Any]] = field(default_factory=dict)
 
+    def tick(self) -> None:
+        """One small unit of work is done: is the time up, has the client left?
+
+        Asked per label, per line and per row, not only per field: one field against a long
+        document is thousands of units, and the deadline has to be able to fall between them.
+        """
+        if self.deadline is not None:
+            self.deadline.checkpoint()
+
 
 class FieldEngine:
     def __init__(
@@ -211,7 +228,7 @@ class FieldEngine:
         """`reread(page, box, languages, scale) -> text | None` reads a place on the page again;
         without it the first reading decides, as it always did. `glyphs(page, box, text)` says what
         the shapes of a word's look-alike characters allow them to be (`glyphs.py`)."""
-        _require_reference_dates(schema.root, options)
+        require_reference_dates(schema.root, options)
         ctx = Context(options.date_order, options.number_style, _infer_style(doc))
 
         leaves: list[FieldSpec] = []
@@ -220,19 +237,34 @@ class FieldEngine:
         table_fields: list[FieldSpec] = []
         _collect(schema.root, leaves, objects, parents, table_fields)
 
+        def tick() -> None:
+            if deadline is not None:
+                deadline.checkpoint()
+
+        named: dict[str, bool] = {}
+
+        def names_a_field(text: str) -> bool:
+            tick()
+            if text not in named:
+                named[text] = any(
+                    max((similarity(p, text) for p in phrases(leaf)), default=0.0) >= ACCEPT
+                    for leaf in leaves
+                )
+            return named[text]
+
         labels = doc.labels(include_bare=True)
         # `Rute - Batam - Tanjung Pinang`: a dash makes a label only of a word a field is asked for.
-        labels += doc.dash_labels(
-            lambda text: any(
-                max((similarity(p, text) for p in phrases(leaf)), default=0.0) >= ACCEPT
-                for leaf in leaves
-            )
-        )
+        labels += doc.dash_labels(names_a_field)
+        competitors: set[str] = set()
+        for label in labels:
+            tick()
+            if doc.stands_as_label(label):
+                competitors.add(label.text)
         scorer = self._scorer if options.semantic != "off" else None
         matcher = Matcher(
             leaves=leaves,
             extra_leaves=table_fields,
-            competitors={lb.text for lb in labels if doc.stands_as_label(lb)},
+            competitors=competitors,
             objects=objects,
             labels=labels,
             scorer=scorer,
@@ -295,7 +327,7 @@ class FieldEngine:
 
     def _scalar(self, spec: FieldSpec, st: _Run) -> FieldResult:
         cands = self._candidates(spec, st)
-        if not cands and spec.type == "string" and spec.pattern and _identifies(spec.pattern):
+        if not cands and spec.type == "string" and spec.pattern and _identifies(spec):
             cands = self._by_pattern(spec, st)
         if not cands:
             return FieldResult(
@@ -559,8 +591,10 @@ class FieldEngine:
         if not is_critical(spec, chosen.value):
             return False
 
+        # `is not None`, not truthiness: a word read with a confidence of exactly 0.0 has a
+        # figure, and it is the lowest one there is.
         floor = min(
-            (st.doc.min_confidence_of(ref) for ref in chosen.refs if st.doc.min_confidence_of(ref)),
+            (c for ref in chosen.refs if (c := st.doc.min_confidence_of(ref)) is not None),
             default=None,
         )
 
@@ -618,12 +652,17 @@ class FieldEngine:
             return Read(cand, reason=exc.reason, refs=refs)
 
         if family(spec) == "date" and len(refs) == 1:
-            hits = find_dates(text, st.ctx.date_order)
-            if hits:
+            # The evidence is the value and nothing around it - found the way the value was read
+            # (the field's own date order), and for a datetime with its time: evidence that has
+            # lost the time is evidence of a date, and re-deriving the value from it fails.
+            if spec.type == "datetime":
+                span = datetime_span(spec, text, st.ctx)
+            else:
+                hits = find_dates(text, date_order_of(spec, st.ctx))
+                span = (hits[0].start, hits[0].end) if hits else None
+            if span is not None:
                 base = refs[0]
-                refs = [
-                    Ref(base.page, base.line, base.start + hits[0].start, base.start + hits[0].end)
-                ]
+                refs = [Ref(base.page, base.line, base.start + span[0], base.start + span[1])]
 
         return Read(cand, normalized.value, None, (*normalized.steps, *steps), refs)
 
@@ -641,7 +680,10 @@ class FieldEngine:
                 if parent is not None and parent.path
                 else 0.0
             )
-            st.ranks[key] = (score, score.combined + 0.5 * ctx)
+            found = (score, score.combined + 0.5 * ctx)
+            if len(st.ranks) >= MAX_REMEMBERED:
+                return found  # worked out again next time rather than kept: see `matcher.py`
+            st.ranks[key] = found
 
         return st.ranks[key]
 
@@ -654,12 +696,13 @@ class FieldEngine:
         return self._is_label_like(st, st.doc.text_of(ref) or "")
 
     def _is_label_like(self, st: _Run, text: str) -> bool:
-        return any(st.matcher.lexical(leaf, text) >= ACCEPT for leaf in st.leaves)
+        return st.matcher.names_a_field(text)
 
     def _candidates(self, spec: FieldSpec, st: _Run) -> list[Cand]:
         out: list[Cand] = []
 
         for label in st.labels:
+            st.tick()
             score, rank = self._rank(st, spec, label)
             if score.combined < ACCEPT:
                 continue
@@ -732,12 +775,13 @@ class FieldEngine:
         score = Score(1.0, None, PATTERN_SCORE, "pattern")
         found: list[Cand] = []
         for line in st.doc.lines:
+            st.tick()
             position = 0
             for word in line.text.split(" "):
                 start = position
                 position += len(word) + 1
                 bare = word.strip(_WORD_EDGES)
-                if not bare or not re.fullmatch(spec.pattern, bare):
+                if not bare or not _fits(spec, bare):
                     continue
                 begin = start + word.index(bare)
                 ref = Ref(line.page, line.index, begin, begin + len(bare))
@@ -756,8 +800,10 @@ class FieldEngine:
         )
 
         for line in st.doc.lines:
+            st.tick()
             if family(spec) == "date":
-                spans = [(h.start, h.end) for h in find_dates(line.text, st.ctx.date_order)]
+                order = date_order_of(spec, st.ctx)
+                spans = [(h.start, h.end) for h in find_dates(line.text, order)]
             else:
                 spans = [(m.start(), m.end()) for m in _NUMBER_TOKEN.finditer(line.text)]
 
@@ -955,19 +1001,22 @@ def _look_alike_characters(spec: FieldSpec, value: Any, confirmed=()) -> str | N
     return None
 
 
-def _identifies(pattern: str) -> bool:
+def _identifies(spec: FieldSpec) -> bool:
     """Is the pattern specific enough that a match is evidence of what the field is?
 
     `[\\w.]+@[\\w.]+` is (an address has an @); `\\d{16}` is (sixteen digits is rare); `\\d{4}` is
     not - a year, a quantity, a postcode all fit it, and searching a page for one would find
     whichever came first.
     """
-    try:
-        from re import _parser as parser
-    except ImportError:  # pragma: no cover - python 3.10
-        import sre_parse as parser  # type: ignore[no-redef]
+    return "@" in spec.pattern or spec.matcher.min_width >= MIN_IDENTIFYING_WIDTH
 
-    return "@" in pattern or parser.parse(pattern).getwidth()[0] >= MIN_IDENTIFYING_WIDTH
+
+def _fits(spec: FieldSpec, word: str) -> bool:
+    """Does the field's pattern fit this word? A word too long to be asked about does not."""
+    try:
+        return spec.matcher.fullmatch(word)
+    except PatternTooCostly:
+        return False
 
 
 def _hashable(value: Any) -> Any:
@@ -993,36 +1042,15 @@ def _collect(
             table_fields.extend(c for c in child.item.children if c.is_scalar)
 
 
-def _require_reference_dates(spec: FieldSpec, options: Options) -> None:
-    """A derivation that counts to a date nobody gave is refused, never read off a clock."""
-    nodes = [*spec.children]
-    for node in nodes:
-        if node.type == "object":
-            nodes.extend(node.children)
-        elif node.type == "array" and node.item is not None and node.item.type == "object":
-            nodes.extend(node.item.children)
-        derive = node.derive
-        if derive is None:
-            continue
-        needs_date = derive.operation == "age_in_years" or (
-            derive.operation.startswith("duration_") and len(derive.sources) == 1
-        )
-        if needs_date and derive.as_of is None and options.reference_date is None:
-            raise InvalidSchemaError(
-                "A derivation counts to a reference date; give as_of in the schema or "
-                "reference_date in the options.",
-                details={"reason": "reference_date_required", "path": node.path},
-            )
-
-
 def _infer_style(doc: DocumentModel) -> str | None:
-    """The notation the document's own numbers can only be in - when it agrees with itself."""
-    styles = {
-        style
-        for line in doc.lines
-        for token in _NUMBER_STYLE_TOKEN.findall(line.text)
-        if (style := number_style_of(token))
-    }
+    """The notation the document's own amounts can only be in - when it agrees with itself.
+
+    Only amounts (`normalize.amount_notations`): an identifier with dots in it is not evidence
+    of how the page writes a quantity, and it is the weakest hint there is in any case.
+    """
+    styles: set[str] = set()
+    for line in doc.lines:
+        styles |= amount_notations(line.text)
 
     return styles.pop() if len(styles) == 1 else None
 

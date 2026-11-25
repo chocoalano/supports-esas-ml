@@ -23,20 +23,14 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-try:  # 3.11+
-    from re import _constants as _sre_constants
-    from re import _parser as _sre_parse
-except ImportError:  # pragma: no cover - python 3.10
-    import sre_constants as _sre_constants  # type: ignore[no-redef]
-    import sre_parse as _sre_parse  # type: ignore[no-redef]
-
 from app.core.config import Settings
 from app.core.errors import InvalidOptionsError, InvalidSchemaError
+from app.services.ocr.fields.patterns import CompiledPattern, PatternRefused, compile_pattern
 
 TYPE_NAMES = {
     "string": "string",
@@ -139,16 +133,15 @@ DERIVE_OPERATIONS = {
     "product": ("numeric", NUMERIC),
 }
 DERIVE_KEYWORDS = {"operation", "from", "to", "operands", "as_of"}
+#: How many derivations may stand on one another: `total` from `subtotal` from `qty x price` is
+#: three. Every derived value is bounded on its own; this bounds how far a mistake can travel.
+MAX_DERIVE_DEPTH = 8
 OPTION_KEYS = {"evidence", "semantic", "date_order", "number_style", "reference_date"}
 
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
-MAX_PATTERN_LENGTH = 200
-MAX_UNBOUNDED_REPEATS = 3
 MAX_ENUM_VALUES = 100
 MAX_ALIAS_LENGTH = 100
 MAX_ENUM_LENGTH = 100
-#: A repeat whose upper bound is this large behaves like an unbounded one.
-_BIG_REPEAT = 100
 
 
 @dataclass(frozen=True)
@@ -202,6 +195,13 @@ class FieldSpec:
     derive: Derive | None = None
     children: tuple[FieldSpec, ...] = ()
     item: FieldSpec | None = None
+    #: `pattern`, as the only thing that ever matches it: a bounded matcher (`patterns.py`), never
+    #: `re` on the caller's text. Built with the field, and carried along when a field is copied.
+    matcher: CompiledPattern | None = field(default=None, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.pattern is not None and self.matcher is None:
+            object.__setattr__(self, "matcher", compile_pattern(self.pattern))
 
     @property
     def is_scalar(self) -> bool:
@@ -236,10 +236,33 @@ class Options:
     reference_date: date | None = None
 
 
+#: How much of a caller's own text an error says back to it.
+MAX_ECHO = 200
+
+
+def _printable(text: str, limit: int = MAX_ECHO) -> str:
+    """A caller's text as it may be said back in an error: cut short, and writable.
+
+    JSON can spell a lone surrogate (`"\\ud800"`) and UTF-8 cannot carry one: echoed as it came,
+    it turned the refusal into a 500 while the refusal was being written.
+    """
+    return "".join("\ufffd" if "\ud800" <= ch <= "\udfff" else ch for ch in text[:limit])
+
+
+def _writable(tree: Any) -> bool:
+    """Can everything in the parsed JSON be written as UTF-8? Not with a lone surrogate in it."""
+    try:
+        json.dumps(tree, ensure_ascii=False).encode("utf-8")
+    except (UnicodeEncodeError, ValueError, RecursionError):
+        return False
+
+    return True
+
+
 def _refuse(reason: str, path: str = "", message: str | None = None) -> InvalidSchemaError:
     return InvalidSchemaError(
         message or "The field schema is outside what this service reads.",
-        details={"reason": reason, "path": path},
+        details={"reason": reason, "path": _printable(path)},
     )
 
 
@@ -277,6 +300,9 @@ def parse_schema(raw: str | bytes, limits: Limits) -> SchemaSpec:
         raise _refuse("root_not_object")
     if not tree:
         raise _refuse("empty_schema")
+    if not _writable(tree):
+        # in a name, an alias, a description, an enum value: wherever it is, it is not text
+        raise _refuse("invalid_text")
 
     counter = _Counter(limits)
     children = _object_fields(tree, "", 0, counter)
@@ -306,12 +332,13 @@ def parse_options(raw: str | None) -> Options:
     if unknown:
         raise InvalidOptionsError(
             "options contains a key this service does not read.",
-            details={"reason": "unknown_option", "option": str(unknown[0])[:40]},
+            details={"reason": "unknown_option", "option": _printable(str(unknown[0]), 40)},
         )
 
     def choice(key: str, allowed: set[str], default: str | None) -> str | None:
         value = data.get(key, default)
-        if value is not default and value not in allowed:
+        # a list or an object is not one of the words, and cannot even be looked up among them
+        if value is not default and (not isinstance(value, str) or value not in allowed):
             raise InvalidOptionsError(
                 f"{key} is not one of {sorted(allowed)}.",
                 details={"reason": "invalid_option", "option": key},
@@ -426,7 +453,31 @@ def _item(node: Any, name: str, path: str, depth: int, counter: _Counter) -> Fie
         raise _refuse("nested_array", item_path)
 
     counter.fields -= 1  # `_field` counts every node; an element is the array's own content
-    return _field(node, name, item_path, depth, counter)
+    item = _field(node, name, item_path, depth, counter)
+    if item.is_scalar and item.derive is not None:
+        # A derivation is computed from the fields beside it, and one value of a list has none:
+        # it would be accepted, never checked and never computed. Refused, not ignored.
+        raise _refuse("keyword_not_applicable", item_path)
+
+    # A table has one column per field of the item, nested objects flattened into it
+    # (`lahir.tanggal` is the column `lahir_tanggal`). Two fields that flatten to one name would
+    # be one column read twice, as two types: said here, not decided on the page.
+    names = _flattened(item, "")
+    if len(names) != len(set(names)):
+        raise _refuse("item_name_collision", item_path)
+
+    return item
+
+
+def _flattened(item: FieldSpec, prefix: str) -> list[str]:
+    names: list[str] = []
+    for child in item.children:
+        if child.is_scalar:
+            names.append(prefix + child.name)
+        elif child.type == "object":
+            names.extend(_flattened(child, f"{prefix}{child.name}_"))
+
+    return names
 
 
 def _is_descriptor(node: dict) -> bool:
@@ -535,6 +586,8 @@ def _descriptor(node: dict, name: str, path: str, depth: int, counter: _Counter)
 
 
 def _format(canonical: str, value: Any, path: str) -> str:
+    if not isinstance(value, str):
+        raise _refuse("unsupported_format", path)
     if canonical in ("date", "datetime"):
         if value not in DATE_FORMATS:
             raise _refuse("unsupported_format", path)
@@ -563,7 +616,7 @@ def _string_rules(node: dict, path: str) -> dict[str, Any]:
         pattern = node["pattern"]
         if not isinstance(pattern, str):
             raise _refuse("invalid_keyword_value", path)
-        _check_pattern(pattern, path)
+        out["matcher"] = _check_pattern(pattern, path)
         out["pattern"] = pattern
 
     return out
@@ -602,61 +655,20 @@ def _iso_date(value: Any) -> date | None:
 # --- patterns --------------------------------------------------------------------------------
 
 
-def _check_pattern(pattern: str, path: str) -> None:
-    """Compile only what cannot backtrack catastrophically.
+def _check_pattern(pattern: str, path: str) -> CompiledPattern:
+    """The pattern as the bounded matcher that will run it - or a refusal.
 
-    Python's `re` cannot be interrupted, and the pattern comes from the caller. The accepted
-    subset: literals, classes, anchors, alternation, groups, and repeats of a *single item or
-    of a group that holds no repeat and no alternation* - never a repeat inside a repeat, an
-    alternation inside a repeat, a back-reference or a look-around - with at most
-    `MAX_UNBOUNDED_REPEATS` open-ended repeats, so the worst case on the short strings it is
-    applied to is polynomial and small.
+    `re` cannot be interrupted and the pattern comes from the caller, so `re` never runs it:
+    `patterns.py` accepts a subset (literals, classes, anchors, alternation, groups, and repeats
+    of a single item or of a group that holds no repeat and no alternation - never a
+    back-reference, a look-around, an atomic group, or more than three open-ended
+    repeats) and matches it in time bounded by the size of the pattern and of the
+    text. The shape of a pattern is not what makes it safe; how it is run is.
     """
-    if len(pattern) > MAX_PATTERN_LENGTH:
-        raise _refuse("unsafe_pattern", path)
-
     try:
-        tree = _sre_parse.parse(pattern)
-        re.compile(pattern)
-    except (re.error, RecursionError, OverflowError):
-        raise _refuse("invalid_pattern", path) from None
-
-    unbounded = _walk_pattern(tree, False, path)
-    if unbounded > MAX_UNBOUNDED_REPEATS:
-        raise _refuse("unsafe_pattern", path)
-
-
-def _walk_pattern(tree, inside_repeat: bool, path: str) -> int:
-    constants = _sre_constants
-    repeats = {constants.MAX_REPEAT, constants.MIN_REPEAT}
-    for extra in ("POSSESSIVE_REPEAT",):
-        if hasattr(constants, extra):
-            repeats.add(getattr(constants, extra))
-    forbidden = {constants.GROUPREF, constants.ASSERT, constants.ASSERT_NOT}
-    forbidden.add(constants.GROUPREF_EXISTS)
-
-    unbounded = 0
-    for op, arg in tree:
-        if op in forbidden:
-            raise _refuse("unsafe_pattern", path)
-        if op in repeats:
-            low, high, sub = arg
-            if inside_repeat:
-                raise _refuse("unsafe_pattern", path)
-            if high == constants.MAXREPEAT or high >= _BIG_REPEAT:
-                unbounded += 1
-            unbounded += _walk_pattern(sub, True, path)
-        elif op == constants.BRANCH:
-            if inside_repeat:
-                raise _refuse("unsafe_pattern", path)
-            for branch in arg[1]:
-                unbounded += _walk_pattern(branch, inside_repeat, path)
-        elif op == constants.SUBPATTERN:
-            unbounded += _walk_pattern(arg[-1], inside_repeat, path)
-        elif hasattr(constants, "ATOMIC_GROUP") and op == constants.ATOMIC_GROUP:
-            unbounded += _walk_pattern(arg, inside_repeat, path)
-
-    return unbounded
+        return compile_pattern(pattern)
+    except PatternRefused as exc:
+        raise _refuse(exc.reason, path) from None
 
 
 # --- derive ----------------------------------------------------------------------------------
@@ -669,7 +681,7 @@ def _derive(node: Any, path: str) -> Derive:
         raise _refuse("unsupported_keyword", path)
 
     operation = node.get("operation")
-    if operation not in DERIVE_OPERATIONS:
+    if not isinstance(operation, str) or operation not in DERIVE_OPERATIONS:
         raise _refuse("unsupported_operation", path)
 
     if operation.startswith("duration_"):
@@ -695,6 +707,8 @@ def _derive(node: Any, path: str) -> Derive:
         uses = {"from", "as_of"}
     if set(node) - {"operation"} - uses:
         raise _refuse("derive_arity", path)
+    if operation.startswith("duration_") and len(sources) == 2 and node.get("as_of") is not None:
+        raise _refuse("derive_arity", path)  # counted to `to`: `as_of` would never be read
     if operation.startswith("duration_") and len(sources) > 2:
         raise _refuse("derive_arity", path)
     if operation in ("sum", "difference", "product") and len(sources) < 2:
@@ -747,6 +761,31 @@ def _check_derivations(parent: FieldSpec, limits: Limits) -> None:
     _no_cycle(graph, parent.path)
 
 
+def require_reference_dates(spec: FieldSpec, options: Options) -> None:
+    """A derivation that counts to a date nobody gave is refused, never read off a clock.
+
+    It needs the schema and the options and nothing of the document, so it is asked before the
+    document is read - and again by the engine, for whoever calls that directly."""
+    nodes = [*spec.children]
+    for node in nodes:
+        if node.type == "object":
+            nodes.extend(node.children)
+        elif node.type == "array" and node.item is not None and node.item.type == "object":
+            nodes.extend(node.item.children)
+        derive = node.derive
+        if derive is None:
+            continue
+        needs_date = derive.operation == "age_in_years" or (
+            derive.operation.startswith("duration_") and len(derive.sources) == 1
+        )
+        if needs_date and derive.as_of is None and options.reference_date is None:
+            raise InvalidSchemaError(
+                "A derivation counts to a reference date; give as_of in the schema or "
+                "reference_date in the options.",
+                details={"reason": "reference_date_required", "path": node.path},
+            )
+
+
 def _no_cycle(graph: dict[str, tuple[str, ...]], path: str) -> None:
     state: dict[str, int] = {}
 
@@ -763,3 +802,14 @@ def _no_cycle(graph: dict[str, tuple[str, ...]], path: str) -> None:
 
     for node in graph:
         visit(node)
+
+    depths: dict[str, int] = {}
+
+    def depth(node: str) -> int:
+        if node not in depths:
+            depths[node] = 1 + max((depth(n) for n in graph[node] if n in graph), default=0)
+        return depths[node]
+
+    for node in graph:
+        if depth(node) > MAX_DERIVE_DEPTH:
+            raise _refuse("derive_chain_too_deep", _join(path, node))
