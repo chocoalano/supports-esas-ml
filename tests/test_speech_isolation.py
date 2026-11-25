@@ -538,7 +538,7 @@ def test_faster_whisper_is_configured_from_settings(monkeypatch, settings, tmp_p
     )
 
     # Resolved by name into the model root, then loaded from the resolved path.
-    assert whisper.resolved == [("base", False, str(tmp_path))]
+    assert whisper.resolved == [("base", True, str(tmp_path))]
     ((model, kwargs),) = whisper.constructed
     assert model == whisper.model_dir
     assert kwargs == {"device": "cpu", "compute_type": "int8", "cpu_threads": 2, "num_workers": 1}

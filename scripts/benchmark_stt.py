@@ -222,6 +222,13 @@ def run_worker(args: argparse.Namespace) -> None:
         "rss_idle_mb": round(rss_mb(), 1),
     }
 
+    if args.prefetch:
+        # The engine never downloads: fetching is the provisioning script's, here too.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from provision_stt_model import download
+
+        download(settings)
+
     started = time.perf_counter()
     engine.load()
     report["load_seconds"] = round(time.perf_counter() - started, 2)

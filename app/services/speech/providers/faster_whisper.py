@@ -58,11 +58,11 @@ class FasterWhisperEngine:
 
             settings = self._settings
             try:
-                model_path = _model_path(settings, download_model, local_files_only=False)
+                model_path = _model_path(settings, download_model)
             except Exception as exc:
-                # With HF_HUB_OFFLINE=1 - as production runs - this is a
-                # filesystem lookup that fails in milliseconds, not a network
-                # timeout. The operator needs the detail; the caller does not.
+                # A filesystem lookup that fails in milliseconds - never a download,
+                # and never a network timeout. The operator needs the detail; the
+                # caller does not.
                 logger.error(
                     "Speech-to-text model '%s' is not available in %s: %r. Provision it "
                     "with scripts/provision_stt_model.py before starting the Speech runtime.",
@@ -162,8 +162,8 @@ class FasterWhisperEngine:
         )
 
 
-def _model_path(settings: Settings, download_model, *, local_files_only: bool) -> str:  # noqa: ANN001
-    """The directory holding the model's files, found - or fetched - by name.
+def _model_path(settings: Settings, download_model) -> str:  # noqa: ANN001
+    """The directory holding the model's files, found on disk by name - never fetched.
 
     Resolved here rather than handed to `WhisperModel` as a name, because
     `WhisperModel` first tries the name as a path relative to the working
@@ -171,15 +171,20 @@ def _model_path(settings: Settings, download_model, *, local_files_only: bool) -
     the service was started loads that directory instead. Only an absolute
     path is taken as a local model; anything else is a model name.
 
-    Honours HF_HUB_OFFLINE: offline, a model that is not already cached raises
-    at once instead of reaching for the network.
+    `local_files_only` is not a parameter. This used to ask for a download when
+    a request loaded the model and rely on HF_HUB_OFFLINE=1 to refuse it - which
+    holds in the one systemd unit that sets it, and nowhere else: under any other
+    launcher the first transcription fetched the model (measured: 80 seconds for
+    `small`, holding the only STT slot). The library's name for the function is
+    all that is left of downloading; `scripts/provision_stt_model.py` is the one
+    place that passes it anything else.
     """
     if Path(settings.stt_model).is_absolute():
         return settings.stt_model
 
     return download_model(
         settings.stt_model,
-        local_files_only=local_files_only,
+        local_files_only=True,
         cache_dir=settings.stt_model_root,
     )
 
@@ -203,7 +208,7 @@ def provisioning_problem(settings: Settings) -> str | None:
         return problem
 
     try:
-        path = _model_path(settings, download_model, local_files_only=True)
+        path = _model_path(settings, download_model)
     except Exception as exc:
         return (
             f"model '{settings.stt_model}' is not in "

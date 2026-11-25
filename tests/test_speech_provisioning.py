@@ -1,8 +1,10 @@
 """The STT model is provisioned before the Speech runtime starts - never fetched by a request.
 
-Measured: a first transcription that has to download `small` takes ~80 seconds.
-Production runs with HF_HUB_OFFLINE=1, so a model that is not on disk must make
-a transcription fail at once and say why, and the boot log must say it first.
+Measured: a first transcription that has to download `small` takes ~80 seconds, holding
+the only STT slot while it does. So the service never asks for a download - not "not when
+HF_HUB_OFFLINE=1 is set", which is a property of one systemd unit, but not at all: a model
+that is not on disk makes a transcription fail at once and say why, and the boot log says
+it first. Only `scripts/provision_stt_model.py` reaches the network.
 """
 
 from __future__ import annotations
@@ -72,9 +74,22 @@ def test_a_model_name_is_never_read_as_a_directory_in_the_working_directory(
 
     FasterWhisperEngine(settings).transcribe(a_second_of_audio(), TranscribeOptions(language=None))
 
-    assert whisper.resolved == [("small", False, None)]
+    assert whisper.resolved == [("small", True, None)]
     ((model, _),) = whisper.constructed
     assert model == whisper.model_dir
+
+
+def test_a_request_never_asks_for_a_download_whatever_the_environment_says(monkeypatch):
+    """HF_HUB_OFFLINE is not set here - as under `make serve`, a container, or a unit whose
+    env file overrode it. The lookup a request makes is local-only by its own argument."""
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    whisper = install_faster_whisper(monkeypatch)
+
+    with speech_runtime(monkeypatch) as client:
+        assert transcribe(client).status_code == 200
+
+    assert whisper.resolved, "the model was never looked up"
+    assert all(local_only for _, local_only, _ in whisper.resolved), whisper.resolved
 
 
 def test_an_absolute_path_is_a_local_model(monkeypatch, settings, tmp_path):
