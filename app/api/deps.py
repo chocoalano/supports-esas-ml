@@ -7,8 +7,10 @@ process-wide singletons; the service that ties them together is resolved through
 
 from __future__ import annotations
 
-from functools import lru_cache
-from typing import Annotated
+import threading
+from collections.abc import Callable
+from functools import lru_cache, wraps
+from typing import Annotated, TypeVar
 
 from anyio import Semaphore
 from fastapi import Depends, Header
@@ -38,8 +40,37 @@ from app.services.video import FrameSampler, OpenCVFrameSampler
 
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 
+T = TypeVar("T")
 
-@lru_cache
+
+def built_once(build: Callable[..., T]) -> Callable[..., T]:
+    """`lru_cache`, with the building done by one thread at a time.
+
+    A cache alone is not enough for an object everybody must share. `lru_cache` holds no
+    lock while its function runs, and a sync dependency runs in the thread pool: requests
+    that arrive together before the first call has finished each build their own object,
+    and all but one are handed something nobody else has. For the inference limiter that
+    was a private semaphore - the concurrency cap not applying to the first burst after a
+    restart, which is when everybody clocks in - and for the engine, the model twice.
+
+    Keeps `cache_clear` (the tests reset these) and is still one function object, which
+    is what `dependency_overrides` is keyed on.
+    """
+    cached = lru_cache(build)
+    lock = threading.RLock()
+
+    @wraps(build)
+    def get(*args: object) -> T:
+        with lock:
+            return cached(*args)
+
+    get.cache_clear = cached.cache_clear  # type: ignore[attr-defined]
+    get.cache_info = cached.cache_info  # type: ignore[attr-defined]
+
+    return get
+
+
+@built_once
 def get_face_engine() -> FaceEngine:
     """The configured engine - one of two, never both and never one *for* the other.
 
@@ -54,17 +85,17 @@ def get_face_engine() -> FaceEngine:
     return OpenCvFaceEngine(settings)
 
 
-@lru_cache
+@built_once
 def get_frame_sampler() -> FrameSampler:
     return OpenCVFrameSampler(get_settings())
 
 
-@lru_cache
+@built_once
 def get_inference_limiter() -> Semaphore:
     return Semaphore(max(1, get_settings().max_concurrent_inferences))
 
 
-@lru_cache
+@built_once
 def limiter_for(requests_per_minute: int) -> FixedWindowLimiter:
     """One limiter per configured rate, shared by every request that uses it.
 
@@ -143,7 +174,7 @@ def get_verification_service(
 VerificationServiceDep = Annotated[VerificationService, Depends(get_verification_service)]
 
 
-@lru_cache
+@built_once
 def get_challenge_service() -> ChallengeService:
     """Cached: it holds the HMAC key, which must not be regenerated per request."""
     return ChallengeService(get_settings())
