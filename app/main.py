@@ -26,7 +26,7 @@ from app.core.logging import configure_logging
 from app.services.ocr.factory import library_problem
 from app.services.ocr.fields.semantic import semantic_problem
 from app.services.ocr.service import sweep_stale_workdirs
-from app.services.speech.providers import stt_provisioning_problem
+from app.services.speech.providers import stt_provisioning_problem, tts_provisioning_problem
 
 logger = logging.getLogger(__name__)
 
@@ -215,6 +215,16 @@ def _start_speech(settings: Settings) -> None:
 
     if settings.stt_enabled:
         _start_stt(settings)
+
+    if settings.tts_enabled and (problem := tts_provisioning_problem(settings)):
+        # STT said at boot what it was missing and TTS said nothing: a runtime without
+        # its provider's library started without a word and answered 503 one synthesis
+        # at a time. Logged, not fatal, for the reason the STT check is.
+        logger.error(
+            "Text-to-speech is enabled but cannot serve: %s. Syntheses will be refused "
+            "with 503 until this is fixed.",
+            problem,
+        )
 
 
 def _start_stt(settings: Settings) -> None:

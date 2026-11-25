@@ -138,3 +138,27 @@ class TtsCapabilities(BaseModel):
 class SpeechCapabilitiesResponse(BaseModel):
     stt: SttCapabilities
     tts: TtsCapabilities
+
+
+# --- /speech/ready ---------------------------------------------------------------------
+
+
+class FeatureReadiness(BaseModel):
+    enabled: bool
+    ready: bool
+    reason: str | None = Field(
+        default=None,
+        description="Null when ready. Otherwise a code: `disabled`, `engine_not_installed`, "
+        "`device_unavailable`, `model_not_provisioned`, `model_not_verified`, "
+        "`engine_failed_to_load`, `voice_not_configured`. Never a path or a library's message: "
+        "this endpoint needs no key.",
+    )
+
+
+class SpeechReadiness(BaseModel):
+    status: str = Field(
+        description="`ready` when at least one feature is enabled and every enabled feature "
+        "could serve a request now; otherwise `not_ready`, with a 503."
+    )
+    stt: FeatureReadiness
+    tts: FeatureReadiness

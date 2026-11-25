@@ -87,6 +87,21 @@ class FasterWhisperEngine:
                 self._failure = (time.monotonic(), exc)
                 raise
 
+    def problem(self) -> str | None:
+        if self._model is not None:
+            return None
+
+        # What only a load can find out - a model the library refuses, a compute type
+        # that passes the check and fails in use - once a request has found it out.
+        if (failure := self._failure) is not None:
+            failed_at, error = failure
+            if time.monotonic() - failed_at < self._settings.stt_load_retry_seconds:
+                return str(error.details.get("reason", "engine_failed_to_load"))
+
+        status = provisioning_status(self._settings)
+
+        return None if status is None else status.reason
+
     def _refuse_if_it_just_failed(self) -> None:
         """Answer with the last failure instead of loading again, for a short while.
 

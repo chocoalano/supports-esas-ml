@@ -67,6 +67,15 @@ class SpeechToTextEngine(Protocol):
 
     def load(self) -> None: ...
 
+    def problem(self) -> str | None:
+        """Why this engine could not transcribe right now, as a reason code - or None.
+
+        For the readiness probe, so: configuration and the filesystem only. No model
+        is loaded, nothing is downloaded, and what comes back is a code a caller with
+        no key may read (`model_not_provisioned`), never a path or a library's words.
+        Blocking, if briefly: called from a worker thread.
+        """
+
     def transcribe(self, audio: AudioSamples, options: TranscribeOptions) -> Transcript:
         """Blocking. Loads the model on first use. Runs in a worker thread.
 

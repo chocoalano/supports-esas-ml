@@ -63,6 +63,13 @@ class TextToSpeechEngine(Protocol):
 
     name: str
 
+    def problem(self) -> str | None:
+        """Why this engine could not synthesise right now, as a reason code - or None.
+
+        For the readiness probe: what can be known without asking the provider. Whether
+        a remote provider is up is not something a probe may find out by calling it.
+        """
+
     def stream(self, request: SynthesisRequest) -> AsyncIterator[bytes]:
         """Yield MP3 bytes as the provider produces them. Network-bound: no thread."""
 

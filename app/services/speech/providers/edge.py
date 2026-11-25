@@ -11,7 +11,9 @@ arrive here as integers and are formatted here.
 
 from __future__ import annotations
 
+import importlib.util
 import logging
+import sys
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 
@@ -33,6 +35,9 @@ class EdgeTtsEngine:
         # cancelled stream cannot finish closing its socket - so it is the
         # backstop for a provider that trickles, not the usual path.
         self._socket_timeout = max(1, int(settings.tts_timeout_seconds / 2))
+
+    def problem(self) -> str | None:
+        return None if library_installed() else "engine_not_installed"
 
     async def stream(self, request: SynthesisRequest) -> AsyncIterator[bytes]:
         try:
@@ -65,3 +70,19 @@ class EdgeTtsEngine:
                 # the audio is ours to return.
                 if chunk["type"] == "audio" and chunk.get("data"):
                     yield chunk["data"]
+
+
+def library_installed() -> bool:
+    """Whether `import edge_tts` would succeed - found out without importing it.
+
+    A probe must not be what first loads a provider's library, and its HTTP client
+    with it. A module already in `sys.modules` answers for itself (None there is how
+    an import is blocked); otherwise the import system is asked where it would look.
+    """
+    if "edge_tts" in sys.modules:
+        return sys.modules["edge_tts"] is not None
+
+    try:
+        return importlib.util.find_spec("edge_tts") is not None
+    except (ImportError, ValueError):
+        return False

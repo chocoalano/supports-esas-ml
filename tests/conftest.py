@@ -451,9 +451,14 @@ class FakeSttEngine:
         self.calls: list[TranscribeOptions] = []
         #: What the engine was handed: the decoded samples, never a file.
         self.heard: list[AudioSamples] = []
+        #: The reason code `problem()` answers the readiness probe with; None is ready.
+        self.unready: str | None = None
 
     def is_loaded(self) -> bool:
         return self.loads > 0
+
+    def problem(self) -> str | None:
+        return self.unready
 
     def load(self) -> None:
         if not self.loads:
@@ -490,6 +495,10 @@ class FakeTtsEngine:
         self.peak = 0
         #: Streams that ran their cleanup - i.e. were closed, not abandoned.
         self.closed = 0
+        self.unready: str | None = None
+
+    def problem(self) -> str | None:
+        return self.unready
 
     async def stream(self, request: SynthesisRequest) -> AsyncIterator[bytes]:
         self.requests.append(request)
