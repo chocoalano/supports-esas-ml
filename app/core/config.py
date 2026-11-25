@@ -35,7 +35,7 @@ class RuntimeRole(str, Enum):
     #: never heard of this setting keeps doing exactly what it did.
     FACE = "face"
     #: Speech only. Face and Liveness are not mounted at all, so a request
-    #: routed here by mistake is a 404 - not InsightFace and OpenCV loading
+    #: routed here by mistake is a 404 - not the face engine and OpenCV loading
     #: into the process that already holds PyAV (two FFmpeg builds, one
     #: address space).
     SPEECH = "speech"
@@ -281,13 +281,19 @@ class Settings(BaseSettings):
     rate_limit_per_minute: int = 60
 
     # --- Face engine ---------------------------------------------------------
+    #: The next three are read by the legacy provider (`face_provider=insightface`) and by
+    #: nothing else; the default provider's files are `face_model_dir`. Present in a
+    #: configuration that names no provider, they say it was written for the old engine
+    #: (`face_readiness`).
+    #:
     #: InsightFace model pack. `buffalo_l` = ArcFace R100 (best), `buffalo_s` = lighter.
     model_pack: str = "buffalo_l"
     #: Root dir for downloaded ONNX models (~/.insightface by default).
     model_root: str | None = None
     #: -1 = CPU, >= 0 = CUDA device id.
     ctx_id: int = -1
-    #: Detector input size (square). Lower = faster, misses small faces.
+    #: Detector input size: the longest side a picture is shrunk to for YuNet, a square of
+    #: this size for the legacy provider. Lower = faster, misses small faces.
     det_size: int = 640
     #: Minimum detector confidence for a face to be used at all.
     min_det_score: float = 0.55
@@ -304,8 +310,9 @@ class Settings(BaseSettings):
     inference_queue_timeout_seconds: float = Field(default=20.0, ge=0, allow_inf_nan=False)
     #: Load the model at startup instead of on first request.
     warm_up_on_startup: bool = True
-    #: Load the 68-point landmark model. Required by the liveness endpoints;
-    #: turn it off to save memory if you only need similarity scoring.
+    #: Legacy provider only: load its 68-point landmark model, which `blink` and
+    #: `open_mouth` are measured on (head turns and nods need only the five keypoints
+    #: every detection has). The default provider has no such model and never reads this.
     enable_landmarks: bool = True
     #: Which engine detects and embeds faces. `opencv_sface` is OpenCV's YuNet + SFace (the default,
     #: and the only one with a pinned, verified model set); `insightface` is the engine this service

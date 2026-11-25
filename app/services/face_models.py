@@ -12,7 +12,6 @@ Nothing in this module imports OpenCV or touches the network.
 from __future__ import annotations
 
 import hashlib
-import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -145,11 +144,6 @@ def model_dir_problems(directory: Path | str | None, *, deep: bool = True) -> li
         )
 
     return problems
-
-
-def manifest(directory: Path | str) -> dict:
-    """The record `scripts/provision_face_models.py` leaves next to the files."""
-    return json.loads((Path(directory).expanduser() / MANIFEST_NAME).read_text())
 
 
 def describe() -> dict:

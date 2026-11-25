@@ -1,6 +1,6 @@
 """Dependency wiring.
 
-Heavy objects (the ONNX session, the frame sampler, the concurrency limiter) are
+Heavy objects (the face engine, the frame sampler, the concurrency limiter) are
 process-wide singletons; the service that ties them together is resolved through
 `Depends` so tests can override any single piece.
 """

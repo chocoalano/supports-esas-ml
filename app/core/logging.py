@@ -19,5 +19,6 @@ def configure_logging(level: str = "INFO") -> None:
     root.addHandler(handler)
     root.setLevel(level.upper())
 
-    # InsightFace / onnxruntime are chatty on first load.
+    # onnxruntime is chatty on first load. It is what the legacy face provider
+    # (InsightFace) and the OCR semantic model run on; the default face engine is OpenCV.
     logging.getLogger("onnxruntime").setLevel(logging.WARNING)
