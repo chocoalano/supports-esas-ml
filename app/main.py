@@ -17,7 +17,11 @@ from app.api.deps import (
     get_face_engine,
     get_ocr_engine,
     get_semantic_scorer,
+    get_speech_telemetry,
     get_stt_engine,
+    get_stt_limiter,
+    get_tts_engine,
+    get_tts_limiter,
 )
 from app.api.routes import health, liveness, ocr, ocr_fields, speech, verify
 from app.core.config import RuntimeRole, Settings, get_settings, ocr_profile_overrides
@@ -212,6 +216,20 @@ def _start_speech(settings: Settings) -> None:
             "FSA_TTS_ENABLED are both off: every speech request will be refused with 503.",
             settings.runtime_role.value,
         )
+
+    # The process-wide singletons, built here on one thread. They are `lru_cache`d and
+    # resolved as dependencies on worker threads, and `lru_cache` holds no lock while it
+    # builds: two first requests arriving together each got an engine and a semaphore of
+    # their own - a model loaded twice, or a limit of one slot that admitted two. Cheap,
+    # all of them: an engine object imports nothing and loads nothing until it is used.
+    # Only for what is switched on - a disabled feature builds nothing, here as anywhere.
+    get_speech_telemetry()
+    if settings.stt_enabled:
+        get_stt_engine()
+        get_stt_limiter()
+    if settings.tts_enabled:
+        get_tts_engine()
+        get_tts_limiter()
 
     if settings.stt_enabled:
         _start_stt(settings)

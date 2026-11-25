@@ -28,7 +28,9 @@ from app.api.deps import (
     get_face_engine,
     get_frame_sampler,
     get_inference_limiter,
+    get_stt_engine,
     get_stt_limiter,
+    get_tts_engine,
     get_tts_limiter,
 )
 from app.core.config import Settings, get_settings
@@ -467,6 +469,47 @@ def test_racing_loads_build_the_model_once(monkeypatch, settings):
 
     assert len(whisper.constructed) == 1
     assert engine.is_loaded()
+
+
+def test_the_speech_singletons_exist_before_the_first_request_can_race_for_them(monkeypatch):
+    """`lru_cache` does not hold a lock while it builds: two first requests arriving together
+    each build their own engine and their own semaphore, and the one that loses is used once
+    and dropped - a second model loaded, or a slot limit of one that admitted two. Built at
+    startup, on one thread, there is nothing left to race for."""
+    install_faster_whisper(monkeypatch)
+    install_edge_tts(monkeypatch)
+    monkeypatch.setenv("FSA_RUNTIME_ROLE", "speech")
+    monkeypatch.setenv("FSA_STT_ENABLED", "true")
+    monkeypatch.setenv("FSA_TTS_ENABLED", "true")
+    get_settings.cache_clear()
+    singletons = (
+        get_stt_engine,
+        get_stt_limiter,
+        get_tts_engine,
+        get_tts_limiter,
+        deps.get_speech_telemetry,
+    )
+
+    with TestClient(create_app()):
+        built = [provider.cache_info().currsize for provider in singletons]
+
+    assert built == [1, 1, 1, 1, 1]
+
+
+def test_nothing_is_built_at_startup_for_a_feature_that_is_off(monkeypatch):
+    install_faster_whisper(monkeypatch)
+    monkeypatch.setenv("FSA_RUNTIME_ROLE", "speech")
+    monkeypatch.setenv("FSA_STT_ENABLED", "true")
+    monkeypatch.setenv("FSA_TTS_ENABLED", "false")
+    get_settings.cache_clear()
+
+    with TestClient(create_app()):
+        built = {
+            "stt": get_stt_engine.cache_info().currsize + get_stt_limiter.cache_info().currsize,
+            "tts": get_tts_engine.cache_info().currsize + get_tts_limiter.cache_info().currsize,
+        }
+
+    assert built == {"stt": 2, "tts": 0}
 
 
 def test_catalogue_endpoints_touch_no_engine_and_no_network(monkeypatch, speech_settings):
