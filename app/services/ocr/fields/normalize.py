@@ -63,11 +63,46 @@ _TIME_TO_DATE = re.compile(r"\s*,?\s*(?:(?:tanggal|tgl\.?|on)\s+)?", re.I)
 _ZONE = re.compile(r"\s*(Z|[+-]\d{2}:?\d{2}|WIB|WITA|WIT|UTC|GMT)(?![A-Za-z])", re.I)
 _ZONES = {"WIB": 7, "WITA": 8, "WIT": 9, "UTC": 0, "GMT": 0, "Z": 0}
 
-_CURRENCY = re.compile(r"(?<![A-Za-z])(rp\.?|idr|us\$|usd|s\$|sgd|\$|£|gbp|€|eur|myr)", re.I)
+#: A currency marker stands on its own: `Rp`, `Rp.`, `Rp5.000`, `USD` - not the `rp` of `rpm`.
+_CURRENCY = re.compile(
+    r"(?<![A-Za-z])(rp\.?|idr|us\$|usd|s\$|sgd|\$|£|gbp|€|eur|myr)(?![A-Za-z])", re.I
+)
 _CURRENCY_STYLE = {"rp": "id", "rp.": "id", "idr": "id", "usd": "en", "us$": "en", "$": "en",
                    "£": "en", "gbp": "en", "s$": "en", "sgd": "en"}  # fmt: skip
-_NUMBER = re.compile(r"(?<![\w.,])([-+]?)(\(?)(\d+(?:[.,]\d+)*)(\)?)")
+#: What a minus is printed as: the hyphen of a keyboard, the minus sign of a text layer, the en
+#: dash an engine reads either of them as, and their small and full-width forms.
+MINUS_SIGNS = "-\u2212\u2013\ufe63\uff0d"
+_DASHES = MINUS_SIGNS + "\u2014\u2012"
+_NUMBER = re.compile(rf"(?<![\w.,])([{MINUS_SIGNS}+]?)(\(?)(\d+(?:[.,]\d+)*)(\)?)")
 _TRAILING_DASH = re.compile(r"[,.]-{1,2}\s*$")
+#: What may be glued to the end of a number and leave it a number: a percent sign, a unit (see
+#: `_UNITS`), `/kg`, and the punctuation of the sentence it stands in.
+_GLUED = re.compile(r"[%\u2030]?/?(?P<unit>[^\W\d_]+[23\u00b2\u00b3]?)?[.,;:!?)\]]*")
+#: Units that say what was counted or measured, and nothing about how much of it there is.
+_UNITS = frozenset(
+    {"kg", "g", "gr", "gram", "mg", "ons", "ton", "kwintal", "l", "lt", "ltr", "liter", "litre",
+     "ml", "cc", "cm", "mm", "km", "m2", "m3", "m\u00b2", "m\u00b3", "ha", "pcs", "pc", "bh",
+     "buah", "biji", "unit", "x", "pax", "org", "orang", "hr", "hari", "jam", "mnt", "menit",
+     "dtk", "detik", "thn", "th", "tahun", "bln", "bulan", "mgg", "minggu", "lbr", "lembar",
+     "dus", "box", "pak", "pack", "set", "btl", "botol", "sak", "zak", "roll", "rol", "kali",
+     "ekor", "batang", "butir", "porsi", "kaleng", "karton", "ikat", "pasang", "psg", "tablet",
+     "kapsul", "strip", "tube", "galon", "watt", "kwh", "va", "volt", "gb", "mb", "kb", "tb",
+     "mbps", "hz", "khz", "mhz", "rpm", "dpi", "px", "pt", "inch", "inci", "ft", "oz", "lb",
+     "lbs", "pct", "persen", "percent", "items", "item", "units", "days", "hours", "years",
+     "months", "people", "persons", "sheets", "pages", "halaman", "hal", "lantai", "kamar"}
+)  # fmt: skip
+#: Words that say how much the figure before them really is. `1,5 juta` is not one and a half,
+#: and working out what it is would be arithmetic on a reading: the value is left to a person.
+_MAGNITUDES = frozenset(
+    {"ribu", "rb", "ribuan", "juta", "jt", "jutaan", "miliar", "milyar", "milyard", "miliaran",
+     "triliun", "trilyun", "ratus", "ratusan", "puluh", "puluhan", "belas", "lusin", "kodi",
+     "gros", "gross", "rim", "thousand", "thousands", "million", "millions", "mio", "mn",
+     "billion", "billions", "bn", "trillion", "hundred", "hundreds", "dozen", "dozens", "lakh",
+     "crore", "k"}
+)  # fmt: skip
+#: One capital after an amount of money: `Rp 5 M`, `USD 2 B`.
+_MONEY_MAGNITUDES = frozenset({"k", "m", "b", "t", "mm"})
+_NEXT_WORD = re.compile(r"\s*([^\W\d_]+)")
 
 TRUE_WORDS = {"ya", "yes", "y", "true", "benar", "ada", "aktif", "betul"}
 FALSE_WORDS = {"tidak", "no", "n", "false", "salah", "nonaktif", "tidak ada", "bukan"}
@@ -383,6 +418,11 @@ def _decimal(text: str) -> Decimal:
 
 
 def parse_number(spec: FieldSpec, text: str, ctx: Context) -> Decimal:
+    """The one number in `text`, with its sign - or the reason it cannot be read as one.
+
+    What is read is the figure as it is printed: nothing glued to it but a unit, no word after it
+    that changes how much it is (`juta`, `lusin`), and a sign only where the page shows which.
+    """
     stripped = _TRAILING_DASH.sub("", text.strip())
     currency = None
     marker = _CURRENCY.search(stripped)
@@ -396,11 +436,61 @@ def parse_number(spec: FieldSpec, text: str, ctx: Context) -> Decimal:
     if len(tokens) > 1:
         raise ValueRejected("multiple_numbers")
 
-    sign, opening, digits, closing = tokens[0].groups()
+    token = tokens[0]
+    sign, opening, digits, closing = token.groups()
+    after = stripped[token.end() :]
+    minus_after = after[:1] in MINUS_SIGNS and after[:1] != "" and not after[1:].strip()
+    if not minus_after:
+        _only_a_unit_follows(after, money=marker is not None)
+
     magnitude = _digits_to_decimal(digits, _style(spec, ctx, currency))
-    negative = sign == "-" or bool(opening and closing)
+
+    # A dash standing apart in front (`- 5`, `— 5`) is a minus, a bullet or a separator; one
+    # glued on that is not a minus (`—5`) is no better. Neither is dropped, neither is believed.
+    lead = stripped[: token.start()].strip()
+    if lead and all(ch in _DASHES for ch in lead):
+        raise ValueRejected("ambiguous_sign")
+
+    minus_before = sign != "" and sign in MINUS_SIGNS
+    if minus_before and minus_after:
+        raise ValueRejected("ambiguous_sign")
+
+    bracketed = bool(opening and closing)
+    if bracketed and not minus_before and not minus_after:
+        # `(1.500,25)` is how a ledger writes a negative. `(2024)` under `Tahun` is a year in
+        # brackets: for a bare whole number nothing says which, so it is neither.
+        amount = marker is not None or spec.type != "integer" or not digits.isdigit()
+        if not amount:
+            raise ValueRejected("ambiguous_parentheses")
+
+    negative = minus_before or minus_after or bracketed
 
     return -magnitude if negative else magnitude
+
+
+def _only_a_unit_follows(after: str, *, money: bool) -> None:
+    """Refuse a figure that is part of something else, or that a following word resizes.
+
+    `1e5`, `0x1F`, `12A`, `1..2`: the digits are cut out of a longer token, and reading them alone
+    is reading something the page does not say. `1,5 juta`, `2 lusin`, `Rp 5 M`: the figure is
+    there, and so is a word that says it is not the amount.
+    """
+    glued = re.match(r"\S*", after).group()
+    shape = _GLUED.fullmatch(glued)
+    if shape is None:
+        raise ValueRejected("not_a_number")
+
+    unit = (shape["unit"] or "").casefold()
+    if unit in _MAGNITUDES:
+        raise ValueRejected("magnitude_word")
+    if unit and unit not in _UNITS:
+        raise ValueRejected("not_a_number")
+
+    following = _NEXT_WORD.match(after[len(glued) :]) if not unit else None
+    word = following[1] if following else ""
+    resizes_money = money and word.isupper() and word.casefold() in _MONEY_MAGNITUDES
+    if word.casefold() in _MAGNITUDES or resizes_money:
+        raise ValueRejected("magnitude_word")
 
 
 def coerce_number(spec: FieldSpec, number: Decimal) -> Any:

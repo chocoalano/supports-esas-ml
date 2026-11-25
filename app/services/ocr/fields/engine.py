@@ -33,6 +33,7 @@ from app.services.ocr.fields.matcher import (
     phrases,
 )
 from app.services.ocr.fields.normalize import (
+    MINUS_SIGNS,
     Context,
     ValueRejected,
     date_order_of,
@@ -83,7 +84,7 @@ _SEPARATORS = " \t,;/|:-–—"
 _RATE_WORDS = frozenset(
     {"rate", "persen", "percent", "percentage", "pct", "tarif", "bunga", "interest", "diskon"}
 )
-_NUMBER_TOKEN = re.compile(r"(?<![\w.,])[-+]?\d[\d.,]*")
+_NUMBER_TOKEN = re.compile(rf"(?<![\w.,])[{MINUS_SIGNS}+]?\d[\d.,]*")
 _NUMBER_STYLE_TOKEN = re.compile(r"\d{1,3}(?:[.,]\d{3})+(?:[.,]\d+)?|\d+[.,]\d+")
 
 
