@@ -234,6 +234,31 @@ def test_a_page_with_nothing_to_measure_is_left_alone(name):
     assert imaging.estimate_skew(pages[name]) == 0.0
 
 
+@pytest.mark.parametrize("shape", [(2000, 1), (1, 2000), (1700, 1), (20000, 10), (9000, 5)])
+def test_a_strip_far_longer_than_it_is_wide_is_left_alone_and_never_crashes(shape):
+    """Shrinking the long side to 800 pixels used to round the short side to zero - a 1 x 2000
+    PNG of 101 bytes, or a PDF page one point wide - and OpenCV's assertion was a 500."""
+    strip = np.full(shape, 255, np.uint8)
+    strip[::7] = 0  # some ink, so the measuring is not skipped for want of any
+
+    assert imaging.estimate_skew(strip) == 0.0
+    level, inverse = imaging.deskew(strip)
+    assert level is strip and inverse is None
+
+
+def test_a_picture_with_no_pixels_is_not_measured_or_stretched():
+    nothing = np.zeros((0, 40), np.uint8)
+
+    assert imaging.estimate_skew(nothing) == 0.0
+    assert imaging.prepare(nothing) is nothing
+
+
+def test_a_second_look_shrunk_to_nothing_is_no_crop_rather_than_a_crash():
+    page = np.full((400, 400), 255, np.uint8)
+
+    assert imaging.crop_for_reread(page, Box(0.1, 0.1, 0.01, 0.01), 0.05) is None
+
+
 def test_deskewing_a_level_page_returns_it_unchanged():
     page = samples.render_text(LINES)
 

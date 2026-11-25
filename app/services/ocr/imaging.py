@@ -113,6 +113,9 @@ def prepare(gray: np.ndarray) -> np.ndarray:
     single stray dark speck makes a faded page look normal, and the page is then left as it
     is: the safe way to be wrong.
     """
+    if gray.size == 0:
+        return gray
+
     low, high = int(gray.min()), int(gray.max())
     if high - low >= LOW_CONTRAST_RANGE or high <= low:
         return gray
@@ -145,6 +148,12 @@ MIN_SKEW = 0.4
 #: to measure is left exactly as it is.
 MIN_SKEW_GAIN = 2.0
 MIN_SKEW_PEAK = 8.0
+#: The short side of the shrunken copy the angle is searched on must be at least this many
+#: pixels. Shrinking keeps the proportions, so a strip far longer than it is wide - a 1 x 2000
+#: PNG, a PDF page one point across - would be left with a short side of no pixels at all, which
+#: OpenCV answers with an assertion (and the request with a 500). A few pixels hold no rows of
+#: text to measure a tilt from either, so such a picture is level by definition.
+MIN_SKEW_SIDE = 8
 
 
 def estimate_skew(gray: np.ndarray) -> float:
@@ -156,7 +165,13 @@ def estimate_skew(gray: np.ndarray) -> float:
     """
     import cv2
 
+    if gray.size == 0:
+        return 0.0
+
     scale = 800.0 / max(gray.shape)
+    if scale < 1 and min(gray.shape) * scale < MIN_SKEW_SIDE:
+        return 0.0
+
     small = (
         cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
         if scale < 1
@@ -325,11 +340,11 @@ def crop_for_reread(
         return None
 
     piece = np.ascontiguousarray(gray[y0:y1, x0:x1])
-    enlarged = cv2.resize(
-        piece,
-        (round(piece.shape[1] * scale), round(piece.shape[0] * scale)),
-        interpolation=cv2.INTER_CUBIC,
-    )
+    size = (round(piece.shape[1] * scale), round(piece.shape[0] * scale))
+    if min(size) < 1:  # a scale that leaves no pixel: nothing to read, and OpenCV would assert
+        return None
+
+    enlarged = cv2.resize(piece, size, interpolation=cv2.INTER_CUBIC)
 
     return cv2.copyMakeBorder(
         enlarged, border, border, border, border, cv2.BORDER_CONSTANT, value=255

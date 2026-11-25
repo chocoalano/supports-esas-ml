@@ -12,6 +12,7 @@ import os
 import re
 import stat
 
+import numpy as np
 import pytest
 
 from app.api.deps import get_ocr_engine
@@ -524,6 +525,17 @@ def test_a_page_turned_by_the_pdf_is_read_as_displayed(ocr_client, ocr_engine):
 
     # Displayed landscape - 792 pt wide, 612 tall - so wider than tall.
     assert ocr_engine.reads[0][1] == pytest.approx((2550, 3300), abs=1)
+
+
+@pytest.mark.parametrize("size", [(1, 2000), (2000, 1), (5, 9000)])
+def test_a_picture_that_is_all_length_is_a_page_with_no_text_not_a_500(ocr_client, size):
+    """A 101-byte PNG one pixel wide used to take the request down with OpenCV's assertion."""
+    strip = np.full(size[::-1], 255, np.uint8)
+
+    response = post_document(ocr_client, samples.png(strip), "strip.png", "image/png")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["data"][0]["status"] == "no_text"
 
 
 # -- text inside pictures on a page that also has text ------------------------------------------

@@ -28,6 +28,7 @@ from app.core.errors import (
     OcrEngineFailedError,
     OcrEngineUnavailableError,
     OcrLanguageDataMissingError,
+    PayloadTooLargeError,
 )
 from app.services.ocr.engine import EngineReadiness
 from app.services.ocr.types import RawWord, RotationEstimate
@@ -49,6 +50,10 @@ SEGMENTATION_MODES = frozenset({3, 6, 7, 8})
 #: How long the list of installed languages is trusted. Provisioning one is rare and the next
 #: request after it should see it, so this is short.
 LANGUAGE_CACHE_SECONDS = 30.0
+#: The longest side Tesseract accepts: it keeps coordinates in 16 bits and answers anything
+#: longer with "Image too large". A limit on the *side*, which no pixel-count limit implies - a
+#: page one point wide and 200 inches long is 5 x 60000 pixels.
+MAX_IMAGE_SIDE = 32_767
 
 
 class TesseractEngine:
@@ -160,6 +165,8 @@ class TesseractEngine:
                 raise OcrEngineFailedError("Invalid language code.")
         if psm not in SEGMENTATION_MODES:  # an integer from this list, never text from a caller
             raise OcrEngineFailedError("Invalid segmentation mode.")
+        if max(image.shape) > MAX_IMAGE_SIDE:
+            raise _too_long()
 
         command = [
             "-l",
@@ -180,6 +187,9 @@ class TesseractEngine:
         return parse_tsv(out.decode("utf-8", errors="replace"), image.shape[1], image.shape[0])
 
     def detect_rotation(self, image: np.ndarray, deadline: Deadline) -> RotationEstimate | None:
+        if max(image.shape) > MAX_IMAGE_SIDE:
+            return None  # the reading that follows says why; this only cannot tell
+
         command = ["--psm", "0", "-l", "osd", *self._tessdata()]
         code, out, _ = self._run(command, _encode(image), deadline)
         if code != 0:
@@ -279,8 +289,19 @@ class TesseractEngine:
                 details={"reason": "language_data_missing"},
             )
 
+        if "Image too large" in text:  # a build with another limit than the one checked above
+            raise _too_long()
+
         logger.error("Tesseract failed (exit %d)", code)
         raise OcrEngineFailedError("The OCR engine could not read this document.")
+
+
+def _too_long() -> PayloadTooLargeError:
+    return PayloadTooLargeError(
+        f"A page is longer than {MAX_IMAGE_SIDE} pixels on one side, which is more than the OCR "
+        "engine reads.",
+        details={"limit": "image_side_pixels", "max": MAX_IMAGE_SIDE},
+    )
 
 
 def _encode(image: np.ndarray) -> bytes:

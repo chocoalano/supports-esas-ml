@@ -30,6 +30,7 @@ from app.core.errors import (
     OcrEngineFailedError,
     OcrEngineUnavailableError,
     OcrLanguageDataMissingError,
+    PayloadTooLargeError,
     ProcessingTimeoutError,
 )
 from app.services.ocr.lifecycle import Deadline
@@ -90,6 +91,9 @@ FAKE = textwrap.dedent(
     elif mode == "crash":
         sys.stderr.write("Segmentation fault while reading: Rahasia Dokumen 31740101\\n")
         sys.exit(139)
+    elif mode == "image_too_large":
+        sys.stderr.write("Image too large: (5, 60000)\\nError during processing.\\n")
+        sys.exit(1)
     elif mode == "too_few":
         sys.stderr.write("Too few characters. Skipping this page\\n")
         sys.exit(1)
@@ -375,6 +379,33 @@ def test_a_crash_is_a_controlled_error_that_does_not_repeat_what_the_engine_said
 
     assert "Rahasia" not in str(refusal.value) and "31740101" not in str(refusal.value)
     assert "Rahasia" not in caplog.text and "31740101" not in caplog.text  # nor in the log
+
+
+@pytest.mark.parametrize("shape", [(40_000, 5), (5, 32_768)])
+def test_a_picture_longer_than_the_engine_takes_is_a_size_limit_and_is_not_even_started(
+    fake, tmp_path, shape
+):
+    """Tesseract refuses a side over 32767 pixels ("Image too large"). A PDF page one point wide
+    and 200 inches long renders to 5 x 60000 - far under any pixel-count limit - and the request
+    was a 500 `ocr_engine_failed`."""
+    fake.mode("tsv", SAMPLE_TSV)
+    engine = engine_for(fake, tmp_path)
+
+    with pytest.raises(PayloadTooLargeError) as refusal:
+        engine.recognize(np.full(shape, 255, np.uint8), ("eng",), Deadline(10))
+
+    assert refusal.value.details == {"limit": "image_side_pixels", "max": 32_767}
+    assert engine.detect_rotation(np.full(shape, 255, np.uint8), Deadline(10)) is None
+    assert fake.calls() == []
+
+
+def test_an_engine_that_says_the_picture_is_too_large_is_believed(fake, tmp_path):
+    fake.mode("image_too_large")
+
+    with pytest.raises(PayloadTooLargeError) as refusal:
+        engine_for(fake, tmp_path).recognize(PICTURE, ("eng",), Deadline(10))
+
+    assert refusal.value.details["limit"] == "image_side_pixels"
 
 
 def test_a_binary_that_does_not_exist_is_the_engine_being_unavailable(tmp_path):
