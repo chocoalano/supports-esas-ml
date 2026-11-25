@@ -233,10 +233,33 @@ class Options:
     reference_date: date | None = None
 
 
+#: How much of a caller's own text an error says back to it.
+MAX_ECHO = 200
+
+
+def _printable(text: str, limit: int = MAX_ECHO) -> str:
+    """A caller's text as it may be said back in an error: cut short, and writable.
+
+    JSON can spell a lone surrogate (`"\\ud800"`) and UTF-8 cannot carry one: echoed as it came,
+    it turned the refusal into a 500 while the refusal was being written.
+    """
+    return "".join("\ufffd" if "\ud800" <= ch <= "\udfff" else ch for ch in text[:limit])
+
+
+def _writable(tree: Any) -> bool:
+    """Can everything in the parsed JSON be written as UTF-8? Not with a lone surrogate in it."""
+    try:
+        json.dumps(tree, ensure_ascii=False).encode("utf-8")
+    except (UnicodeEncodeError, ValueError, RecursionError):
+        return False
+
+    return True
+
+
 def _refuse(reason: str, path: str = "", message: str | None = None) -> InvalidSchemaError:
     return InvalidSchemaError(
         message or "The field schema is outside what this service reads.",
-        details={"reason": reason, "path": path},
+        details={"reason": reason, "path": _printable(path)},
     )
 
 
@@ -274,6 +297,9 @@ def parse_schema(raw: str | bytes, limits: Limits) -> SchemaSpec:
         raise _refuse("root_not_object")
     if not tree:
         raise _refuse("empty_schema")
+    if not _writable(tree):
+        # in a name, an alias, a description, an enum value: wherever it is, it is not text
+        raise _refuse("invalid_text")
 
     counter = _Counter(limits)
     children = _object_fields(tree, "", 0, counter)
@@ -303,12 +329,13 @@ def parse_options(raw: str | None) -> Options:
     if unknown:
         raise InvalidOptionsError(
             "options contains a key this service does not read.",
-            details={"reason": "unknown_option", "option": str(unknown[0])[:40]},
+            details={"reason": "unknown_option", "option": _printable(str(unknown[0]), 40)},
         )
 
     def choice(key: str, allowed: set[str], default: str | None) -> str | None:
         value = data.get(key, default)
-        if value is not default and value not in allowed:
+        # a list or an object is not one of the words, and cannot even be looked up among them
+        if value is not default and (not isinstance(value, str) or value not in allowed):
             raise InvalidOptionsError(
                 f"{key} is not one of {sorted(allowed)}.",
                 details={"reason": "invalid_option", "option": key},
@@ -532,6 +559,8 @@ def _descriptor(node: dict, name: str, path: str, depth: int, counter: _Counter)
 
 
 def _format(canonical: str, value: Any, path: str) -> str:
+    if not isinstance(value, str):
+        raise _refuse("unsupported_format", path)
     if canonical in ("date", "datetime"):
         if value not in DATE_FORMATS:
             raise _refuse("unsupported_format", path)
@@ -625,7 +654,7 @@ def _derive(node: Any, path: str) -> Derive:
         raise _refuse("unsupported_keyword", path)
 
     operation = node.get("operation")
-    if operation not in DERIVE_OPERATIONS:
+    if not isinstance(operation, str) or operation not in DERIVE_OPERATIONS:
         raise _refuse("unsupported_operation", path)
 
     if operation.startswith("duration_"):
