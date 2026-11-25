@@ -56,7 +56,7 @@ def verify_offline(settings) -> dict:
     """Run in a child with HF_HUB_OFFLINE=1, so nothing it does can reach the network."""
     import time
 
-    from app.services.speech.audio import inspect_audio
+    from app.services.speech.audio import decode_audio
     from app.services.speech.providers.faster_whisper import (
         FasterWhisperEngine,
         provisioning_problem,
@@ -74,8 +74,9 @@ def verify_offline(settings) -> dict:
     with tempfile.TemporaryDirectory() as directory:
         clip = Path(directory) / "tone"
         write_tone(clip)
-        inspect_audio(clip, max_seconds=settings.stt_max_audio_seconds)
-        engine.transcribe(clip, TranscribeOptions(language=settings.stt_default_language))
+        # As a request runs it: decoded once by the service, and the samples handed over.
+        decoded = decode_audio(clip, max_seconds=settings.stt_max_audio_seconds)
+        engine.transcribe(decoded.audio, TranscribeOptions(language=settings.stt_default_language))
 
     return {"load_seconds": round(loaded, 2)}
 

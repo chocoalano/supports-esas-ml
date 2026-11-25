@@ -38,7 +38,12 @@ from app.services.speech.providers.faster_whisper import FasterWhisperEngine
 from app.services.speech.stt import TranscribeOptions
 from tests import audio_samples
 from tests.conftest import API_KEY, MP3_FRAME, build_files
-from tests.speech_stubs import block_imports, install_edge_tts, install_faster_whisper
+from tests.speech_stubs import (
+    a_second_of_audio,
+    block_imports,
+    install_edge_tts,
+    install_faster_whisper,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -527,10 +532,10 @@ def test_faster_whisper_is_configured_from_settings(monkeypatch, settings, tmp_p
             "stt_vad_filter": True,
         }
     )
-    clip = tmp_path / "clip"
-    clip.write_bytes(audio_samples.wav())
 
-    transcript = FasterWhisperEngine(configured).transcribe(clip, TranscribeOptions(language=None))
+    transcript = FasterWhisperEngine(configured).transcribe(
+        a_second_of_audio(), TranscribeOptions(language=None)
+    )
 
     # Resolved by name into the model root, then loaded from the resolved path.
     assert whisper.resolved == [("base", False, str(tmp_path))]
@@ -546,11 +551,11 @@ def test_faster_whisper_is_configured_from_settings(monkeypatch, settings, tmp_p
 
 def test_faster_whisper_refuses_a_language_the_model_lacks(monkeypatch, settings, tmp_path):
     install_faster_whisper(monkeypatch)
-    clip = tmp_path / "clip"
-    clip.write_bytes(audio_samples.wav())
 
     with pytest.raises(LanguageNotSupportedError):
-        FasterWhisperEngine(settings).transcribe(clip, TranscribeOptions(language="xx"))
+        FasterWhisperEngine(settings).transcribe(
+            a_second_of_audio(), TranscribeOptions(language="xx")
+        )
 
 
 def test_edge_gets_integers_formatted_by_us_and_returns_only_audio(monkeypatch, speech_settings):

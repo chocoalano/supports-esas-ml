@@ -23,7 +23,7 @@ from app.services.speech.providers.faster_whisper import (
 from app.services.speech.stt import TranscribeOptions
 from tests import audio_samples
 from tests.conftest import API_KEY
-from tests.speech_stubs import block_imports, install_faster_whisper
+from tests.speech_stubs import a_second_of_audio, block_imports, install_faster_whisper
 
 
 def speech_runtime(monkeypatch, **env: str) -> TestClient:
@@ -69,10 +69,8 @@ def test_a_model_name_is_never_read_as_a_directory_in_the_working_directory(
     whisper = install_faster_whisper(monkeypatch)
     (tmp_path / "small").mkdir()
     monkeypatch.chdir(tmp_path)
-    clip = tmp_path / "clip"
-    clip.write_bytes(audio_samples.wav())
 
-    FasterWhisperEngine(settings).transcribe(clip, TranscribeOptions(language=None))
+    FasterWhisperEngine(settings).transcribe(a_second_of_audio(), TranscribeOptions(language=None))
 
     assert whisper.resolved == [("small", False, None)]
     ((model, _),) = whisper.constructed
@@ -81,11 +79,9 @@ def test_a_model_name_is_never_read_as_a_directory_in_the_working_directory(
 
 def test_an_absolute_path_is_a_local_model(monkeypatch, settings, tmp_path):
     whisper = install_faster_whisper(monkeypatch)
-    clip = tmp_path / "clip"
-    clip.write_bytes(audio_samples.wav())
     local = settings.model_copy(update={"stt_model": str(tmp_path)})
 
-    FasterWhisperEngine(local).transcribe(clip, TranscribeOptions(language=None))
+    FasterWhisperEngine(local).transcribe(a_second_of_audio(), TranscribeOptions(language=None))
 
     assert whisper.resolved == []
     assert whisper.constructed[0][0] == str(tmp_path)
@@ -176,11 +172,9 @@ def test_the_boot_check_is_skipped_when_stt_is_off(monkeypatch):
 def test_concurrency_is_real_parallelism_in_the_engine(monkeypatch, settings, tmp_path):
     """FSA_STT_MAX_CONCURRENT=4 means four transcriptions run, not three wait."""
     whisper = install_faster_whisper(monkeypatch)
-    clip = tmp_path / "clip"
-    clip.write_bytes(audio_samples.wav())
     wide = settings.model_copy(update={"stt_max_concurrent": 4, "stt_cpu_threads": 2})
 
-    FasterWhisperEngine(wide).transcribe(clip, TranscribeOptions(language=None))
+    FasterWhisperEngine(wide).transcribe(a_second_of_audio(), TranscribeOptions(language=None))
 
     ((_, kwargs),) = whisper.constructed
     assert kwargs["num_workers"] == 4

@@ -153,13 +153,13 @@ def test_a_real_wav_named_like_text_is_accepted(speech_client):
 def test_the_uploaded_name_never_reaches_the_decoder(speech_client, stt_engine, monkeypatch):
     """FFmpeg's probe weighs a file's extension, so the one on disk is not the caller's."""
     seen: list[Path] = []
-    real = audio_module.inspect_audio
+    real = audio_module.decode_audio
 
     def spy(path: Path, **kwargs):
         seen.append(path)
         return real(path, **kwargs)
 
-    monkeypatch.setattr("app.services.speech.stt.inspect_audio", spy)
+    monkeypatch.setattr("app.services.speech.stt.decode_audio", spy)
     post_audio(speech_client, audio_samples.wav(), filename="payload.m3u8")
 
     assert seen and seen[0].suffix == ""
@@ -311,7 +311,7 @@ def test_a_declared_length_over_the_cap_is_refused_without_decoding(
     def must_not_decode(*args, **kwargs):
         raise AssertionError("decoded a file its metadata had already disqualified")
 
-    monkeypatch.setattr(audio_module, "_decoded_seconds", must_not_decode)
+    monkeypatch.setattr(audio_module, "_decode_samples", must_not_decode)
 
     with capped(stt_max_audio_seconds=2.0) as client:
         response = post_audio(client, audio_samples.wav(seconds=6.0))
@@ -404,14 +404,23 @@ def temp_dir(tmp_path, monkeypatch) -> Path:
     return directory
 
 
-def test_the_upload_is_on_disk_for_the_engine_and_gone_after(
-    speech_client, stt_engine, temp_dir
+def test_the_upload_is_on_disk_for_the_decoder_and_gone_after(
+    speech_client, stt_engine, temp_dir, monkeypatch
 ):
-    """#53"""
+    """#53 - the decoder is the one reader of the file now: the engine is handed samples."""
+    on_disk: list[bool] = []
+    real = audio_module.decode_audio
+
+    def spy(path: Path, **kwargs):
+        on_disk.append(path.exists() and path.parent == temp_dir)
+        return real(path, **kwargs)
+
+    monkeypatch.setattr("app.services.speech.stt.decode_audio", spy)
     response = post_audio(speech_client, audio_samples.wav())
 
     assert response.status_code == 200
-    assert stt_engine.path_existed == [True]
+    assert on_disk == [True]
+    assert len(stt_engine.heard) == 1
     assert list(temp_dir.iterdir()) == []
 
 

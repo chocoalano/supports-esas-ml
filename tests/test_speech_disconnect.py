@@ -58,13 +58,13 @@ def test_a_client_that_leaves_during_validation_never_reaches_the_model(
 ):
     """Validation decodes the audio in a thread and cannot be interrupted. The model call
     that would follow it can be not made - which is the expensive half."""
-    real = stt_module.inspect_audio
+    real = stt_module.decode_audio
 
-    def slow_inspect(path: Path, **kwargs):
+    def slow_decode(path: Path, **kwargs):
         time.sleep(0.4)
         return real(path, **kwargs)
 
-    monkeypatch.setattr(stt_module, "inspect_audio", slow_inspect)
+    monkeypatch.setattr(stt_module, "decode_audio", slow_decode)
     limiter = anyio.Semaphore(1)
     telemetry = RecordingTelemetry()
     service = SpeechToTextService(
@@ -116,9 +116,9 @@ def test_an_abandoned_transcription_is_dropped_in_the_queue(speech_settings, stt
 class SlowStt(FakeSttEngine):
     """A model call that takes 0.6 s and cannot be interrupted."""
 
-    def transcribe(self, path, options):  # noqa: ANN001, ANN201
+    def transcribe(self, audio, options):  # noqa: ANN001, ANN201
         time.sleep(0.6)
-        return super().transcribe(path, options)
+        return super().transcribe(audio, options)
 
 
 class SlowCleanStream(FakeTtsEngine):

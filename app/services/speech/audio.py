@@ -5,13 +5,20 @@ The layers, and which of them is an authority:
     bytes on disk ........ `receive_audio`   authority: absolute, content-blind
     declared type ........ route             authority: none - skipped when absent
     signature ............ `container_family` authority: none - early rejection only
-    decoder opens it ..... `inspect_audio`   authority: "a readable container"
-    audio stream exists .. `inspect_audio`   authority: "there is sound in it"
-    decoded length ....... `inspect_audio`   authority: the only honest duration
+    decoder opens it ..... `decode_audio`    authority: "a readable container"
+    audio stream exists .. `decode_audio`    authority: "there is sound in it"
+    decoded length ....... `decode_audio`    authority: the only honest duration
 
 "The decoder opened it" is not proof of audio: FFmpeg has demuxers for images
 and video too, and a video-only MP4 is a perfectly good container. Each layer
 exists because the one before it lets something through.
+
+The upload is decoded once, here, and what comes out - mono float32 samples at
+`SAMPLE_RATE` - is both what is measured and what the engine is handed. It used
+to be decoded twice, here to measure and again inside the engine's library, and
+the two did not agree about a damaged file: we skipped a packet nobody could
+decode and counted on, the library stopped at it for good, so a response
+reported six seconds and transcribed three. One decode has one answer.
 
 `av` (PyAV) is imported lazily, like every heavy dependency here, so a Face
 runtime never loads it. It ships its own FFmpeg build, and so does OpenCV.
@@ -25,6 +32,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from fastapi import UploadFile
 
@@ -37,10 +45,18 @@ from app.core.errors import (
     SpeechEngineUnavailableError,
 )
 
+if TYPE_CHECKING:
+    import numpy as np
+
 logger = logging.getLogger(__name__)
 
 CHUNK_SIZE = 1024 * 1024
 HEAD_BYTES = 64
+
+#: The rate every upload is resampled to, and the rate engines are handed. Whisper's own
+#: input rate, so the local engine takes the samples as they are; an engine that wants
+#: another rate is told this one (`AudioSamples.sample_rate`) and converts for itself.
+SAMPLE_RATE = 16_000
 
 
 def _adts(head: bytes) -> bool:
@@ -103,13 +119,35 @@ ESTIMATED_DURATION_DEMUXERS = frozenset({"mp3", "aac"})
 
 @dataclass(frozen=True)
 class AudioInfo:
-    """What the decoder found. `duration_seconds` is decoded, never declared."""
+    """What the decoder found. `duration_seconds` is decoded, never declared.
+
+    `sample_rate` and `channels` describe the file as it was uploaded; the
+    samples an engine gets are always mono at `SAMPLE_RATE`.
+    """
 
     container: str
     codec: str
     duration_seconds: float
     sample_rate: int
     channels: int
+
+
+@dataclass(frozen=True)
+class AudioSamples:
+    """Decoded sound, as an engine receives it: one channel of float32 in -1..1.
+
+    Samples and a rate, and nothing of the decoder: any engine can take this - a
+    local model as an array, a remote API as the WAV it writes from it.
+    """
+
+    samples: np.ndarray
+    sample_rate: int
+
+
+@dataclass(frozen=True)
+class DecodedAudio:
+    info: AudioInfo
+    audio: AudioSamples
 
 
 def container_family(head: bytes) -> str | None:
@@ -165,9 +203,20 @@ async def receive_audio(upload: UploadFile, *, max_bytes: int) -> AsyncIterator[
 
 
 def inspect_audio(path: Path, *, max_seconds: float) -> AudioInfo:
-    """Validate an audio file and measure it, or raise the error that says why not.
+    """Validate an audio file and measure it, without keeping the sound.
 
-    Blocking and CPU-bound: call it from a worker thread.
+    For callers that only want to know what a file is. It decodes exactly as
+    `decode_audio` does - there is no second, cheaper way to measure a file.
+    """
+    return decode_audio(path, max_seconds=max_seconds).info
+
+
+def decode_audio(path: Path, *, max_seconds: float) -> DecodedAudio:
+    """Validate an audio file and decode it, or raise the error that says why not.
+
+    Blocking and CPU-bound: call it from a worker thread. What it returns holds
+    at most `max_seconds` of samples (plus one packet), so memory is bounded by
+    the cap and not by the upload.
 
     Raises:
         InvalidUploadError: the first bytes match no audio container.
@@ -238,16 +287,20 @@ def inspect_audio(path: Path, *, max_seconds: float) -> AudioInfo:
             # yes, because it is sometimes absent and sometimes wrong.
             raise _too_long(declared, max_seconds, measured="metadata")
 
-        decoded = _decoded_seconds(av, container, stream, max_seconds)
-        if decoded <= 0:
+        samples = _decode_samples(av, container, stream, max_seconds)
+        if not len(samples):
             raise AudioDecodeError("The file contains no decodable audio.")
 
-        return AudioInfo(
-            container=family,
-            codec=stream.codec_context.name,
-            duration_seconds=round(decoded, 3),
-            sample_rate=int(stream.codec_context.sample_rate or 0),
-            channels=int(stream.codec_context.channels or 0),
+        return DecodedAudio(
+            info=AudioInfo(
+                container=family,
+                codec=stream.codec_context.name,
+                # Of the samples themselves, so what a response reports is what was heard.
+                duration_seconds=round(len(samples) / SAMPLE_RATE, 3),
+                sample_rate=int(stream.codec_context.sample_rate or 0),
+                channels=int(stream.codec_context.channels or 0),
+            ),
+            audio=AudioSamples(samples=samples, sample_rate=SAMPLE_RATE),
         )
 
 
@@ -263,16 +316,49 @@ def _declared_seconds(av, container, stream) -> float | None:  # noqa: ANN001 - 
     return seconds if seconds > 0 else None
 
 
-def _decoded_seconds(av, container, stream, max_seconds: float) -> float:  # noqa: ANN001
-    """Decode the audio stream, stopping the moment it runs past `max_seconds`.
+def _decode_samples(av, container, stream, max_seconds: float) -> np.ndarray:  # noqa: ANN001
+    """Decode the audio stream to mono float32 at `SAMPLE_RATE`, stopping at the cap.
 
-    The authority on length. It never decodes a long clip to the end in order
-    to refuse it: the overshoot is at most one packet.
+    The authority on length, and the only decode there is. It never decodes a
+    long clip to the end in order to refuse it: the overshoot is at most one
+    packet, and so is the memory held beyond the cap.
 
-    Undecodable packets are skipped rather than fatal, as faster-whisper skips
-    them. Refusing here what the engine would have transcribed helps nobody.
+    One policy for a damaged file, applied once: a packet that cannot be decoded
+    is skipped and the packets after it are still heard; a container that breaks
+    is heard up to where it broke. Nothing else decodes the file afterwards, so
+    there is no second opinion to disagree with this one.
+
+    Every frame is resampled from *its own* format. Recordings are cut and joined
+    - two files end to end, a recorder that changed its settings - and the frames
+    after the join may have another sample rate or channel layout. A resampler is
+    built for one input format, so a change of format flushes it and starts the
+    next: a join is then just the next frame, not an error.
     """
-    total = 0.0
+    import numpy as np
+
+    limit = max_seconds * SAMPLE_RATE
+    chunks: list[np.ndarray] = []
+    total = 0
+    resampler = None
+    shape: tuple[str, str, int] | None = None
+
+    def convert(frame) -> None:  # noqa: ANN001 - lazy `av` types; None flushes
+        nonlocal total
+        try:
+            converted = resampler.resample(frame)
+        except (av.error.FFmpegError, ValueError) as exc:
+            # A frame the resampler cannot take. Raised as a refusal of ours, so the
+            # handler below - which is for a container that broke - does not mistake it
+            # for the end of the file and answer with half a recording.
+            raise AudioDecodeError(
+                "The audio could not be converted for transcription.",
+                details={"reason": "resample_failed"},
+            ) from exc
+
+        for piece in converted:
+            chunk = piece.to_ndarray().reshape(-1)
+            chunks.append(chunk)
+            total += len(chunk)
 
     try:
         for packet in container.demux(stream):
@@ -282,17 +368,40 @@ def _decoded_seconds(av, container, stream, max_seconds: float) -> float:  # noq
                 continue
 
             for frame in frames:
-                if frame.sample_rate:
-                    total += frame.samples / frame.sample_rate
+                if not frame.sample_rate or not frame.samples:
+                    continue
 
-            if total > max_seconds:
-                raise _too_long(total, max_seconds, measured="decoded")
+                found = (frame.format.name, frame.layout.name, frame.sample_rate)
+                if found != shape:
+                    if resampler is not None:
+                        convert(None)
+                    resampler = av.AudioResampler(format="s16", layout="mono", rate=SAMPLE_RATE)
+                    shape = found
+
+                # Timestamps in a damaged or joined file jump and repeat; the samples are
+                # in the order they were decoded, which is the order that matters.
+                frame.pts = None
+                convert(frame)
+
+            if total > limit:
+                raise _too_long(total / SAMPLE_RATE, max_seconds, measured="decoded")
     except av.error.FFmpegError:
-        # The container itself broke mid-file. What decoded before it is what
-        # faster-whisper will get too; if that is nothing, the caller says so.
+        # The container itself broke mid-file. What was decoded before it is the
+        # recording; if that is nothing, the caller says so.
         pass
 
-    return total
+    if resampler is not None:
+        convert(None)
+
+    if total > limit:
+        # What the resampler was still holding can be what crosses the line.
+        raise _too_long(total / SAMPLE_RATE, max_seconds, measured="decoded")
+
+    if not chunks:
+        return np.zeros(0, dtype=np.float32)
+
+    # 16-bit out of the resampler, float32 for engines: Whisper's own convention.
+    return np.concatenate(chunks).astype(np.float32) / 32768.0
 
 
 def _too_long(seconds: float, max_seconds: float, *, measured: str) -> AudioTooLongError:

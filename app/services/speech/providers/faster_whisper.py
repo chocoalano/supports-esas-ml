@@ -12,14 +12,15 @@ import threading
 from pathlib import Path
 
 from app.core.config import Settings
-from app.core.errors import (
-    AudioDecodeError,
-    LanguageNotSupportedError,
-    SpeechEngineUnavailableError,
-)
+from app.core.errors import LanguageNotSupportedError, SpeechEngineUnavailableError
+from app.services.speech.audio import AudioSamples
 from app.services.speech.stt import TranscribeOptions, Transcript, TranscriptSegment
 
 logger = logging.getLogger(__name__)
+
+#: The only rate Whisper's feature extractor reads. An array handed to the library is
+#: taken to be at this rate - there is no parameter to say otherwise.
+WHISPER_SAMPLE_RATE = 16_000
 
 
 class FasterWhisperEngine:
@@ -112,7 +113,15 @@ class FasterWhisperEngine:
             self._model = model
             logger.info("Speech-to-text engine ready.")
 
-    def transcribe(self, path: Path, options: TranscribeOptions) -> Transcript:
+    def transcribe(self, audio: AudioSamples, options: TranscribeOptions) -> Transcript:
+        if audio.sample_rate != WHISPER_SAMPLE_RATE:
+            # Not a refusal of the caller's file: the service resamples every upload to
+            # this rate. Anything else here is a bug in what called us, and transcribing
+            # it anyway would be speech at the wrong speed with a 200 on it.
+            raise ValueError(
+                f"faster-whisper takes {WHISPER_SAMPLE_RATE} Hz samples, got {audio.sample_rate}"
+            )
+
         self.load()
         model = self._model
         assert model is not None
@@ -123,29 +132,23 @@ class FasterWhisperEngine:
                 details={"language": options.language},
             )
 
-        import av  # already loaded: faster-whisper decodes with it
-
-        try:
-            # A generator: the inference happens while it is consumed, so the
-            # list() is inside the `try` too.
-            segments, info = model.transcribe(
-                str(path),
-                language=options.language,
-                beam_size=self._settings.stt_beam_size,
-                vad_filter=self._settings.stt_vad_filter,
+        # The samples, not a file: the library decodes nothing, so it cannot read the
+        # recording differently from the validator that measured it. The segments are a
+        # generator - the inference happens while it is consumed.
+        segments, info = model.transcribe(
+            audio.samples,
+            language=options.language,
+            beam_size=self._settings.stt_beam_size,
+            vad_filter=self._settings.stt_vad_filter,
+        )
+        collected = [
+            TranscriptSegment(
+                start=round(segment.start, 3),
+                end=round(segment.end, 3),
+                text=segment.text.strip(),
             )
-            collected = [
-                TranscriptSegment(
-                    start=round(segment.start, 3),
-                    end=round(segment.end, 3),
-                    text=segment.text.strip(),
-                )
-                for segment in segments
-            ]
-        except av.error.FFmpegError as exc:
-            # The validator decoded this file a moment ago, so this is rare -
-            # but it is still the caller's audio, not our fault.
-            raise AudioDecodeError("The audio could not be decoded for transcription.") from exc
+            for segment in segments
+        ]
 
         return Transcript(
             text=" ".join(segment.text for segment in collected if segment.text),

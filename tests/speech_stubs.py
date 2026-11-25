@@ -15,7 +15,10 @@ import types
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
 import pytest
+
+from app.services.speech.audio import SAMPLE_RATE, AudioSamples
 
 
 @dataclass
@@ -68,7 +71,7 @@ def install_faster_whisper(
             with lock:
                 record.constructed.append((model_size_or_path, kwargs))
 
-        def transcribe(self, audio: str, **kwargs):
+        def transcribe(self, audio, **kwargs):  # noqa: ANN001 - the samples, as an array
             record.transcribed.append({"audio": audio, **kwargs})
             segment = types.SimpleNamespace(start=0.0, end=1.5, text=text)
             info = types.SimpleNamespace(
@@ -129,3 +132,8 @@ def block_imports(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
     """Make `import name` raise ImportError, as if the package were not installed."""
     for name in names:
         monkeypatch.setitem(sys.modules, name, None)
+
+
+def a_second_of_audio() -> AudioSamples:
+    """What the service hands an engine: decoded samples. The stand-in model never listens."""
+    return AudioSamples(samples=np.zeros(SAMPLE_RATE, dtype=np.float32), sample_rate=SAMPLE_RATE)

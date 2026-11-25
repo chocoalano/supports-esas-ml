@@ -1,9 +1,12 @@
 """Speech-to-text: the engine interface, and the service that bounds it.
 
-The engine takes a path, not decoded samples. That costs a second decode - the
-validator decodes to measure, the engine decodes to listen - and it is paid on
-purpose: a path is what every provider can take, a local model and a remote API
-alike, so adding one never means changing this interface for all of them.
+The engine takes decoded samples, not a path. It used to take a path, so that
+every provider - a local model, a remote API - could read the file its own way;
+the price was a second decode, and the two decodes did not agree. On a damaged
+or joined recording the validator measured audio the engine's library never
+read, and a response reported a length it had transcribed half of. Samples and a
+sample rate are as universal as a path - a remote provider writes them out as a
+WAV - and there is only one reading of the file to be right or wrong.
 """
 
 from __future__ import annotations
@@ -28,7 +31,7 @@ from app.core.errors import (
     ServiceBusyError,
 )
 from app.services.media import ensure_content_type
-from app.services.speech.audio import AudioInfo, inspect_audio, receive_audio
+from app.services.speech.audio import AudioInfo, AudioSamples, decode_audio, receive_audio
 from app.services.speech.telemetry import INTERNAL_ERROR, LogTelemetry, SpeechTelemetry, SttEvent
 
 logger = logging.getLogger(__name__)
@@ -64,8 +67,12 @@ class SpeechToTextEngine(Protocol):
 
     def load(self) -> None: ...
 
-    def transcribe(self, path: Path, options: TranscribeOptions) -> Transcript:
-        """Blocking. Loads the model on first use. Runs in a worker thread."""
+    def transcribe(self, audio: AudioSamples, options: TranscribeOptions) -> Transcript:
+        """Blocking. Loads the model on first use. Runs in a worker thread.
+
+        `audio` is mono float32 at `audio.sample_rate` - already validated, already
+        inside the length cap. An engine decodes nothing and reads no file.
+        """
 
 
 @dataclass(frozen=True)
@@ -149,31 +156,34 @@ class SpeechToTextService:
     async def transcribe(
         self, path: Path, options: TranscribeOptions, *, event: SttEvent | None = None
     ) -> TranscriptionResult:
-        """Validate and transcribe a file already on disk. `event` collects timings."""
+        """Decode and transcribe a file already on disk. `event` collects timings."""
         event = event or SttEvent(caller="-", provider="-", model="-", device="-", compute_type="-")
         started = time.perf_counter()
 
-        # Validation decodes too, so it waits for the same slot as inference:
-        # CPU-bound audio work in this process is bounded by one number,
-        # FSA_STT_MAX_CONCURRENT, whichever kind of work it is. An invalid
-        # upload queues behind a transcription - the price of CPU use that
-        # stays bounded under a burst of uploads.
+        # Decoding waits for the same slot as inference: CPU-bound audio work in
+        # this process is bounded by one number, FSA_STT_MAX_CONCURRENT, whichever
+        # kind of work it is - and so is the memory decoded audio takes. An invalid
+        # upload queues behind a transcription - the price of CPU use that stays
+        # bounded under a burst of uploads.
         try:
             async with bounded_slot(
                 self._limiter, timeout=self._settings.stt_queue_timeout_seconds
             ):
                 event.wait_ms = _ms_since(started)
                 step = time.perf_counter()
-                audio = await to_thread.run_sync(
-                    partial(inspect_audio, path, max_seconds=self._settings.stt_max_audio_seconds)
+                decoded = await to_thread.run_sync(
+                    partial(decode_audio, path, max_seconds=self._settings.stt_max_audio_seconds)
                 )
+                audio = decoded.info
                 event.validate_ms = _ms_since(step)
                 event.container, event.audio_seconds = audio.container, audio.duration_seconds
                 # The model call is the expensive half and cannot be interrupted once it
                 # starts, so this is where a client that left during validation is noticed.
                 check_abandoned()
                 step = time.perf_counter()
-                transcript = await to_thread.run_sync(self._engine.transcribe, path, options)
+                transcript = await to_thread.run_sync(
+                    self._engine.transcribe, decoded.audio, options
+                )
                 event.transcribe_ms = _ms_since(step)
         except ServiceBusyError:
             # Only waiting for the slot can raise this, and a refusal's whole cost
