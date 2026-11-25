@@ -6,8 +6,19 @@ import json
 from functools import lru_cache
 from typing import Annotated
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+
+class AccessConfigError(RuntimeError):
+    """`FSA_API_KEYS` cannot mean what was written. Raised at boot.
+
+    Deliberately not a `ValueError`. pydantic wraps a `ValueError` from a validator in
+    a `ValidationError` whose message repeats the input it was given - here the keys
+    themselves - and that message goes to the boot log. Any other exception type
+    propagates untouched, carrying only the text it was raised with, which names
+    labels and never keys.
+    """
 
 
 class Settings(BaseSettings):
@@ -252,16 +263,50 @@ class Settings(BaseSettings):
         not should be visible as a misconfiguration, not as a 401 nobody can
         explain.
         """
-        mapping: dict[str, str] = {}
+        return {label: key for label, key in self._labelled_api_keys() if key}
+
+    def _labelled_api_keys(self) -> list[tuple[str, str]]:
+        """Every configured entry as (label, key), the key empty when it has none."""
+        labelled: list[tuple[str, str]] = []
 
         for index, entry in enumerate(self.api_keys):
             label, separator, key = entry.partition(":")
             if separator:
-                mapping[label.strip() or f"key-{index}"] = key.strip()
+                labelled.append((label.strip() or f"key-{index}", key.strip()))
             else:
-                mapping[f"default-{index}" if index else "default"] = label.strip()
+                labelled.append((f"default-{index}" if index else "default", label.strip()))
 
-        return {label: key for label, key in mapping.items() if key}
+        return labelled
+
+    @model_validator(mode="after")
+    def _one_key_per_label(self) -> Settings:
+        """Refuse to boot with two entries under one label.
+
+        The later one used to replace the earlier one without a word. An operator
+        rotating a key as `laravel:old,laravel:new` - both meant to work until the
+        callers had moved - cut off every caller still on the old key, and the 401s
+        that followed had nothing in the boot log to explain them. An empty second
+        entry (`laravel:key,laravel:`) erased the key altogether.
+        """
+        seen: set[str] = set()
+        repeated: list[str] = []
+        for label, _ in self._labelled_api_keys():
+            if label in seen and label not in repeated:
+                repeated.append(label)
+            seen.add(label)
+
+        if repeated:
+            # The labels, never the keys: this reaches the boot log.
+            raise AccessConfigError(
+                "FSA_API_KEYS gives more than one key to the label"
+                f"{'s' if len(repeated) > 1 else ''} "
+                + ", ".join(repr(label) for label in repeated)
+                + ". Only one of them could work. Give each key its own label "
+                "(for a rotation: `laravel:old-key,laravel-next:new-key`); a key written "
+                "without a label is called `default`, then `default-<position>`."
+            )
+
+        return self
 
     @property
     def malformed_api_keys(self) -> list[str]:
