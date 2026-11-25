@@ -243,7 +243,14 @@ def decode_image(payload: bytes, *, max_side: int, max_pixels: int, label: str) 
             )
 
     buffer = np.frombuffer(payload, dtype=np.uint8)
-    image = cv2.imdecode(buffer, cv2.IMREAD_COLOR)
+    try:
+        image = cv2.imdecode(buffer, cv2.IMREAD_COLOR)
+    except cv2.error:
+        # Most pictures it cannot read come back as None. One whose side is over 2^20
+        # pixels does not: OpenCV raises on it, and 2,000,000 x 4 - a megabyte as a
+        # 1-bit BMP, 8 megapixels and so under `max_pixels` - was an unhandled error
+        # and a 500 where every other unreadable picture is a 422.
+        image = None
     if image is None:
         raise InvalidUploadError(f"{label} could not be decoded as an image.")
     return downscale(image, max_side=max_side)
