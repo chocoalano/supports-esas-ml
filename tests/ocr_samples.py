@@ -85,6 +85,9 @@ class PdfPage:
     rotate: int = 0
     #: Where the first text line starts, in points from the bottom-left.
     text_origin: tuple[float, float] = (72, 700)
+    #: Size of the text and the distance between its lines, in points.
+    font_size: float = 14
+    leading: float = 22
     #: What a character of `text` *means*, when it is not itself: {"*": "\U0001F600"} makes
     #: every `*` on the page a character whose text is that emoji (a /ToUnicode map on the font),
     #: which is how a PDF carries text outside Latin-1.
@@ -158,7 +161,9 @@ def build_pdf(pages: list[PdfPage]) -> bytes:
         for index, line in enumerate(page.text):
             x, y = page.text_origin
             content += (
-                b"BT /F1 14 Tf %d %d Td (" % (x, y - index * 22) + _escape(line) + b") Tj ET\n"
+                f"BT /F1 {page.font_size:g} Tf {x:g} {y - index * page.leading:g} Td (".encode()
+                + _escape(line)
+                + b") Tj ET\n"
             )
 
         body = add(f"<< /Length {len(content)} >>\nstream\n".encode() + content + b"endstream")

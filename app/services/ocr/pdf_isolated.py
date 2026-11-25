@@ -3,9 +3,11 @@
 One worker per open document. The parent writes a question and waits for the answer in short
 slices, so that it notices - between any two of them - that the time is up or that the client
 has gone, and then it does not ask nicely: it kills the worker's whole process group and
-reaps it. A worker that dies, answers in something that is not the protocol, or claims a
-frame bigger than the limit is not believed: the document is reported as one that could not
-be read (422), the worker is gone, and the service carries on.
+reaps it. A worker that dies or answers in something that is not the protocol is not
+believed: the document is reported as one that could not be read (422), the worker is gone,
+and the service carries on. A page whose text or picture is larger than the frame this
+deployment allows (`FSA_OCR_PDF_MAX_FRAME_MB`) is a size limit and is named as one (413): the
+frame is not read, and the worker is gone as well.
 
 This contains a crash or a hang. It does not make PDFium safe, and the worker still runs as the
 same user: on Linux put it under the unit's own sandboxing (see deploy/systemd).
@@ -33,6 +35,7 @@ from app.core.disconnect import check_abandoned
 from app.core.errors import (
     DocumentDecodeError,
     OcrEngineUnavailableError,
+    PayloadTooLargeError,
     PdfPasswordProtectedError,
     ProcessingTimeoutError,
 )
@@ -43,7 +46,12 @@ from app.services.ocr.types import Box
 
 logger = logging.getLogger(__name__)
 
+#: The JSON line that starts every answer. Small by construction: what can be large - a page's
+#: text, a picture - travels in the frame after it, under the configurable limit.
 HEADER_LIMIT = 1024 * 1024
+#: Questions whose answer is a frame. Only for these is a frame over the limit a document that
+#: is too large; a frame after any other answer is not the protocol.
+FRAMED = frozenset({"native", "render"})
 SLICE_SECONDS = 0.1
 #: A worker asked to stop by closing its input gets this long before it is not asked again.
 CLOSE_GRACE_SECONDS = 1.0
@@ -227,10 +235,26 @@ class IsolatedPdfFile:
         try:
             head = json.loads(self._read(True))
             size = int(head["binary"])
-            if not isinstance(head, dict) or size < 0 or size > self._max_frame:
+            if not isinstance(head, dict) or size < 0:
+                raise ValueError("frame")
+            if size > self._max_frame and op not in FRAMED:
                 raise ValueError("frame")
         except (ValueError, KeyError, TypeError):
             raise self._fail("pdf_worker_protocol") from None
+
+        if size > self._max_frame:
+            # Not read: the limit is on what this process will hold. The worker is in the
+            # middle of writing it and is not asked to stop nicely.
+            self._kill()
+            raise PayloadTooLargeError(
+                "A page of this PDF holds more text or pixels than this service takes from its "
+                "PDF reader in one piece.",
+                details={
+                    "limit": "pdf_frame_bytes",
+                    "max": self._max_frame,
+                    "page": int(fields.get("index", 0)) + 1,
+                },
+            )
 
         binary = self._read(False, size) if size else b""
         if not head.get("ok"):
@@ -264,7 +288,11 @@ class IsolatedPdfFile:
         )
 
     def native(self, index: int, *, with_words: bool) -> NativePage:
-        raw = self._call("native", index=index, words=with_words)
+        _, data = self._exchange("native", index=index, words=with_words)
+        try:
+            raw = json.loads(data)
+        except ValueError:
+            raise self._fail("pdf_worker_protocol") from None
 
         return NativePage(
             lines=[pdf_wire.line_from(line) for line in raw["lines"]],

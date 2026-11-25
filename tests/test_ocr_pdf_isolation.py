@@ -336,6 +336,82 @@ def test_a_scanned_page_rendered_by_the_worker_is_the_same_picture_the_engine_is
     assert (engines["process"].images[0] == engines["off"].images[0]).all()
 
 
+# --- a page with a great deal of text ---------------------------------------------------------
+#
+# A page's text layer used to travel in the JSON header line of the worker's answer, which is
+# capped at 1 MiB whatever FSA_OCR_PDF_MAX_FRAME_MB says. About fourteen thousand short words -
+# a spreadsheet printed to fit one sheet - went over it, and a valid PDF was refused as one
+# that "could not be read", with the worker killed, while the in-process reader read it.
+
+DENSE = samples.build_pdf(
+    [
+        samples.PdfPage(
+            # 180 lines of 100 two-digit words, small enough that every one is on the page
+            # and so has a box to send.
+            text=[" ".join(f"{(r * 7 + c) % 90 + 10}" for c in range(100)) for r in range(180)],
+            text_origin=(10, 780),
+            font_size=3,
+            leading=4,
+        )
+    ]
+)
+
+
+def real_worker(**extra) -> Settings:
+    return Settings(_env_file=None, runtime_role="ocr", ocr_enabled=True, **extra)
+
+
+def test_a_page_dense_with_text_is_read_through_the_worker_as_it_is_in_process(tmp_path):
+    from app.services.ocr.pdf import PdfFile
+
+    path = tmp_path / "dense.pdf"
+    path.write_bytes(DENSE)
+
+    with IsolatedPdfFile(path, settings=real_worker(), deadline=Deadline(120)) as pdf:
+        isolated = pdf.native(0, with_words=True)
+    with PdfFile(path) as pdf:
+        local = pdf.native(0, with_words=True)
+
+    words = [word for line in local.lines for word in line.words]
+    assert len(words) == 18_000 and all(word.box is not None for word in words)
+    assert isolated == local
+
+
+def test_text_over_the_frame_limit_is_a_named_size_limit_and_not_a_corrupt_document(tmp_path):
+    from app.core.errors import PayloadTooLargeError
+
+    path = tmp_path / "dense.pdf"
+    path.write_bytes(DENSE)
+    pdf = IsolatedPdfFile(
+        path, settings=real_worker(ocr_pdf_max_frame_mb=1), deadline=Deadline(120)
+    )
+    pid = pdf.pid
+
+    with pytest.raises(PayloadTooLargeError) as refusal:
+        pdf.native(0, with_words=True)
+    pdf.close()
+
+    assert refusal.value.details == {"limit": "pdf_frame_bytes", "max": 1024 * 1024, "page": 1}
+    assert not alive(pid)  # what it was about to send is not read, so it is not kept either
+
+
+def test_a_picture_over_the_frame_limit_is_the_same_named_size_limit(tmp_path):
+    from app.core.errors import PayloadTooLargeError
+
+    path = tmp_path / "page.pdf"
+    path.write_bytes(samples.digital_pdf(["Halaman satu"]))
+
+    with (
+        IsolatedPdfFile(
+            path, settings=real_worker(ocr_pdf_max_frame_mb=1), deadline=Deadline(120)
+        ) as pdf,
+        pytest.raises(PayloadTooLargeError) as refusal,
+    ):
+        pdf.render_gray(0, 150)  # 1275 x 1650 pixels: 2.1 MB of grey
+
+    assert refusal.value.details["limit"] == "pdf_frame_bytes"
+
+
 def test_isolation_is_on_unless_it_is_turned_off():
     assert Settings(_env_file=None).ocr_pdf_isolation == "process"
 
