@@ -42,6 +42,7 @@ from app.services.ocr.fields.normalize import (
     number_style_of,
     to_json,
 )
+from app.services.ocr.fields.patterns import PatternTooCostly
 from app.services.ocr.fields.results import (
     AMBIGUOUS,
     CONFLICT,
@@ -295,7 +296,7 @@ class FieldEngine:
 
     def _scalar(self, spec: FieldSpec, st: _Run) -> FieldResult:
         cands = self._candidates(spec, st)
-        if not cands and spec.type == "string" and spec.pattern and _identifies(spec.pattern):
+        if not cands and spec.type == "string" and spec.pattern and _identifies(spec):
             cands = self._by_pattern(spec, st)
         if not cands:
             return FieldResult(
@@ -737,7 +738,7 @@ class FieldEngine:
                 start = position
                 position += len(word) + 1
                 bare = word.strip(_WORD_EDGES)
-                if not bare or not re.fullmatch(spec.pattern, bare):
+                if not bare or not _fits(spec, bare):
                     continue
                 begin = start + word.index(bare)
                 ref = Ref(line.page, line.index, begin, begin + len(bare))
@@ -955,19 +956,22 @@ def _look_alike_characters(spec: FieldSpec, value: Any, confirmed=()) -> str | N
     return None
 
 
-def _identifies(pattern: str) -> bool:
+def _identifies(spec: FieldSpec) -> bool:
     """Is the pattern specific enough that a match is evidence of what the field is?
 
     `[\\w.]+@[\\w.]+` is (an address has an @); `\\d{16}` is (sixteen digits is rare); `\\d{4}` is
     not - a year, a quantity, a postcode all fit it, and searching a page for one would find
     whichever came first.
     """
-    try:
-        from re import _parser as parser
-    except ImportError:  # pragma: no cover - python 3.10
-        import sre_parse as parser  # type: ignore[no-redef]
+    return "@" in spec.pattern or spec.matcher.min_width >= MIN_IDENTIFYING_WIDTH
 
-    return "@" in pattern or parser.parse(pattern).getwidth()[0] >= MIN_IDENTIFYING_WIDTH
+
+def _fits(spec: FieldSpec, word: str) -> bool:
+    """Does the field's pattern fit this word? A word too long to be asked about does not."""
+    try:
+        return spec.matcher.fullmatch(word)
+    except PatternTooCostly:
+        return False
 
 
 def _hashable(value: Any) -> Any:

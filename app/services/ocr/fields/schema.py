@@ -23,20 +23,14 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-try:  # 3.11+
-    from re import _constants as _sre_constants
-    from re import _parser as _sre_parse
-except ImportError:  # pragma: no cover - python 3.10
-    import sre_constants as _sre_constants  # type: ignore[no-redef]
-    import sre_parse as _sre_parse  # type: ignore[no-redef]
-
 from app.core.config import Settings
 from app.core.errors import InvalidOptionsError, InvalidSchemaError
+from app.services.ocr.fields.patterns import CompiledPattern, PatternRefused, compile_pattern
 
 TYPE_NAMES = {
     "string": "string",
@@ -142,13 +136,9 @@ DERIVE_KEYWORDS = {"operation", "from", "to", "operands", "as_of"}
 OPTION_KEYS = {"evidence", "semantic", "date_order", "number_style", "reference_date"}
 
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
-MAX_PATTERN_LENGTH = 200
-MAX_UNBOUNDED_REPEATS = 3
 MAX_ENUM_VALUES = 100
 MAX_ALIAS_LENGTH = 100
 MAX_ENUM_LENGTH = 100
-#: A repeat whose upper bound is this large behaves like an unbounded one.
-_BIG_REPEAT = 100
 
 
 @dataclass(frozen=True)
@@ -202,6 +192,13 @@ class FieldSpec:
     derive: Derive | None = None
     children: tuple[FieldSpec, ...] = ()
     item: FieldSpec | None = None
+    #: `pattern`, as the only thing that ever matches it: a bounded matcher (`patterns.py`), never
+    #: `re` on the caller's text. Built with the field, and carried along when a field is copied.
+    matcher: CompiledPattern | None = field(default=None, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.pattern is not None and self.matcher is None:
+            object.__setattr__(self, "matcher", compile_pattern(self.pattern))
 
     @property
     def is_scalar(self) -> bool:
@@ -563,7 +560,7 @@ def _string_rules(node: dict, path: str) -> dict[str, Any]:
         pattern = node["pattern"]
         if not isinstance(pattern, str):
             raise _refuse("invalid_keyword_value", path)
-        _check_pattern(pattern, path)
+        out["matcher"] = _check_pattern(pattern, path)
         out["pattern"] = pattern
 
     return out
@@ -602,61 +599,20 @@ def _iso_date(value: Any) -> date | None:
 # --- patterns --------------------------------------------------------------------------------
 
 
-def _check_pattern(pattern: str, path: str) -> None:
-    """Compile only what cannot backtrack catastrophically.
+def _check_pattern(pattern: str, path: str) -> CompiledPattern:
+    """The pattern as the bounded matcher that will run it - or a refusal.
 
-    Python's `re` cannot be interrupted, and the pattern comes from the caller. The accepted
-    subset: literals, classes, anchors, alternation, groups, and repeats of a *single item or
-    of a group that holds no repeat and no alternation* - never a repeat inside a repeat, an
-    alternation inside a repeat, a back-reference or a look-around - with at most
-    `MAX_UNBOUNDED_REPEATS` open-ended repeats, so the worst case on the short strings it is
-    applied to is polynomial and small.
+    `re` cannot be interrupted and the pattern comes from the caller, so `re` never runs it:
+    `patterns.py` accepts a subset (literals, classes, anchors, alternation, groups, and repeats
+    of a single item or of a group that holds no repeat and no alternation - never a
+    back-reference, a look-around, an atomic group, or more than three open-ended
+    repeats) and matches it in time bounded by the size of the pattern and of the
+    text. The shape of a pattern is not what makes it safe; how it is run is.
     """
-    if len(pattern) > MAX_PATTERN_LENGTH:
-        raise _refuse("unsafe_pattern", path)
-
     try:
-        tree = _sre_parse.parse(pattern)
-        re.compile(pattern)
-    except (re.error, RecursionError, OverflowError):
-        raise _refuse("invalid_pattern", path) from None
-
-    unbounded = _walk_pattern(tree, False, path)
-    if unbounded > MAX_UNBOUNDED_REPEATS:
-        raise _refuse("unsafe_pattern", path)
-
-
-def _walk_pattern(tree, inside_repeat: bool, path: str) -> int:
-    constants = _sre_constants
-    repeats = {constants.MAX_REPEAT, constants.MIN_REPEAT}
-    for extra in ("POSSESSIVE_REPEAT",):
-        if hasattr(constants, extra):
-            repeats.add(getattr(constants, extra))
-    forbidden = {constants.GROUPREF, constants.ASSERT, constants.ASSERT_NOT}
-    forbidden.add(constants.GROUPREF_EXISTS)
-
-    unbounded = 0
-    for op, arg in tree:
-        if op in forbidden:
-            raise _refuse("unsafe_pattern", path)
-        if op in repeats:
-            low, high, sub = arg
-            if inside_repeat:
-                raise _refuse("unsafe_pattern", path)
-            if high == constants.MAXREPEAT or high >= _BIG_REPEAT:
-                unbounded += 1
-            unbounded += _walk_pattern(sub, True, path)
-        elif op == constants.BRANCH:
-            if inside_repeat:
-                raise _refuse("unsafe_pattern", path)
-            for branch in arg[1]:
-                unbounded += _walk_pattern(branch, inside_repeat, path)
-        elif op == constants.SUBPATTERN:
-            unbounded += _walk_pattern(arg[-1], inside_repeat, path)
-        elif hasattr(constants, "ATOMIC_GROUP") and op == constants.ATOMIC_GROUP:
-            unbounded += _walk_pattern(arg, inside_repeat, path)
-
-    return unbounded
+        return compile_pattern(pattern)
+    except PatternRefused as exc:
+        raise _refuse(exc.reason, path) from None
 
 
 # --- derive ----------------------------------------------------------------------------------

@@ -17,6 +17,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from app.services.ocr.fields.lexicon import is_telephone_field
+from app.services.ocr.fields.patterns import PatternTooCostly
 from app.services.ocr.fields.schema import DATE_FORMATS, FieldSpec
 
 _DECIMALS = DecimalContext(prec=80)
@@ -412,13 +413,8 @@ def _string(spec: FieldSpec, text: str) -> str:
         raise ValueRejected("instruction_in_text")
     if is_telephone_field(spec.name) and not could_begin_a_phone_number(value):
         raise ValueRejected("not_a_phone_number")
-    if spec.pattern is not None and not re.fullmatch(spec.pattern, value):
-        tokens = {t for t in value.split(" ") if re.fullmatch(spec.pattern, t)}
-        if not tokens:
-            raise ValueRejected("pattern_mismatch")
-        if len(tokens) > 1:
-            raise ValueRejected("ambiguous_pattern_match")
-        value = tokens.pop()
+    if spec.pattern is not None:
+        value = _fitting(spec, value)
 
     if spec.min_length is not None and len(value) < spec.min_length:
         raise ValueRejected("too_short")
@@ -426,6 +422,28 @@ def _string(spec: FieldSpec, text: str) -> str:
         raise ValueRejected("too_long")
 
     return value
+
+
+def _fitting(spec: FieldSpec, value: str) -> str:
+    """The value if the field's pattern fits all of it, else the one word of it the pattern fits.
+
+    The pattern is the caller's and is never given to `re`: `spec.matcher` answers in bounded
+    time, and says so when a text is too long for it to answer at all - which is a reason to
+    return nothing, not a reason to return the text unchecked.
+    """
+    try:
+        if spec.matcher.fullmatch(value):
+            return value
+        tokens = {t for t in value.split(" ") if spec.matcher.fullmatch(t)}
+    except PatternTooCostly as exc:
+        raise ValueRejected(exc.reason) from None
+
+    if not tokens:
+        raise ValueRejected("pattern_mismatch")
+    if len(tokens) > 1:
+        raise ValueRejected("ambiguous_pattern_match")
+
+    return tokens.pop()
 
 
 #: A cell of nothing but dashes: what a form prints where it has nothing to say - or a line left
