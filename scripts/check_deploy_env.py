@@ -355,7 +355,7 @@ def check_access(settings, report: Report) -> None:  # noqa: ANN001
 
 
 def check_face(settings, given: set[str], report: Report) -> None:  # noqa: ANN001
-    from app.core.config import face_provider_overrides
+    from app.core.config import FACE_OPENCV_DEFAULTS, face_provider_overrides
 
     explicit = "FSA_FACE_PROVIDER" in given
     legacy = sorted(key for key in LEGACY_FACE_KEYS if key in given)
@@ -381,7 +381,19 @@ def check_face(settings, given: set[str], report: Report) -> None:  # noqa: ANN0
     for blocker in face_blockers(settings):
         report.error(blocker)
 
-    for name, (in_force, calibrated) in face_provider_overrides(settings).items():
+    overrides = face_provider_overrides(settings)
+    # The runtime deliberately does not repeat a frame threshold that was derived from
+    # FSA_MATCH_THRESHOLD. The migration checker still reports every legacy number that was
+    # explicitly written in the env file, so an operator can remove all stale settings at once.
+    for name, legacy in LEGACY_NUMBERS.items():
+        if (
+            variable(name) in given
+            and name not in overrides
+            and getattr(settings, name) == legacy
+        ):
+            overrides[name] = (legacy, FACE_OPENCV_DEFAULTS[name])
+
+    for name, (in_force, calibrated) in overrides.items():
         if name == "challenge_actions":
             continue  # an unmeasurable pool is an error above; a narrower one is a choice
         inherited = LEGACY_NUMBERS.get(name) == in_force
