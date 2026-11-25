@@ -263,9 +263,14 @@ class LivenessAnalyzer:
 
         missing_landmarks = [item.reason == "landmarks_unavailable" for item in outcomes]
         if any(missing_landmarks):
+            # Two different remedies, and which applies depends on the engine: one
+            # switch turns the landmarks on where they exist, and no switch does
+            # where the detector gives five keypoints and nothing else.
             warnings.append(
-                "Blink and mouth checks need the 68-point landmark model; enable "
-                "FSA_ENABLE_LANDMARKS."
+                "Blink and mouth checks need 68-point landmarks, and the face engine gave "
+                "none. With the InsightFace engine, enable FSA_ENABLE_LANDMARKS. An engine "
+                "that gives five keypoints cannot measure these actions at all: leave "
+                "blink and open_mouth out of FSA_CHALLENGE_ACTIONS."
             )
 
         return LivenessOutcome(

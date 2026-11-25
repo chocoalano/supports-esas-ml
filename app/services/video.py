@@ -43,7 +43,10 @@ class SampledVideo:
     total_frames: int | None = None
     duration_seconds: float | None = None
     #: The clip had more frames than `max_decoded_frames`, so the rest were never read.
-    #: `total_frames` and `duration_seconds` still describe the whole clip.
+    #: `total_frames` and `duration_seconds` still describe the whole clip when its
+    #: container says how long it is. When it does not - a browser's WebM, or a frame
+    #: rate that was not believed - they describe the part that was read, which is all
+    #: that is known of it.
     truncated: bool = False
 
 

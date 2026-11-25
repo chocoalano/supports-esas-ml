@@ -318,3 +318,20 @@ def test_no_challenge_token_field_at_all_is_still_a_plain_similarity_check(clien
     assert response.status_code == 200
     assert response.json()["liveness"] is None
     assert response.json()["passed"] is True
+
+
+def test_the_missing_landmarks_warning_is_true_whichever_engine_gave_the_face(settings: Settings):
+    """It told every operator to enable FSA_ENABLE_LANDMARKS. That switch belongs to one
+    engine; one that gives five keypoints has no landmarks to enable, and for it the
+    remedy is to take the action out of the pool."""
+    engine = FakeFaceEngine(with_landmarks=False)
+    metrics = series(clip_states("open_mouth"), engine)
+
+    outcome = LivenessAnalyzer(settings).analyze(
+        metrics, ["open_mouth"], frames_sampled=len(metrics)
+    )
+
+    (warning,) = [w for w in outcome.warnings if "landmark" in w]
+    assert "FSA_ENABLE_LANDMARKS" in warning  # still the answer for the engine that has them
+    assert "FSA_CHALLENGE_ACTIONS" in warning  # and the answer for one that never will
+    assert "five keypoints" in warning
