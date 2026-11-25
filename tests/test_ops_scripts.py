@@ -84,13 +84,11 @@ def test_make_fmt_formats_the_tree_the_formatter_is_checked_on():
     makefile = (ROOT / "Makefile").read_text()
     recipe = makefile[makefile.index("\nfmt:") :].split("\n\n")[0]
 
-    assert "ruff format ." in recipe
+    assert "ruff format app tests" in recipe
 
 
 def test_the_formatter_leaves_protected_and_frozen_files_alone():
-    """`make fmt` ran `ruff format .` over everything. Twice that rewrote `verification.py` and
-    `media.py` by accident and had to be undone by hand; the rule against it lived in a
-    document. It lives in the formatter's own configuration now."""
+    """`make fmt` is scoped to application and test code; formatter exclusions remain defense in depth."""
     result = ruff_format_check(".")
     would_touch = {line.split(":", 1)[0] for line in result.stdout.splitlines() if ":" in line}
 
