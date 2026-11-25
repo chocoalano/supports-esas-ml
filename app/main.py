@@ -23,6 +23,7 @@ from app.api.routes import health, liveness, ocr, ocr_fields, speech, verify
 from app.core.config import RuntimeRole, Settings, get_settings, ocr_profile_overrides
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging
+from app.services.face_readiness import blocking, describe, face_startup_problems
 from app.services.ocr.factory import library_problem
 from app.services.ocr.fields.semantic import semantic_problem
 from app.services.ocr.service import sweep_stale_workdirs
@@ -93,15 +94,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             ", ".join(malformed),
         )
 
-    # `FSA_WARM_UP_ON_STARTUP` defaults to true, so without the role check a
-    # Speech runtime would load InsightFace - and OpenCV with it - into the
-    # process that holds PyAV: two FFmpeg builds in one address space, which is
-    # one of the things running Speech apart exists to prevent.
-    if settings.serves_face and settings.warm_up_on_startup:
-        try:
-            get_face_engine().load()
-        except Exception:  # pragma: no cover - startup must not hard-fail
-            logger.exception("Face engine warm-up failed; it will retry on first request.")
+    # Only where Face is served. `FSA_WARM_UP_ON_STARTUP` defaults to true, so without the
+    # role check a Speech runtime would load the face engine - and OpenCV with it - into
+    # the process that holds PyAV: two FFmpeg builds in one address space, which is one
+    # of the things running Speech apart exists to prevent.
+    if settings.serves_face:
+        _start_face(settings)
 
     if settings.serves_speech:
         _start_speech(settings)
@@ -121,6 +119,39 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             settings.runtime_role.value,
         )
     yield
+
+
+def _start_face(settings: Settings) -> None:
+    """Say at boot, once and in full, what would otherwise surface as a 503 at the door.
+
+    Logged, never raised: a configuration written before the engine was replaced still
+    boots, `/health` still answers, and nothing falls back to another engine. What changed
+    is who finds out and when. It used to be the first person to clock in, one reason per
+    restart - the acknowledgement, then the challenge pool, then the model directory - with
+    a traceback in the log each time. Now every reason is on one line here, with the
+    variables that settle it.
+    """
+    problems = face_startup_problems(settings)
+
+    if blocking(problems):
+        logger.error(
+            "The face engine cannot load as configured, and every Face request will be "
+            "refused with 503 `engine_unavailable` until this is settled (%d item%s): %s",
+            len(problems),
+            "" if len(problems) == 1 else "s",
+            describe(problems),
+        )
+        # Not attempted: it would fail on what was just said, with a traceback.
+        return
+
+    if problems:
+        logger.warning("Face configuration: %s", describe(problems))
+
+    if settings.warm_up_on_startup:
+        try:
+            get_face_engine().load()
+        except Exception:  # pragma: no cover - startup must not hard-fail
+            logger.exception("Face engine warm-up failed; it will retry on first request.")
 
 
 def _start_ocr(settings: Settings) -> None:

@@ -29,13 +29,14 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
 
-from app.core.config import Settings, face_config_problems, face_provider_overrides
+from app.core.config import Settings, face_provider_overrides
 from app.core.errors import EngineUnavailableError
-from app.services import face_models
+from app.services import face_models, face_readiness
 from app.services.face_engine import DetectedFace, normalise
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,11 @@ logger = logging.getLogger(__name__)
 KEYPOINT_MARGIN = 0.35
 #: Embeddings shorter than this have no direction to speak of.
 MIN_EMBEDDING_NORM = 1e-6
+#: How long a refused load stands before the engine looks again. While it could not load,
+#: every request used to try afresh: both model files read and hashed - 38 MB - and the
+#: acknowledgement logged, per request, to learn what the request before had learnt. Short
+#: enough that files provisioned on a running server are picked up without a restart.
+FAILED_LOAD_RECHECK_SECONDS = 30.0
 
 
 class OpenCvFaceEngine:
@@ -56,6 +62,9 @@ class OpenCvFaceEngine:
         self._recognizer = None
         self._cv2 = None
         self._load_lock = threading.Lock()
+        #: The last refusal, and when: (monotonic time, message, details). See `load`.
+        self._refused: tuple[float, str, dict] | None = None
+        self._said_once: set[str] = set()
         #: Serialises every call into OpenCV's models.
         self._call_lock = threading.Lock()
         self.name = face_models.MODEL_ID
@@ -72,69 +81,101 @@ class OpenCvFaceEngine:
             if self.is_loaded():
                 return
 
-            self._require_license_acknowledgement()
-            self._require_measurable_challenges()
-            self._say_what_overrides_the_calibration()
-            problem = face_models.model_dir_problem(self._settings.face_model_dir)
-            if problem is not None:
-                raise EngineUnavailableError(
-                    "The face models are not available on this server.",
-                    details={"reason": problem},
-                )
+            if self._refused is not None:
+                refused_at, message, details = self._refused
+                if time.monotonic() - refused_at < FAILED_LOAD_RECHECK_SECONDS:
+                    # A new exception each time: one instance raised again and again
+                    # would carry every earlier request's traceback with it.
+                    raise EngineUnavailableError(message, details=dict(details))
 
             try:
-                import cv2
-            except ImportError as exc:  # pragma: no cover - environment issue
-                raise EngineUnavailableError(
-                    "OpenCV is not installed. Run `pip install -r requirements.txt`.",
-                    details={"reason": "opencv_not_installed", "import_error": str(exc)},
-                ) from exc
-
-            if not (hasattr(cv2, "FaceDetectorYN") and hasattr(cv2, "FaceRecognizerSF")):
-                raise EngineUnavailableError(
-                    "This OpenCV has no FaceDetectorYN / FaceRecognizerSF (4.5.4 or newer needed).",
-                    details={"reason": "opencv_too_old", "version": cv2.__version__},
-                )
-            if self._settings.face_engine_threads:
-                cv2.setNumThreads(self._settings.face_engine_threads)
-
-            root = Path(self._settings.face_model_dir).expanduser()
-            try:
-                detector = cv2.FaceDetectorYN.create(
-                    str(root / face_models.YUNET.filename),
-                    "",
-                    (320, 320),
-                    self._settings.min_det_score,
-                    self._settings.yunet_nms_threshold,
-                    self._settings.yunet_top_k,
-                )
-                recognizer = cv2.FaceRecognizerSF.create(str(root / face_models.SFACE.filename), "")
-                self._self_test(cv2, detector, recognizer)
-            except EngineUnavailableError:
+                self._load()
+            except EngineUnavailableError as refusal:
+                self._refused = (time.monotonic(), refusal.message, dict(refusal.details))
                 raise
-            except Exception as exc:  # pragma: no cover - depends on the local OpenCV build
-                raise EngineUnavailableError(
-                    "Failed to initialise the face engine.",
-                    details={"reason": "model_incompatible_runtime", "error": str(exc)[:200]},
-                ) from exc
+            self._refused = None
 
-            self._cv2, self._detector, self._recognizer = cv2, detector, recognizer
-            logger.info(
-                "Face engine ready: %s (OpenCV %s, zoo revision %s).",
-                face_models.MODEL_ID,
-                cv2.__version__,
-                face_models.OPENCV_ZOO_REVISION[:12],
-            )
+    def _load(self) -> None:
+        """Load both models, or raise `EngineUnavailableError`. Hold `_load_lock`."""
+        self._require_everything_it_needs()
+        self._say_under_what_terms_it_runs()
+        self._say_what_overrides_the_calibration()
 
-    def _require_license_acknowledgement(self) -> None:
-        """The pinned weights have no verified commercial licence; running them is the operator's
-        recorded decision, and it is logged on every start so that it is never forgotten."""
-        if self._settings.face_model_license_ack != face_models.LICENSE_ACK:
+        try:
+            import cv2
+        except ImportError as exc:  # pragma: no cover - environment issue
             raise EngineUnavailableError(
-                "The face models' commercial terms are unverified, so they are not loaded until "
-                "the operator acknowledges that (FSA_FACE_MODEL_LICENSE_ACK; see the README).",
-                details={"reason": "model_license_unverified"},
+                "OpenCV is not installed. Run `pip install -r requirements.txt`.",
+                details={"reason": "opencv_not_installed", "import_error": str(exc)},
+            ) from exc
+
+        if not (hasattr(cv2, "FaceDetectorYN") and hasattr(cv2, "FaceRecognizerSF")):
+            raise EngineUnavailableError(
+                "This OpenCV has no FaceDetectorYN / FaceRecognizerSF (4.5.4 or newer needed).",
+                details={"reason": "opencv_too_old", "version": cv2.__version__},
             )
+        if self._settings.face_engine_threads:
+            cv2.setNumThreads(self._settings.face_engine_threads)
+
+        root = Path(self._settings.face_model_dir).expanduser()
+        try:
+            detector = cv2.FaceDetectorYN.create(
+                str(root / face_models.YUNET.filename),
+                "",
+                (320, 320),
+                self._settings.min_det_score,
+                self._settings.yunet_nms_threshold,
+                self._settings.yunet_top_k,
+            )
+            recognizer = cv2.FaceRecognizerSF.create(str(root / face_models.SFACE.filename), "")
+            self._self_test(cv2, detector, recognizer)
+        except EngineUnavailableError:
+            raise
+        except Exception as exc:  # pragma: no cover - depends on the local OpenCV build
+            raise EngineUnavailableError(
+                "Failed to initialise the face engine.",
+                details={"reason": "model_incompatible_runtime", "error": str(exc)[:200]},
+            ) from exc
+
+        self._cv2, self._detector, self._recognizer = cv2, detector, recognizer
+        logger.info(
+            "Face engine ready: %s (OpenCV %s, zoo revision %s).",
+            face_models.MODEL_ID,
+            cv2.__version__,
+            face_models.OPENCV_ZOO_REVISION[:12],
+        )
+
+    def _require_everything_it_needs(self) -> None:
+        """Refuse with every reason at once: the acknowledgement of the weights' unverified
+        terms, a challenge pool five keypoints can perform, and the pinned files.
+
+        They used to be three checks that each raised alone, so an operator learnt them one
+        restart at a time. `reason` is still the first, which is what callers already read;
+        `reasons` is all of them, and `notes` what explains without blocking.
+        """
+        problems = face_readiness.face_startup_problems(self._settings)
+        blocking = face_readiness.blocking(problems)
+        if not blocking:
+            return
+
+        more = f" (and {len(blocking) - 1} more: see details.reasons)" if len(blocking) > 1 else ""
+        raise EngineUnavailableError(
+            f"The face engine cannot load: {blocking[0].message}.{more}",
+            details={
+                "reason": blocking[0].code,
+                "reasons": [problem.code for problem in blocking],
+                "problems": [problem.message for problem in blocking],
+                "notes": [problem.code for problem in problems if not problem.blocking],
+            },
+        )
+
+    def _say_under_what_terms_it_runs(self) -> None:
+        """The pinned weights have no verified commercial licence; running them is the operator's
+        recorded decision, and it is logged at every start so that it is never forgotten - once,
+        not once for every request that arrives while the files cannot be loaded."""
+        if "acknowledgement" in self._said_once:
+            return
+        self._said_once.add("acknowledgement")
 
         logger.warning(
             "Face models run under an operator acknowledgement: the weights' training-data terms "
@@ -142,15 +183,11 @@ class OpenCvFaceEngine:
             face_models.COMMERCIAL_USE,
         )
 
-    def _require_measurable_challenges(self) -> None:
-        """A challenge pool with `open_mouth`/`blink` can never be satisfied on five keypoints."""
-        if problems := face_config_problems(self._settings):
-            raise EngineUnavailableError(
-                "The liveness challenge pool asks for what this provider cannot measure.",
-                details={"reason": "challenge_actions_need_landmarks", "problems": problems},
-            )
-
     def _say_what_overrides_the_calibration(self) -> None:
+        if "overrides" in self._said_once:
+            return
+        self._said_once.add("overrides")
+
         if overridden := face_provider_overrides(self._settings):
             logger.warning(
                 "%d Face setting(s) were given explicitly and differ from the OpenCV provider's "

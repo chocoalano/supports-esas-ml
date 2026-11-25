@@ -104,33 +104,47 @@ def sha256_of(path: Path) -> str:
 
 
 def model_dir_problem(directory: Path | str | None, *, deep: bool = True) -> str | None:
-    """Why this directory cannot be run, or None.
+    """Why this directory cannot be run - the first reason - or None."""
+    problems = model_dir_problems(directory, deep=deep)
 
-    `deep` reads every byte of both files and compares the digests - about 80 ms - which is what
-    the engine does once, at load. Without it only presence and size are checked, which is what a
-    readiness probe can afford on every call.
+    return problems[0] if problems else None
+
+
+def model_dir_problems(directory: Path | str | None, *, deep: bool = True) -> list[str]:
+    """Every reason this directory cannot be run; empty when it can.
+
+    All of them, because an operator told only the first provisions one file, restarts, and
+    is told the second. `deep` reads every byte of the files that are there and the right
+    size and compares the digests - about 80 ms - which is what the engine does at load.
+    Without it only presence and size are checked, which is what a probe can afford often.
     """
     if directory is None or not str(directory).strip():
-        return "model_dir_not_set"
+        return ["model_dir_not_set"]
 
     root = Path(directory).expanduser()
     if not root.is_dir():
-        return "model_dir_missing"
+        return ["model_dir_missing"]
 
     # Everything that can be told without reading a byte is told first.
+    problems: list[str] = []
+    intact: list[ModelFile] = []
     for model in MODEL_FILES:
         path = root / model.filename
         if not path.is_file():
-            return f"{model.role}_file_missing"
-        if path.stat().st_size != model.size:
-            return f"{model.role}_size_mismatch"
+            problems.append(f"{model.role}_file_missing")
+        elif path.stat().st_size != model.size:
+            problems.append(f"{model.role}_size_mismatch")
+        else:
+            intact.append(model)
 
     if deep:
-        for model in MODEL_FILES:
-            if sha256_of(root / model.filename) != model.sha256:
-                return f"{model.role}_hash_mismatch"
+        problems.extend(
+            f"{model.role}_hash_mismatch"
+            for model in intact
+            if sha256_of(root / model.filename) != model.sha256
+        )
 
-    return None
+    return problems
 
 
 def manifest(directory: Path | str) -> dict:
