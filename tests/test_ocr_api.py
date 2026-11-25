@@ -577,6 +577,73 @@ def test_the_text_layer_is_painted_out_before_the_pictures_are_read(ocr_client, 
     assert given.min() < 100  # but the picture's ink is still there to be read
 
 
+def test_an_emoji_in_the_text_layer_does_not_stop_the_text_being_painted_out(
+    ocr_client, ocr_engine
+):
+    """One character outside the basic plane used to leave the page without a single box: there
+    was nothing to paint out, and the engine read the whole text layer a second time."""
+    import tempfile
+    from pathlib import Path
+
+    from app.services.ocr.pdf import PdfFile
+
+    picture = samples.render_text(["Faktur INV/2026/001", "Total"], size=(1600, 900))
+    lines = [NATIVE_LINES[0], NATIVE_LINES[1] + " *"]
+    box_of = (72, 200, 400, 225)
+    data = samples.build_pdf(
+        [PdfPage(text=lines, image=picture, image_box=box_of, to_unicode={"*": "\U0001f600"})]
+    )
+    twin = samples.build_pdf([PdfPage(text=lines, image=picture, image_box=box_of)])
+
+    (page,) = post_document(ocr_client, data).json()["data"]
+
+    # Where the first line stands, taken from the same page without the emoji.
+    work = Path(tempfile.mkdtemp()) / "document"
+    work.write_bytes(twin)
+    with PdfFile(work) as pdf:
+        box = pdf.native(0, with_words=False).lines[0].box
+    given = ocr_engine.images[0]
+    height, width = given.shape
+    region = (
+        slice(int(box.y * height), int((box.y + box.height) * height)),
+        slice(int(box.x * width), int((box.x + box.width) * width)),
+    )
+    assert given[region].min() == 255  # the text layer is gone from what the engine was given
+    assert page["method"] == "hybrid"
+    assert not any("Positions are unavailable" in w for w in page["warnings"])
+
+
+def test_a_text_layer_without_positions_is_never_read_again_as_a_picture(
+    ocr_settings, ocr_engine, monkeypatch
+):
+    """With no box to paint out, reading the pictures means reading the page - and every line
+    of its text layer a second time. The pictures are left unread and the page says so."""
+    from app.services.ocr import pdf as pdf_module
+
+    real = pdf_module.PdfFile.native
+
+    def without_boxes(self, index, *, with_words):
+        page = real(self, index, with_words=with_words)
+        for line in page.lines:
+            line.box = None
+            for word in line.words:
+                word.box = None
+        page.boxes_available = False
+        return page
+
+    monkeypatch.setattr(pdf_module.PdfFile, "native", without_boxes)
+    picture = samples.render_text(["Faktur INV/2026/001", "Total"], size=(1600, 900))
+
+    with make_ocr_client(limited(ocr_settings, ocr_pdf_isolation="off"), ocr_engine) as client:
+        (page,) = post_document(client, hybrid_pdf(picture)).json()["data"]
+
+    assert ocr_engine.reads == []  # the engine was not given the page at all
+    assert page["method"] == "native"
+    assert page["text"] == "\n".join(NATIVE_LINES)
+    assert any("Pictures on this page were not read" in w for w in page["warnings"])
+    assert any("Positions are unavailable" in w for w in page["warnings"])
+
+
 def test_a_picture_with_nothing_readable_in_it_leaves_the_page_native(ocr_settings):
     noise = FakeOcrEngine(lambda image: [RawWord("x", 0.2, 5, 5, 20, 20, (1, 1, 1))])
     picture = samples.render_text(["Faktur"], size=(1600, 900))

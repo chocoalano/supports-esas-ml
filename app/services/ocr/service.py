@@ -387,6 +387,15 @@ class OcrService:
             )
 
         if info.image_coverage >= HYBRID_IMAGE_COVERAGE:
+            if not native.boxes_available:
+                # Nothing can be painted out of the render, so the engine would be given the
+                # page with its text layer still on it - and would read every line of it again.
+                warnings.append(
+                    "Pictures on this page were not read: its text layer has no positions, so "
+                    "the text could not be kept out of the picture and would be read twice."
+                )
+                return _page(number, "native", native.lines, warnings)
+
             extra = self._read_pictures_on_text_page(
                 pdf, index, info, native.lines, params, deadline, budget
             )
