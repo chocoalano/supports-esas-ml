@@ -1012,6 +1012,19 @@ class Settings(BaseSettings):
 
         return malformed
 
+    @property
+    def duplicate_api_key_labels(self) -> list[str]:
+        """Labels that occur more than once, without exposing configured keys."""
+        seen: set[str] = set()
+        repeated: list[str] = []
+
+        for label, _ in self._labelled_api_keys():
+            if label in seen and label not in repeated:
+                repeated.append(label)
+            seen.add(label)
+
+        return repeated
+
     @field_validator(
         "cors_origins",
         "allowed_image_types",
