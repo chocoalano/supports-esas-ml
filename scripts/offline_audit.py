@@ -105,7 +105,33 @@ def probe() -> None:
     print(json.dumps(results))
 
 
+MODES = ("server", "worker", "probe")
+USAGE = (
+    "usage: offline_audit.py {server|worker|probe} [--log FILE] [worker arguments]\n"
+    "  server  the application under uvicorn on 127.0.0.1:$FSA_AUDIT_PORT\n"
+    "  worker  the PDF worker (through FSA_OCR_PDF_WORKER_COMMAND)\n"
+    "  probe   deliberate attempts to reach the internet: the negative control\n"
+    "Every network attempt is written to --log FILE, or to $FSA_AUDIT_LOG. A harness for\n"
+    "scripts/verify_offline.py and scripts/verify_face_offline.py, not for production."
+)
+
+
+def usage_error(problem: str) -> None:
+    """Exit 2, as argparse does for a command line it cannot use."""
+    print(f"offline_audit.py: {problem}\n{USAGE}", file=sys.stderr)
+    raise SystemExit(2)
+
+
 def main() -> None:
+    if sys.argv[1:2] in (["-h"], ["--help"]):
+        print(USAGE)
+        return
+    if len(sys.argv) < 2 or sys.argv[1] not in MODES:
+        problem = "no mode given" if len(sys.argv) < 2 else f"unknown mode {sys.argv[1]!r}"
+        usage_error(problem)
+    if sys.argv[1] == "server" and not os.environ.get("FSA_AUDIT_PORT", "").isdigit():
+        usage_error("server mode needs FSA_AUDIT_PORT, the port to listen on")
+
     mode, rest = sys.argv[1], sys.argv[2:]
     if rest[:1] == ["--log"]:
         install(rest[1])

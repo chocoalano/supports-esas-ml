@@ -601,6 +601,10 @@ berkas lokal, pemilik cocok, orang lain tidak, klip diverifikasi, challenge terb
 
 `scripts/evaluate_face_lfw.py`; aturan dibekukan di docstring sebelum jalan pertama (hash skrip
 yang menjalankannya tercatat di hasilnya: `e7b3a95e…`), dan **jalan pertama adalah yang resmi**.
+Batas atas 95% di bawah (Clopper-Pearson) dihitung dengan `scipy`, yang **tidak** ada di
+`requirements.txt`: ia ikut terpasang hanya lewat rantai dependensi provider lama. Tanpa `scipy`
+skrip tidak gagal — ia diam-diam memakai pendekatan normal dan angkanya sedikit berbeda — jadi
+untuk mengulang angka yang dipublikasikan, pasang `scipy` lebih dulu. Skripnya sendiri tidak diubah.
 Data: LFW (13.233 foto, 5.749 orang; arsip dicocokkan dengan checksum yang dipin scikit-learn),
 tidak ada data produksi.
 
@@ -1037,9 +1041,14 @@ Template di `deploy/` — contoh, bukan keputusan sizing:
 
 Urutannya: pasang dependency (`requirements.txt`), provision model, isi `speech.env`, pasang
 unit dan konfigurasi nginx, lalu jalankan `scripts/smoke_deploy.py` terhadap deployment itu —
-ia memeriksa isolasi rute kedua runtime, kontrak `/health`, setiap kasus STT/TTS, pemisahan
-jatah batas laju, dan (dengan `--systemd`, di host uji) stop/kill/restart Speech sambil Face
-dipanggil serta `strace` yang membuktikan transkripsi tidak membuka koneksi keluar.
+ia memeriksa isolasi rute ketiga runtime (Face, Speech, OCR; `--skip-ocr` bila OCR tidak
+dipasang), bahwa nginx menjawab 404 untuk setiap halaman tanpa kunci (`/`, `/demo`, `/docs`,
+`/redoc`, `/openapi.json`), kontrak `/health`, kesiapan OCR (`/ocr/ready`) dan satu dokumen yang
+benar-benar dibaca, setiap kasus STT/TTS, pemisahan jatah batas laju, dan (dengan `--systemd`,
+di host uji) role yang benar-benar diterima proses tiap unit (dibaca dari `/proc/<pid>/environ`,
+bukan dari berkas unit), stop/kill/restart Speech sambil Face dipanggil, serta `strace` yang
+membuktikan transkripsi tidak membuka koneksi keluar. **Skrip ini belum pernah dijalankan
+terhadap deployment Linux nyata.**
 
 **Foto untuk smoke test Face.** Pemeriksaan Face mengirim foto wajah sungguhan, dan repositori ini
 sengaja tidak menyimpan foto orang. Sediakan sendiri dua berkas dalam satu direktori dan sebutkan

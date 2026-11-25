@@ -256,3 +256,112 @@ def test_the_face_models_are_installed_readable_by_the_service_user(monkeypatch,
     provision.fetch(model, tmp_path)
 
     assert (tmp_path / model.filename).stat().st_mode & 0o777 == 0o644
+
+
+# --- every script answers --help, from anywhere --------------------------------------------------
+
+#: The frozen corpora are data, not programs.
+RUNNABLE = sorted(
+    path.name for path in SCRIPTS.glob("*.py") if not path.name.startswith("field_corpus")
+)
+
+
+def run_script(name: str, *arguments: str, cwd: Path) -> subprocess.CompletedProcess:
+    """From a directory that is not the repository, with nothing on PYTHONPATH: the way a script
+    is run on a server, by somebody who was told only its path."""
+    return subprocess.run(
+        [sys.executable, str(SCRIPTS / name), *arguments],
+        cwd=cwd,
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("name", RUNNABLE)
+def test_a_script_says_how_it_is_used_from_any_directory(name, tmp_path):
+    done = run_script(name, "--help", cwd=tmp_path)
+
+    assert done.returncode == 0, done.stderr[-600:]
+    assert "usage" in done.stdout.lower()
+    assert list(tmp_path.iterdir()) == []  # asking for help creates nothing
+
+
+def test_the_audit_harness_without_a_mode_says_which_modes_there_are(tmp_path):
+    done = run_script("offline_audit.py", cwd=tmp_path)
+
+    assert done.returncode == 2
+    assert "Traceback" not in done.stderr
+    for mode in ("server", "worker", "probe"):
+        assert mode in done.stderr
+
+
+def test_the_audit_harness_refuses_a_mode_it_does_not_have(tmp_path):
+    done = run_script("offline_audit.py", "serve", cwd=tmp_path)
+
+    assert done.returncode == 2
+    assert "Traceback" not in done.stderr
+
+
+# --- smoke_deploy: three runtimes, and everything the application serves without a key ---------
+
+
+def test_the_smoke_test_checks_every_keyless_page_the_application_serves(monkeypatch, settings):
+    """`/redoc` was not on the list. Derived from the application, so a page added there is a
+    page nginx is checked for."""
+    import smoke_deploy
+
+    from app.core.config import get_settings
+    from app.main import create_app
+
+    monkeypatch.setenv("FSA_RUNTIME_ROLE", "all")
+    get_settings.cache_clear()
+    try:
+        app = create_app()
+    finally:
+        get_settings.cache_clear()
+    prefix = settings.api_prefix
+    pages = {
+        route.path
+        for route in app.routes
+        if getattr(route, "path", "").startswith("/") and not route.path.startswith(prefix)
+    }
+
+    assert {"/", "/demo", "/docs", "/redoc", "/openapi.json"} <= pages
+    assert pages <= set(smoke_deploy.BLOCKED_PATHS)
+
+
+def test_the_smoke_test_knows_a_route_of_each_runtime_that_the_others_must_not_have():
+    import smoke_deploy
+
+    assert set(smoke_deploy.OWN_ROUTES) == {"face", "speech", "ocr"}
+    for role, routes in smoke_deploy.OWN_ROUTES.items():
+        assert routes, role
+        for _method, path in routes:
+            assert path.startswith("/api/v1/")
+    assert ("GET", "/api/v1/ocr/ready") in smoke_deploy.OWN_ROUTES["ocr"]
+
+
+def test_the_smoke_test_takes_the_ocr_runtime_or_is_told_there_is_none(tmp_path):
+    done = run_script("smoke_deploy.py", "--help", cwd=tmp_path)
+
+    for option in ("--ocr-upstream", "--ocr-key", "--skip-ocr"):
+        assert option in done.stdout
+
+
+# --- profile_models: the engine that is configured, named for what it is ------------------------
+
+
+def test_the_model_profile_measures_the_default_face_engine_and_names_the_legacy_one(tmp_path):
+    """It built `InsightFaceEngine` directly and reported it as "face": after the default engine
+    changed, the figure everybody quoted for Face was the legacy model's."""
+    import profile_models
+
+    done = run_script("profile_models.py", "--help", cwd=tmp_path)
+
+    assert "--face-provider" in done.stdout
+    assert "OpenCvFaceEngine" in profile_models.FACE["opencv_sface"]
+    assert "InsightFaceEngine" in profile_models.FACE["insightface"]
+    assert "InsightFaceEngine" not in profile_models.FACE["opencv_sface"]
