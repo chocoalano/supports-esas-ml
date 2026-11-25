@@ -96,6 +96,15 @@ class OpenCVFrameSampler:
             total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
             fps = fps if 0 < fps < 240 else None
             total_frames = total_frames if total_frames > 0 else None
+            if fps is None:
+                # A container with no frame count gets one worked out for it - duration
+                # x frame rate - so a rate that is not believed leaves a count that
+                # cannot be either. A Matroska stream with no frame duration reports
+                # its time base as its rate: 150 frames in five seconds read as "4918
+                # frames at 1000 fps", the stride became 1800 // 24 = 75, and two
+                # frames were sampled from a clip that had 150. Without a rate the
+                # clip is read as one of unknown length, which is what it is.
+                total_frames = None
 
             duration = total_frames / fps if (fps and total_frames) else None
             self._enforce_duration(duration)
@@ -108,7 +117,9 @@ class OpenCVFrameSampler:
                 min(total_frames, self._settings.max_decoded_frames) if total_frames else None
             )
             stride = self._initial_stride(decodable, fps, target)
-            kept, truncated = self._decode(capture, stride=stride, target=target)
+            kept, truncated, frames_read, seconds_read = self._decode(
+                capture, stride=stride, target=target
+            )
         finally:
             capture.release()
 
@@ -116,20 +127,26 @@ class OpenCVFrameSampler:
             raise VideoDecodeError("No frames could be decoded from the video.")
 
         frames = evenly_spaced(kept, target)
-        if duration is None and fps and kept:
-            duration = (kept[-1].index + 1) / fps
+        if duration is None:
             # Checked twice on purpose. A WebM written by a browser's
             # MediaRecorder routinely reports neither a frame count nor a
             # duration, so the check above sees nothing to check and the
             # documented 60-second limit silently stopped applying to exactly
             # the files this service is sent most. Once the clip has been
             # decoded its length is known, and the limit applies again.
+            #
+            # From the frame rate when there is one. When there is not - it was
+            # missing, or not believed - from the time stamp of the last frame
+            # read, which the stream carries whatever the container says about
+            # its rate: without that, a clip at 250 fps had no duration at all
+            # and the limit did not apply to it.
+            duration = (kept[-1].index + 1) / fps if fps else seconds_read
             self._enforce_duration(duration)
 
         return SampledVideo(
             frames=frames,
             fps=fps,
-            total_frames=total_frames or (kept[-1].index + 1),
+            total_frames=total_frames or frames_read,
             duration_seconds=round(duration, 3) if duration else None,
             truncated=truncated,
         )
@@ -176,14 +193,18 @@ class OpenCVFrameSampler:
             return max(1, int(round(fps / 4.0)))
         return 5
 
-    def _decode(self, capture, *, stride: int, target: int) -> tuple[list[SampledFrame], bool]:
-        """The sampled frames, and whether the clip had more than the cap allowed to read."""
+    def _decode(
+        self, capture, *, stride: int, target: int
+    ) -> tuple[list[SampledFrame], bool, int, float | None]:
+        """The sampled frames, whether the clip had more than the cap allowed to read, how
+        many frames were read, and the time stamp of the last of them (None if it has none)."""
         import cv2
 
         budget = self._settings.video_decode_budget_seconds
         give_up_at = time.monotonic() + budget if budget > 0 else None
 
         kept: list[SampledFrame] = []
+        seconds_read: float | None = None
         index = 0
         while index < self._settings.max_decoded_frames:
             # One `read()` is one native call and cannot be interrupted, but a clip is up
@@ -203,8 +224,10 @@ class OpenCVFrameSampler:
                 # What the container declared was a claim, and a stream may change size
                 # part-way: every frame that was actually decoded is held to the cap.
                 self._enforce_frame_size(frame.shape[1], frame.shape[0])
+            timestamp = capture.get(cv2.CAP_PROP_POS_MSEC) or 0.0
+            if timestamp > 0:
+                seconds_read = timestamp / 1000.0
             if index % stride == 0 and frame is not None and frame.size:
-                timestamp = capture.get(cv2.CAP_PROP_POS_MSEC) or 0.0
                 kept.append(
                     SampledFrame(
                         index=index,
@@ -227,7 +250,7 @@ class OpenCVFrameSampler:
                 logger.info(
                     "Stopped decoding at the %d frame cap.", self._settings.max_decoded_frames
                 )
-        return kept, truncated
+        return kept, truncated, index, seconds_read
 
 
 def evenly_spaced(frames: list[SampledFrame], target: int) -> list[SampledFrame]:
