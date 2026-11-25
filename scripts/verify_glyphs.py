@@ -14,7 +14,7 @@ Fonts come from the machine this runs on (macOS system fonts here); a font that 
 is skipped and said so. Nothing is copied from them. Fonts are split into sets so that the rules
 can be developed on one and measured on another (`--set dev|blind|blind2|blind3|blind4|blind5`):
 
-    PYTHONPATH=. .venv/bin/python scripts/verify_glyphs.py --tessdata <dir> --set blind
+    .venv/bin/python scripts/verify_glyphs.py --tessdata <dir> --set blind
 """
 
 from __future__ import annotations
@@ -29,10 +29,14 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from app.core.config import Settings
-from app.services.ocr import glyphs
-from app.services.ocr.lifecycle import Deadline
-from app.services.ocr.tesseract import TesseractEngine
+# The repository, wherever this is run from: it needed `PYTHONPATH=.` and said so only in the
+# docstring, so `--help` from any other directory was an ImportError.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from app.core.config import Settings  # noqa: E402
+from app.services.ocr import glyphs  # noqa: E402
+from app.services.ocr.lifecycle import Deadline  # noqa: E402
+from app.services.ocr.tesseract import TesseractEngine  # noqa: E402
 
 SUPP = "/System/Library/Fonts/Supplemental/"
 SYS = "/System/Library/Fonts/"

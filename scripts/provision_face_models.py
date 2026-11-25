@@ -4,8 +4,8 @@
 The Face runtime never downloads anything: a directory without the pinned files is a 503 that says
 which file is missing. This script is the one step of a deployment allowed to reach the network.
 
-    sudo -u fsa /opt/fsa/.venv/bin/python scripts/provision_face_models.py \\
-        --dir /opt/fsa/models/face            # or --env-file /etc/fsa/face.env
+    sudo -u faceapi /opt/face-api/venv/bin/python scripts/provision_face_models.py \\
+        --dir /opt/face-api/models/face       # or --env-file /opt/face-api/app/.env
 
 It fetches YuNet (detection) and SFace (embedding) from the OpenCV Zoo *at the commit pinned in
 `app/services/face_models.py`* - Git LFS serves the bytes, the repository holds a pointer - and
@@ -15,8 +15,9 @@ what is *not* established about using them) and loads them through the service's
 
 What this does NOT do: it does not make the weights licensed for commercial use. The manifest says
 `commercial_use: unverified`, because it is, and the engine will not run the models until the
-operator sets `FSA_FACE_MODEL_LICENSE_ACK` (see the README, "Lisensi model Face"). `--check-load`
-sets the acknowledgement for this process only, to prove the files load; it changes nothing on disk.
+operator sets `FSA_FACE_MODEL_LICENSE_ACK` (see the README, "Face engine" - "Status lisensi
+komersial"). `--check-load` sets the acknowledgement for this process only, to prove the files
+load; it changes nothing on disk.
 """
 
 from __future__ import annotations

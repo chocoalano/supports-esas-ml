@@ -41,6 +41,10 @@ MemorySwapMax=0
 TasksMax=64
 LimitNOFILE=1024
 
+# The profile's deadlines are longer than the unit's default assumes (reading 120 s, matching
+# 60 s): a stop waits for the longest request in hand, 210 s, before anything is killed.
+TimeoutStopSec=240
+
 # Backoff between restarts (systemd 254 and later; older versions ignore the two lines below
 # and use RestartSec alone).
 Restart=on-failure
@@ -51,7 +55,25 @@ RestartSec=5
 # The kernel's OOM killer prefers this unit over sshd and the shell you would fix it from.
 OOMScoreAdjust=300
 
-# One worker, always. The application also refuses to boot with WEB_CONCURRENCY above 1.
+# What happens at the wall, said plainly (NOT observed on Linux - reason it through before
+# relying on it). MemoryMax is on the whole tree, and it is lower than the PDF worker's own
+# ceiling under this profile (FSA_OCR_PDF_WORKER_MEMORY_MB=1024), so here the cgroup, not the
+# worker's rlimit, is what stops a document that needs too much. The kernel then kills one
+# process of the unit - usually the largest: a PDF worker or Tesseract - and systemd's default
+# OOMPolicy=stop stops the *whole unit* for it. Restart=on-failure starts it again, and
+# StartLimitBurst above counts that start: three such documents in five minutes and the service
+# stays down until somebody runs `systemctl reset-failed fsa-ocr`. That is the intended meaning
+# of "then stop and be looked at", but it is also something one caller's documents can cause.
+#
+# OOMPolicy=continue leaves the unit running when a child is killed: the application sees the
+# worker die, answers that one request with an error, and the next request is served. It is the
+# setting to try if `oom_kill` in memory.events rises while the service itself is healthy - and
+# it is left off because nobody has yet watched this unit hit the wall on a real host.
+#OOMPolicy=continue
+
+# One worker. A default (a WEB_CONCURRENCY line in ocr.env replaces it), and one that cannot be
+# raised by accident: with FSA_OCR_PROFILE=low_resource the application refuses to boot when
+# WEB_CONCURRENCY is above 1, and says which variable.
 Environment=WEB_CONCURRENCY=1
 
 # The OCR runtime needs no network but localhost (README, "Kebijakan OCR"). Not yet verified on

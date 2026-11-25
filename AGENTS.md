@@ -328,9 +328,12 @@ Ini semua sudah diketahui, terdokumentasi di `README.md:871`, dan dipilih sadar:
 - **Body multipart diparse dan di-spool sebelum API key diperiksa.** FastAPI membaca form
   sebelum dependency apa pun jalan, jadi `GuardDep` tidak melindungi disk/CPU dari upload
   tanpa kunci (terbukti: parser berjalan sekali sebelum 401, di Face dan Speech). Batas yang
-  sebenarnya adalah `client_max_body_size` di nginx (128m Face, 32m Speech) dan `limit_req` —
-  jangan menjalankan aplikasi ini langsung ke jaringan tanpa reverse proxy. Menambah batas
-  ukuran body di aplikasi ditimbang dan **tidak** dipilih.
+  sebenarnya ada di nginx: `client_max_body_size` (128m Face, 32m Speech) untuk ukuran satu body,
+  dan zona **per-pengirim** `fsa_sender` + `limit_conn` (dikunci pada alamat klien,
+  `deploy/nginx/fsa-zones.conf`) untuk jumlahnya. Zona per-workspace (`faceapi`/`speech`/`ocr`)
+  dikunci pada header kiriman pemanggil, jadi **tidak** membatasi pengirim tanpa kunci — jangan
+  menyebutnya sebagai batas itu. Jangan menjalankan aplikasi ini langsung ke jaringan tanpa
+  reverse proxy. Menambah batas ukuran body di aplikasi ditimbang dan **tidak** dipilih.
 - **Token challenge bisa dipakai ulang selama masih berlaku.** Tanda tangan HMAC membuktikan
   token itu asli, bukan bahwa belum pernah dipakai, dan service stateless tidak bisa tahu.
   Sekali-pakai adalah tanggung jawab pemanggil: klaim `challenge_id` **dari payload token**
@@ -417,7 +420,7 @@ make run           # uvicorn --reload di 127.0.0.1:8001
 make serve         # 2 worker, gaya produksi
 make test          # pytest
 make lint          # ruff check
-make fmt           # ruff check --fix + format
+make fmt           # ruff check --fix + format; berkas terlindungi/beku dikecualikan di pyproject
 
 # Speech
 scripts/provision_stt_model.py --env-file <speech.env>   # unduh + verifikasi offline
@@ -464,10 +467,13 @@ membaca komentarnya.
 
 ## 9. Ekstraksi field: apa yang perlu diketahui sebelum mengubahnya
 
-- **Jangan menjalankan `ruff format` pada direktori yang berisi berkas terlindungi** (`app/`,
-  `app/services/`, `app/api/routes/`). Dua kali pekerjaan ini memformat ulang `verification.py`,
-  `media.py`, dan lainnya tanpa sengaja dan harus dikembalikan dengan `git checkout`. Format hanya
-  path milik sendiri; periksa `git diff --stat HEAD -- <berkas terlindungi>` kosong.
+- **`ruff format` tidak boleh menyentuh berkas terlindungi atau korpus beku — dan sekarang
+  konfigurasinya yang menjaga, bukan ingatan.** Dua kali pekerjaan ini memformat ulang `verification.py`,
+  `media.py`, dan lainnya tanpa sengaja dan harus dikembalikan dengan `git checkout`. Berkas §B.3,
+  `scripts/field_corpus*.py`, dan berkas Face yang dirawat di `main` ada di `[tool.ruff.format] exclude`
+  (`pyproject.toml`, dengan `force-exclude`), jadi `make fmt` dan `ruff format <berkas>` melewatinya;
+  `tests/test_ops_scripts.py` gagal bila salah satunya kembali bisa diformat. Jangan menghapus baris dari
+  daftar itu agar suatu berkas "rapi", dan tetap periksa `git diff --stat HEAD -- <berkas terlindungi>` kosong.
 - **Mutasi dulu, percaya kemudian.** Aturan inti diuji dengan menonaktifkannya satu per satu dan
   memastikan suite gagal; beberapa mutan sengaja dibiarkan (pengaman berlapis) dan itu tercatat di laporan.
 - **Tiga kegagalan generik yang ditemukan dari korpus nyata** (semua punya test): tabel tertukar

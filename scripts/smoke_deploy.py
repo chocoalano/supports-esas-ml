@@ -1,15 +1,24 @@
-"""Smoke-test a deployed pair of runtimes: fsa-face and fsa-speech behind nginx.
+"""Smoke-test a deployment: fsa-face, fsa-speech and fsa-ocr behind nginx.
 
 Run on the server after systemd and nginx are up (step 18). HTTP checks go
-through the public URL, the way Laravel calls it, and straight to the two
+through the public URL, the way Laravel calls it, and straight to the
 upstreams to prove each runtime serves only its own routes. With --systemd
-(as root) it also stops, kills and restarts fsa-speech while Face is being
+(as root) it also reads the environment each unit's process was really
+started with, stops, kills and restarts fsa-speech while Face is being
 called, reads the unit's limits, and watches fsa-speech's system calls during
 a transcription to show it opens no network connection.
 
-    sudo /opt/face-api/venv/bin/python scripts/smoke_deploy.py \\
+A deployment without the OCR runtime says so with --skip-ocr; otherwise OCR
+is checked like the other two (readiness, routing, the key, one document).
+
+    sudo FSA_SMOKE_IMAGES=/path/to/two/photographs /opt/face-api/venv/bin/python \\
+        scripts/smoke_deploy.py \\
         --url https://face-api.example.com --face-key "$FACE_KEY" --speech-key "$SPEECH_KEY" \\
         --audio clip.wav --systemd --output smoke.json
+
+The Face checks send real photographs. The repository holds none: FSA_SMOKE_IMAGES names a
+directory with the two files `scripts/smoke_face.py` describes, and the script stops at once
+without them. It also needs httpx and PyAV in the interpreter it runs under.
 
 Exit status 0 only when every check passed.
 """
@@ -47,6 +56,72 @@ class Checks:
     @property
     def failed(self) -> list[str]:
         return [name for name, result in self.results.items() if not result["ok"]]
+
+
+#: Everything the application answers without a key outside the API, in any role. nginx is
+#: what closes them (`location / { return 404; }`), so each is asked for through it.
+#: tests/test_ops_scripts.py derives the list from the application and fails on a new page.
+BLOCKED_PATHS = ("/", "/demo", "/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json")
+
+#: Routes of each runtime that neither of the other two may answer: a request that reaches the
+#: wrong process is a 404 there, not a model loading.
+OWN_ROUTES: dict[str, tuple[tuple[str, str], ...]] = {
+    "face": (
+        ("POST", "/api/v1/face/verify"),
+        ("POST", "/api/v1/face/verify-image"),
+        ("POST", "/api/v1/liveness/challenge"),
+    ),
+    "speech": (
+        ("GET", "/api/v1/speech/capabilities"),
+        ("GET", "/api/v1/speech/voices"),
+    ),
+    "ocr": (
+        ("GET", "/api/v1/ocr/ready"),
+        ("POST", "/api/v1/ocr/extract"),
+    ),
+}
+
+
+def page_of_text(text: str) -> bytes:
+    """A PNG with one line of printed text: a document any OCR reads."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    image = Image.new("L", (900, 220), 255)
+    ImageDraw.Draw(image).text((40, 70), text, fill=0, font=ImageFont.load_default(size=56))
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+
+    return buffer.getvalue()
+
+
+# -- what a unit's process was really started with ----------------------------------------
+
+
+def parse_environ(raw: bytes) -> dict[str, str]:
+    """`/proc/<pid>/environ`: NAME=value entries separated by NUL bytes."""
+    environment: dict[str, str] = {}
+    for entry in raw.split(b"\0"):
+        name, separator, value = entry.decode("utf-8", "replace").partition("=")
+        if separator and name:
+            environment[name] = value
+
+    return environment
+
+
+def process_environment(pid: str, proc: Path = Path("/proc")) -> dict[str, str]:
+    """The environment a running process was given, or {} when it cannot be read.
+
+    Not `systemctl show -p Environment`: that prints the unit's `Environment=` lines, which an
+    EnvironmentFile replaces and which say nothing of what env(1) set on the command line. It
+    showed the role a unit *asked* for whatever the process had actually received. Linux only,
+    and needs the rights to read another user's process (root).
+    """
+    if not pid.isdigit() or pid == "0":
+        return {}
+    try:
+        return parse_environ((proc / pid / "environ").read_bytes())
+    except OSError:
+        return {}
 
 
 # -- audio fixtures ----------------------------------------------------------------------
@@ -114,23 +189,38 @@ def main() -> None:
     parser.add_argument("--url", required=True, help="Public base URL, through nginx.")
     parser.add_argument("--face-upstream", default="http://127.0.0.1:8001")
     parser.add_argument("--speech-upstream", default="http://127.0.0.1:8002")
+    parser.add_argument("--ocr-upstream", default="http://127.0.0.1:8003")
     parser.add_argument("--face-key", required=True)
     parser.add_argument("--speech-key", required=True)
+    parser.add_argument("--ocr-key", help="Required unless --skip-ocr.")
+    parser.add_argument(
+        "--skip-ocr", action="store_true", help="This deployment has no OCR runtime."
+    )
     parser.add_argument("--audio", type=Path, required=True, help="An Indonesian recording.")
     parser.add_argument("--insecure", action="store_true", help="Accept a self-signed cert.")
     parser.add_argument("--systemd", action="store_true", help="Also stop/kill/restart (root).")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if not args.skip_ocr and not args.ocr_key:
+        parser.error("--ocr-key is required (or --skip-ocr for a deployment without OCR)")
+
+    from smoke_face import require_images, still_fixtures
+
+    require_images()  # the two photographs: FSA_SMOKE_IMAGES - said now, not after ten checks
 
     import httpx
-    from smoke_face import still_fixtures
 
     checks = Checks()
     public = httpx.Client(base_url=args.url, verify=not args.insecure, timeout=180)
     face_up = httpx.Client(base_url=args.face_upstream, timeout=180)
     speech_up = httpx.Client(base_url=args.speech_upstream, timeout=180)
+    ocr_up = httpx.Client(base_url=args.ocr_upstream, timeout=200)
     face_headers = {"X-API-Key": args.face_key}
     speech_headers = {"X-API-Key": args.speech_key}
+    ocr_headers = {"X-API-Key": args.ocr_key or ""}
+    upstreams = {"face": (face_up, face_headers), "speech": (speech_up, speech_headers)}
+    if not args.skip_ocr:
+        upstreams["ocr"] = (ocr_up, ocr_headers)
     refs, capture = still_fixtures()
 
     def verify_face() -> tuple[int, float, str | None]:
@@ -182,17 +272,20 @@ def main() -> None:
     checks.record("speech_through_nginx", response.status_code == 200, status=response.status_code)
     capabilities = response.json() if response.status_code == 200 else {}
 
-    for path in ("/api/v1/speech/capabilities", "/api/v1/speech/voices"):
-        status = face_up.get(path, headers=face_headers).status_code
-        checks.record(f"face_runtime_has_no{path.replace('/', '_')}", status == 404, status=status)
-    for path in ("/api/v1/face/verify", "/api/v1/face/verify-image", "/api/v1/liveness/challenge"):
-        status = speech_up.post(path, headers=speech_headers).status_code
-        checks.record(
-            f"speech_runtime_has_no{path.replace('/', '_')}", status == 404, status=status
-        )
-    for path in ("/", "/demo", "/docs", "/openapi.json"):
+    # Each runtime, asked directly for the routes of the others: 404, with its own key.
+    for role, (client, headers) in upstreams.items():
+        for owner, routes in OWN_ROUTES.items():
+            if owner == role or owner not in upstreams:
+                continue
+            for method, path in routes:
+                status = client.request(method, path, headers=headers).status_code
+                checks.record(
+                    f"{role}_runtime_has_no{path.replace('/', '_')}", status == 404, status=status
+                )
+    for path in BLOCKED_PATHS:
         status = public.get(path, follow_redirects=False).status_code
-        checks.record(f"nginx_blocks_{path.strip('/') or 'root'}", status == 404, status=status)
+        name = path.strip("/").replace("/", "_").replace(".", "_") or "root"
+        checks.record(f"nginx_blocks_{name}", status == 404, status=status)
     health = public.get("/api/v1/health")
     checks.record(
         "health_contract_unchanged",
@@ -200,6 +293,35 @@ def main() -> None:
         and set(health.json()) == {"status", "version", "model", "model_loaded"},
         status=health.status_code,
     )
+
+    # -- OCR ---------------------------------------------------------------------------
+    if not args.skip_ocr:
+        response = public.get("/api/v1/ocr/ready")
+        ready = response.json() if response.status_code in (200, 503) else {}
+        checks.record(
+            "ocr_ready_through_nginx",
+            response.status_code == 200,
+            status=response.status_code,
+            reason=ready.get("reason"),
+        )
+        page = page_of_text("FAKTUR 2026")
+        response = public.post(
+            "/api/v1/ocr/extract", files={"file": ("page.png", page, "image/png")}
+        )
+        checks.record("ocr_refuses_without_a_key", response.status_code == 401, code=code(response))
+        response = public.post(
+            "/api/v1/ocr/extract",
+            headers=ocr_headers,
+            files={"file": ("page.png", page, "image/png")},
+        )
+        pages = response.json().get("data", []) if response.status_code == 200 else []
+        text = " ".join(page.get("text", "") for page in pages)
+        checks.record(
+            "ocr_reads_a_document_through_nginx",
+            response.status_code == 200 and "2026" in text,
+            status=response.status_code,
+            text=text[:80],
+        )
 
     # -- STT ---------------------------------------------------------------------------
     pcm = read_pcm(args.audio)
@@ -280,7 +402,7 @@ def main() -> None:
 
     # -- systemd ----------------------------------------------------------------------------
     if args.systemd:
-        systemd_checks(checks, verify_face, transcribe, wav)
+        systemd_checks(checks, verify_face, transcribe, wav, ocr=not args.skip_ocr)
 
     args.output.write_text(json.dumps(checks.results, indent=2, ensure_ascii=False))
     if checks.failed:
@@ -288,7 +410,9 @@ def main() -> None:
     print(f"all {len(checks.results)} checks passed")
 
 
-def systemd_checks(checks: Checks, verify_face, transcribe, wav: bytes) -> None:  # noqa: ANN001
+def systemd_checks(  # noqa: ANN001
+    checks: Checks, verify_face, transcribe, wav: bytes, *, ocr: bool = True
+) -> None:
     def show(unit: str, prop: str) -> str:
         return subprocess.run(
             ["systemctl", "show", unit, "-p", prop, "--value"], capture_output=True, text=True
@@ -306,9 +430,21 @@ def systemd_checks(checks: Checks, verify_face, transcribe, wav: bytes) -> None:
     # fail: reported so the result says what was running.
     for prop in ("MemoryMax", "CPUWeight", "OOMScoreAdjust"):
         checks.info(f"speech_{prop}", show("fsa-speech", prop))
-    environment = show("fsa-speech", "Environment")
-    checks.record("speech_offline_mode", "HF_HUB_OFFLINE=1" in environment)
-    checks.record("speech_role_pinned_by_unit", "FSA_RUNTIME_ROLE=speech" in environment)
+    # The environment of the running process, not the unit file's view of it.
+    environment = process_environment(show("fsa-speech", "MainPID"))
+    checks.record(
+        "speech_offline_mode",
+        environment.get("HF_HUB_OFFLINE") == "1",
+        found=environment.get("HF_HUB_OFFLINE"),
+    )
+    checks.record(
+        "speech_runs_as_the_speech_role",
+        environment.get("FSA_RUNTIME_ROLE") == "speech",
+        found=environment.get("FSA_RUNTIME_ROLE"),
+    )
+    for unit, role in (("fsa-face", "face"), *((("fsa-ocr", "ocr"),) if ocr else ())):
+        found = process_environment(show(unit, "MainPID")).get("FSA_RUNTIME_ROLE")
+        checks.record(f"{role}_runs_as_the_{role}_role", found == role, found=found)
 
     # Face latency before, Speech stopped, Speech restarted, Face latency after.
     before = [verify_face()[1] for _ in range(5)]

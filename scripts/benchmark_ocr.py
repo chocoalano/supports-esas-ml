@@ -47,10 +47,20 @@ def main() -> None:
         description=__doc__, formatter_class=argparse.RawTextHelpFormatter
     )
     parser.add_argument("--tessdata", required=True)
-    parser.add_argument("--with-face", action="store_true", help="Also measure Face beside OCR.")
+    parser.add_argument(
+        "--with-face",
+        action="store_true",
+        help="Also measure Face beside OCR. Needs the two photographs of scripts/smoke_face.py "
+        "(FSA_SMOKE_IMAGES) and a Face engine that loads (FSA_FACE_MODEL_DIR, "
+        "FSA_FACE_MODEL_LICENSE_ACK).",
+    )
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.with_face:
+        from smoke_face import require_images
+
+        require_images()
 
     os.environ.update(
         FSA_RUNTIME_ROLE="all" if args.with_face else "ocr",

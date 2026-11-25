@@ -5,8 +5,11 @@ The OCR runtime never downloads anything: `FSA_OCR_SEMANTIC_ENABLED` with no mod
 runtime that matches fields on the lexicon alone and says so. This script is the one step in a
 deployment that is allowed to reach the network, and it only reaches the model's own publisher:
 
-    sudo -u fsa /opt/fsa/.venv/bin/python scripts/provision_semantic_model.py \\
-        --env-file /etc/fsa/ocr.env
+    sudo -u faceapi /opt/face-api/venv/bin/python scripts/provision_semantic_model.py \\
+        --env-file /opt/face-api/ocr.env
+
+Run it as the user the service runs as (or any user: the files are installed world-readable,
+mode 0644, so the service can read what another account provisioned).
 
 1. downloads two files from the *publisher's* repository, `intfloat/multilingual-e5-small`, at a
    pinned revision - the publisher's own int8 ONNX export and its tokenizer, not a third party's
@@ -113,10 +116,18 @@ def fetch(name: str, remote: str, digest: str, directory: Path) -> str:
             f"({found[:12]}... != {digest[:12]}...); nothing was installed."
         )
 
+    # Beside the target and moved into place, so a reader never sees half a model. `mkstemp`
+    # makes the file 0600 and a rename keeps that: provisioned as root, the model was unreadable
+    # to the service user while this script - still root - reported that it loads.
     handle, temporary = tempfile.mkstemp(dir=directory, suffix=".part")
-    with os.fdopen(handle, "wb") as out:
-        out.write(data)
-    os.replace(temporary, target)
+    try:
+        with os.fdopen(handle, "wb") as out:
+            out.write(data)
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, target)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
 
     return f"downloaded ({len(data)} bytes)"
 

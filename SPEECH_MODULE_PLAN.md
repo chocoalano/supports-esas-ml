@@ -136,8 +136,8 @@ Akibatnya:
 | Observability, konkurensi, kesiapan boot, error netral | ✅ |
 | Dokumentasi (README, AGENTS) | ✅ |
 | Template deployment generik (`deploy/`) | ✅ |
-| Regresi Face | ✅ OpenAPI role `face` byte-identik dengan `f1f002f`; skor `buffalo_l` nyata identik base vs branch (macOS) |
-| **Kompatibilitas Linux py3.10/3.11/3.12** | ⏳ **gerbang merge yang tersisa** — `scripts/linux_validation.sh matrix` di Ubuntu 24.04 x86_64; tidak ada host Linux di sesi ini |
+| Regresi Face | ✅ OpenAPI role `face` byte-identik dengan `f1f002f`; skor `buffalo_l` nyata identik base vs branch (macOS). *Diukur sebelum engine bawaan diganti ke YuNet + SFace: bukti itu berlaku untuk provider lama (`FSA_FACE_PROVIDER=insightface`), bukan untuk engine bawaan sekarang, yang skornya berada pada skala lain dan tidak dibandingkan dengan `buffalo_l`.* |
+| **Kompatibilitas Linux py3.10/3.11/3.12** | ⏳ **gerbang merge yang tersisa** — `scripts/linux_validation.sh matrix` di Ubuntu 24.04 x86_64; tidak ada host Linux di sesi ini. Skripnya ditulis ulang setelah penggantian engine (lihat catatan di bawah) dan **belum pernah dijalankan di Linux**. |
 
 `scripts/linux_validation.sh`:
 
@@ -149,6 +149,23 @@ sudo CONFIRM_THROWAWAY_HOST=yes scripts/linux_validation.sh staging   # uji temp
 
 Bila hasil Linux berbeda dengan resolver/dry-run, **hasil Linux yang berlaku**; bila dependency
 Face harus berubah, **STOP dan laporkan**.
+
+**Yang berubah pada gerbang ini setelah engine Face diganti** (isi gerbangnya, bukan statusnya —
+tetap ⏳):
+
+- Jalur bawaan tidak lagi memasang, mengimpor, atau mengukur `insightface`. Pemeriksaan provider
+  lama (build dari sdist, skor `buffalo_l` base vs branch) hanya berjalan dengan
+  `LEGACY_INSIGHTFACE=1`.
+- Perbandingan paket (`drift`) membandingkan install commit dasar **tanpa** paket model lamanya;
+  paket yang hanya ada di commit dasar dilaporkan, bukan digagalkan.
+- Smoke Face nyata memakai engine bawaan dan butuh tiga hal yang hanya bisa diberikan operator:
+  `FSA_FACE_MODEL_DIR` (sudah diprovision), `FSA_FACE_MODEL_LICENSE_ACK` (tidak pernah diisi oleh
+  skrip), dan `FSA_SMOKE_IMAGES`. Tanpa itu baris `SKIPPED` ditulis ke ringkasan — lulus tanpa
+  pemeriksaan itu **bukan** gerbang yang utuh. Skor dibandingkan hanya antar-commit dengan engine
+  yang sama (`FACE_BASE_COMMIT`, bawaan `1a9ffa7`); skor dua engine tidak pernah dibandingkan.
+- Ditambahkan: suite pada install ringan (`requirements-test.txt`), mesin OCR nyata beserta data
+  bahasanya, dan — pada `staging` — unit `fsa-ocr`, `/api/v1/ocr/ready`, serta
+  `scripts/check_deploy_env.py` untuk ketiga berkas env sebelum unit dijalankan.
 
 ### R.7 Karakteristik model (bukan sizing)
 
@@ -467,11 +484,19 @@ Harus dinyatakan, bukan disembunyikan:
 
 | # | Verifikasi | Di mana |
 |---|---|---|
-| 1 | `pip install -r requirements.txt` penuh (termasuk build insightface) + `pip check` + import di **3.10** | Ubuntu, container/VM |
+| 1 | `pip install -r requirements.txt` penuh + `pip check` + import di **3.10** | Ubuntu, container/VM |
 | 2 | Idem di **3.11** | Ubuntu |
 | 3 | Idem di **3.12** | Ubuntu |
 | 4 | `make test` hijau di ketiganya | Ubuntu |
 | 5 | Face verification nyata (5 foto + klip) memberi skor identik sebelum/sesudah | Ubuntu |
+
+> **Catatan setelah penggantian engine Face (belum ada satu pun dari kelima baris ini yang
+> dijalankan).** Baris 1 semula berbunyi "termasuk build insightface": `insightface` tidak lagi
+> ada di `requirements.txt`; build-nya dari sdist hanya diperiksa untuk provider lama
+> (`requirements-legacy-insightface.txt`, `LEGACY_INSIGHTFACE=1`). Baris 5 ditulis untuk
+> `buffalo_l` di kedua sisi; untuk engine bawaan sekarang artinya "skor engine bawaan identik
+> antara commit yang memperkenalkannya dan commit ini", dan untuk provider lama tetap seperti
+> tertulis. Skor `buffalo_l` dan skor SFace tidak dibandingkan satu sama lain.
 
 Kalau salah satu memaksa perubahan versi dependency Face stack → **STOP dan laporkan** sesuai
 instruksi §4.

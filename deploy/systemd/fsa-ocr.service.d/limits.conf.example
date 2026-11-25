@@ -29,12 +29,10 @@
 # Which process the kernel's OOM killer prefers on a host that runs out.
 #OOMScoreAdjust=<n>
 
-# The PDF worker is a subprocess that opens untrusted files. On Linux it is worth confining the
-# whole unit, which also confines the worker (check each against what your host allows):
-#NoNewPrivileges=true
-#PrivateTmp=true
-#ProtectSystem=strict
-#ReadWritePaths=/var/lib/fsa/tmp
+# The PDF worker is a subprocess that opens untrusted files. The unit already confines the whole
+# process tree, the worker included (NoNewPrivileges, PrivateTmp, ProtectSystem=strict,
+# ProtectHome; what it may write is its private /tmp and /var/lib/fsa-ocr/tmp, the unit's
+# StateDirectory). Two more, to check against what your host allows:
 #RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 #SystemCallFilter=@system-service
 

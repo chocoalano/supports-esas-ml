@@ -7,10 +7,51 @@ requires-python = ">=3.10,<3.13"
 [tool.ruff]
 line-length = 100
 target-version = "py310"
+# A file named on the command line - by an editor, by a hook - is excluded like any other.
+# Without this, `exclude` only applies to files found by walking a directory.
+force-exclude = true
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 ignore = ["B008"]  # FastAPI uses callables in argument defaults on purpose.
+
+[tool.ruff.format]
+# What `make fmt` (`ruff format .`) must never rewrite. `ruff check` still lints all of it.
+# tests/test_ops_scripts.py fails if the first two groups ever become reformattable.
+exclude = [
+    # Protected (SPEECH_MODULE_PLAN.md, B.3): a change here is a requirement violation, and a
+    # reformatting is a change. Twice `ruff format` rewrote some of these by accident.
+    "app/services/verification.py",
+    "app/services/liveness.py",
+    "app/services/challenge.py",
+    "app/services/face_engine.py",
+    "app/services/video.py",
+    "app/services/media.py",
+    "app/api/security.py",
+    "app/api/throttle.py",
+    "app/schemas/verification.py",
+    "app/schemas/liveness.py",
+    # Frozen ground truth: written before the engine was run against it, and not edited after.
+    "scripts/field_corpus*.py",
+    # Files the formatter would still change today. The Face ones are maintained on `main` and
+    # arrive here by merge (AGENTS.md, section 5): reformatted here, they conflict on every
+    # later merge. The three Speech tests were written before the formatter was run on tests.
+    # Each is a diff nobody asked for until its owner formats it on purpose - drop its line
+    # then. Do not add to this group: a new file is formatted when it is written.
+    "app/api/routes/liveness.py",
+    "app/api/routes/verify.py",
+    "app/core/logging.py",
+    "tests/conftest.py",
+    "tests/test_access.py",
+    "tests/test_audio_validation.py",
+    "tests/test_liveness.py",
+    "tests/test_scoring.py",
+    "tests/test_speech_isolation.py",
+    "tests/test_speech_settings.py",
+    "tests/test_verify.py",
+    # The examples in the documentation are written to be read, not to be formatted.
+    "*.md",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

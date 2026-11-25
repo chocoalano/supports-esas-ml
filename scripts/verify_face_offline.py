@@ -128,6 +128,9 @@ def main() -> None:
     args = parser.parse_args()
     if not Path("/usr/bin/sandbox-exec").exists():
         raise SystemExit("this harness needs macOS sandbox-exec")
+    # The two photographs (FSA_SMOKE_IMAGES). The impostor is cut from a fixed region of
+    # `t1`, so this harness wants the original insightface sample of that name, not any picture.
+    smoke_face.require_images()
 
     from app.services import face_models
 

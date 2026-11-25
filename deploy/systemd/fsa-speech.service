@@ -26,17 +26,29 @@ Group=faceapi
 # Deliberately not /opt/face-api/app: the settings loader also reads `.env` from
 # the working directory, and the Face runtime's `.env` must not leak into this
 # one. The code is found through --app-dir instead.
-WorkingDirectory=/opt/face-api/speech
+#
+# systemd makes the directory - /run/fsa-speech, owned by the unit's user, new and
+# empty at every start and removed at stop - so there is no step to forget and no
+# `.env` that could be waiting in it. Nothing is written there.
+RuntimeDirectory=fsa-speech
+WorkingDirectory=/run/fsa-speech
 # Holds the Speech settings and WEB_CONCURRENCY, uvicorn's worker count.
 EnvironmentFile=/opt/face-api/speech.env
-Environment=FSA_RUNTIME_ROLE=speech
+# Defaults, and only that: systemd lets a line of the same name in the EnvironmentFile replace
+# an `Environment=` line, whatever their order here. That is wanted for these two - a
+# deployment that must not send text to an online voice provider writes
+# FSA_TTS_ENABLED=false in speech.env, and it holds.
 Environment=FSA_STT_ENABLED=true
 Environment=FSA_TTS_ENABLED=true
-# The model is provisioned before start (scripts/provision_stt_model.py); this
-# process never downloads. A missing model is a fast 503, not a network wait.
-Environment=HF_HUB_OFFLINE=1
+# What must not be changeable from the env file is set by env(1) on the command line, inside
+# the process that becomes uvicorn and after both of the above:
+#   FSA_RUNTIME_ROLE  what this unit is. A speech.env copied from .env.example says `face`.
+#   HF_HUB_OFFLINE    the model is provisioned before start (scripts/provision_stt_model.py);
+#                     this process never downloads. A missing model is a fast 503, not a
+#                     network wait.
 # No --workers: uvicorn takes WEB_CONCURRENCY from the environment (default 1).
-ExecStart=/opt/face-api/venv/bin/uvicorn app.main:app --app-dir /opt/face-api/app \
+ExecStart=/usr/bin/env FSA_RUNTIME_ROLE=speech HF_HUB_OFFLINE=1 \
+    /opt/face-api/venv/bin/uvicorn app.main:app --app-dir /opt/face-api/app \
     --host 127.0.0.1 --port 8002 --timeout-keep-alive 65
 Restart=on-failure
 RestartSec=5

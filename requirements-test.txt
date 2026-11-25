@@ -1,12 +1,19 @@
-# Light dependency set for CI: the suite fakes the face engine, so the ~300 MB
-# of ONNX weights (onnxruntime + insightface) are not needed to run it.
+# Light dependency set for running the suite: every engine is faked, so the model runtimes
+# (faster-whisper, edge-tts, ONNX Runtime, tokenizers) and the model files are not needed.
+# Ranges are the ones in requirements.txt, so a green suite here is a suite on the versions
+# production resolves to (tests/test_requirements_cover_imports.py keeps both true).
 fastapi>=0.115,<1.0
+# Not optional: the lifecycle tests start a real uvicorn on a real socket and hang up on it.
+# With the same extras as production, so the HTTP parser under test is the one deployed.
+uvicorn[standard]>=0.32,<1.0
 python-multipart>=0.0.12
 pydantic>=2.9,<3.0
 pydantic-settings>=2.6,<3.0
 anyio>=4.4
-numpy>=1.26
-opencv-python-headless>=4.10,<6.0
+numpy>=1.26,<2.3
+# Real in the suite: the frame sampler decodes real clips, and the OpenCV face engine's own
+# logic is tested against stand-ins for its two networks.
+opencv-python-headless>=4.10,<5.0
 
 pytest>=8.3
 httpx>=0.27
