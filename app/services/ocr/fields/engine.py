@@ -20,7 +20,6 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.core.errors import InvalidSchemaError
 from app.services.ocr import glyphs as shapes
 from app.services.ocr.fields.document import DocumentModel, Label, Ref
 from app.services.ocr.fields.lexicon import coverage, phrase_tokens, remainder, similarity
@@ -57,7 +56,13 @@ from app.services.ocr.fields.results import (
     CandidateInfo,
     FieldResult,
 )
-from app.services.ocr.fields.schema import NUMERIC, FieldSpec, Options, SchemaSpec
+from app.services.ocr.fields.schema import (
+    NUMERIC,
+    FieldSpec,
+    Options,
+    SchemaSpec,
+    require_reference_dates,
+)
 from app.services.ocr.fields.semantic import SemanticScorer
 from app.services.ocr.fields.verify import verify
 
@@ -222,7 +227,7 @@ class FieldEngine:
         """`reread(page, box, languages, scale) -> text | None` reads a place on the page again;
         without it the first reading decides, as it always did. `glyphs(page, box, text)` says what
         the shapes of a word's look-alike characters allow them to be (`glyphs.py`)."""
-        _require_reference_dates(schema.root, options)
+        require_reference_dates(schema.root, options)
         ctx = Context(options.date_order, options.number_style, _infer_style(doc))
 
         leaves: list[FieldSpec] = []
@@ -1031,28 +1036,6 @@ def _collect(
         elif child.item is not None:
             table_fields.append(child)
             table_fields.extend(c for c in child.item.children if c.is_scalar)
-
-
-def _require_reference_dates(spec: FieldSpec, options: Options) -> None:
-    """A derivation that counts to a date nobody gave is refused, never read off a clock."""
-    nodes = [*spec.children]
-    for node in nodes:
-        if node.type == "object":
-            nodes.extend(node.children)
-        elif node.type == "array" and node.item is not None and node.item.type == "object":
-            nodes.extend(node.item.children)
-        derive = node.derive
-        if derive is None:
-            continue
-        needs_date = derive.operation == "age_in_years" or (
-            derive.operation.startswith("duration_") and len(derive.sources) == 1
-        )
-        if needs_date and derive.as_of is None and options.reference_date is None:
-            raise InvalidSchemaError(
-                "A derivation counts to a reference date; give as_of in the schema or "
-                "reference_date in the options.",
-                details={"reason": "reference_date_required", "path": node.path},
-            )
 
 
 def _infer_style(doc: DocumentModel) -> str | None:

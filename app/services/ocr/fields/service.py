@@ -25,7 +25,14 @@ from app.core.config import Settings
 from app.core.errors import PayloadTooLargeError, SemanticUnavailableError
 from app.services.ocr.fields.document import DocumentModel
 from app.services.ocr.fields.engine import FieldEngine, Outcome
-from app.services.ocr.fields.schema import Limits, Options, SchemaSpec, parse_options, parse_schema
+from app.services.ocr.fields.schema import (
+    Limits,
+    Options,
+    SchemaSpec,
+    parse_options,
+    parse_schema,
+    require_reference_dates,
+)
 from app.services.ocr.fields.semantic import SemanticScorer, semantic_problem
 from app.services.ocr.gate import OcrGate
 from app.services.ocr.lifecycle import Deadline
@@ -78,6 +85,7 @@ class FieldExtractionService:
         # Everything that can be refused without the document is refused before it is read.
         options = parse_options(options_text)
         schema = parse_schema(schema_text, Limits.from_settings(settings))
+        require_reference_dates(schema.root, options)
         if options.semantic == "required" and self._scorer is None:
             raise SemanticUnavailableError(
                 "The local semantic model is not available on this server.",

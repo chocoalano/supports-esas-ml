@@ -454,6 +454,10 @@ def _item(node: Any, name: str, path: str, depth: int, counter: _Counter) -> Fie
 
     counter.fields -= 1  # `_field` counts every node; an element is the array's own content
     item = _field(node, name, item_path, depth, counter)
+    if item.is_scalar and item.derive is not None:
+        # A derivation is computed from the fields beside it, and one value of a list has none:
+        # it would be accepted, never checked and never computed. Refused, not ignored.
+        raise _refuse("keyword_not_applicable", item_path)
 
     # A table has one column per field of the item, nested objects flattened into it
     # (`lahir.tanggal` is the column `lahir_tanggal`). Two fields that flatten to one name would
@@ -703,6 +707,8 @@ def _derive(node: Any, path: str) -> Derive:
         uses = {"from", "as_of"}
     if set(node) - {"operation"} - uses:
         raise _refuse("derive_arity", path)
+    if operation.startswith("duration_") and len(sources) == 2 and node.get("as_of") is not None:
+        raise _refuse("derive_arity", path)  # counted to `to`: `as_of` would never be read
     if operation.startswith("duration_") and len(sources) > 2:
         raise _refuse("derive_arity", path)
     if operation in ("sum", "difference", "product") and len(sources) < 2:
@@ -753,6 +759,31 @@ def _check_derivations(parent: FieldSpec, limits: Limits) -> None:
             _check_derivations(child.item, limits)
 
     _no_cycle(graph, parent.path)
+
+
+def require_reference_dates(spec: FieldSpec, options: Options) -> None:
+    """A derivation that counts to a date nobody gave is refused, never read off a clock.
+
+    It needs the schema and the options and nothing of the document, so it is asked before the
+    document is read - and again by the engine, for whoever calls that directly."""
+    nodes = [*spec.children]
+    for node in nodes:
+        if node.type == "object":
+            nodes.extend(node.children)
+        elif node.type == "array" and node.item is not None and node.item.type == "object":
+            nodes.extend(node.item.children)
+        derive = node.derive
+        if derive is None:
+            continue
+        needs_date = derive.operation == "age_in_years" or (
+            derive.operation.startswith("duration_") and len(derive.sources) == 1
+        )
+        if needs_date and derive.as_of is None and options.reference_date is None:
+            raise InvalidSchemaError(
+                "A derivation counts to a reference date; give as_of in the schema or "
+                "reference_date in the options.",
+                details={"reason": "reference_date_required", "path": node.path},
+            )
 
 
 def _no_cycle(graph: dict[str, tuple[str, ...]], path: str) -> None:
