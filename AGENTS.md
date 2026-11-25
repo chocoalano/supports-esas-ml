@@ -420,7 +420,7 @@ make run           # uvicorn --reload di 127.0.0.1:8001
 make serve         # 2 worker, gaya produksi
 make test          # pytest
 make lint          # ruff check
-make fmt           # ruff check --fix + format
+make fmt           # ruff check --fix + format; berkas terlindungi/beku dikecualikan di pyproject
 
 # Speech
 scripts/provision_stt_model.py --env-file <speech.env>   # unduh + verifikasi offline
@@ -467,10 +467,13 @@ membaca komentarnya.
 
 ## 9. Ekstraksi field: apa yang perlu diketahui sebelum mengubahnya
 
-- **Jangan menjalankan `ruff format` pada direktori yang berisi berkas terlindungi** (`app/`,
-  `app/services/`, `app/api/routes/`). Dua kali pekerjaan ini memformat ulang `verification.py`,
-  `media.py`, dan lainnya tanpa sengaja dan harus dikembalikan dengan `git checkout`. Format hanya
-  path milik sendiri; periksa `git diff --stat HEAD -- <berkas terlindungi>` kosong.
+- **`ruff format` tidak boleh menyentuh berkas terlindungi atau korpus beku — dan sekarang
+  konfigurasinya yang menjaga, bukan ingatan.** Dua kali pekerjaan ini memformat ulang `verification.py`,
+  `media.py`, dan lainnya tanpa sengaja dan harus dikembalikan dengan `git checkout`. Berkas §B.3,
+  `scripts/field_corpus*.py`, dan berkas Face yang dirawat di `main` ada di `[tool.ruff.format] exclude`
+  (`pyproject.toml`, dengan `force-exclude`), jadi `make fmt` dan `ruff format <berkas>` melewatinya;
+  `tests/test_ops_scripts.py` gagal bila salah satunya kembali bisa diformat. Jangan menghapus baris dari
+  daftar itu agar suatu berkas "rapi", dan tetap periksa `git diff --stat HEAD -- <berkas terlindungi>` kosong.
 - **Mutasi dulu, percaya kemudian.** Aturan inti diuji dengan menonaktifkannya satu per satu dan
   memastikan suite gagal; beberapa mutan sengaja dibiarkan (pengaman berlapis) dan itu tercatat di laporan.
 - **Tiga kegagalan generik yang ditemukan dari korpus nyata** (semua punya test): tabel tertukar

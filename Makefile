@@ -123,6 +123,11 @@ test:
 lint:
 	$(BIN)/ruff check .
 
+# `ruff format .` hanya menyentuh yang boleh disentuh: berkas terlindungi (SPEECH_MODULE_PLAN
+# §B.3), korpus beku `scripts/field_corpus*.py`, dan berkas Face yang dirawat di `main`
+# dikecualikan di `[tool.ruff.format] exclude` (pyproject.toml), juga bila disebut satu per satu
+# (`force-exclude`). Jangan mengganti ini dengan daftar path di sini: pengecualiannya harus
+# berlaku juga untuk editor dan hook yang memanggil ruff langsung.
 fmt:
 	$(BIN)/ruff check --fix .
 	$(BIN)/ruff format .

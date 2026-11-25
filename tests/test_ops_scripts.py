@@ -6,8 +6,11 @@ them is found at the worst moment. What is pure in them is tested here.
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
@@ -42,3 +45,66 @@ def test_a_process_whose_environment_cannot_be_read_fails_the_check_instead_of_p
     (tmp_path / "41").mkdir()
     (tmp_path / "41" / "environ").write_bytes(b"FSA_RUNTIME_ROLE=ocr\0")
     assert smoke_deploy.process_environment("41", proc=tmp_path) == {"FSA_RUNTIME_ROLE": "ocr"}
+
+
+# --- make fmt: what the formatter is allowed to rewrite -----------------------------------------
+
+#: SPEECH_MODULE_PLAN §B.3: a change to one of these is a requirement violation, and a
+#: reformatting is a change.
+PROTECTED = [
+    "app/services/verification.py",
+    "app/services/liveness.py",
+    "app/services/challenge.py",
+    "app/services/face_engine.py",
+    "app/services/video.py",
+    "app/services/media.py",
+    "app/api/security.py",
+    "app/api/throttle.py",
+    "app/schemas/verification.py",
+    "app/schemas/liveness.py",
+]
+#: Ground truth written before the engine was run against it; rewriting it afterwards, even
+#: its whitespace, makes "frozen" a matter of trust.
+FROZEN = sorted(str(path.relative_to(ROOT)) for path in SCRIPTS.glob("field_corpus*.py"))
+
+
+def ruff_format_check(*paths: str) -> subprocess.CompletedProcess:
+    pytest.importorskip("ruff")
+
+    return subprocess.run(
+        [sys.executable, "-m", "ruff", "format", "--check", "--output-format", "concise", *paths],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_make_fmt_formats_the_tree_the_formatter_is_checked_on():
+    makefile = (ROOT / "Makefile").read_text()
+    recipe = makefile[makefile.index("\nfmt:") :].split("\n\n")[0]
+
+    assert "ruff format ." in recipe
+
+
+def test_the_formatter_leaves_protected_and_frozen_files_alone():
+    """`make fmt` ran `ruff format .` over everything. Twice that rewrote `verification.py` and
+    `media.py` by accident and had to be undone by hand; the rule against it lived in a
+    document. It lives in the formatter's own configuration now."""
+    result = ruff_format_check(".")
+    would_touch = {line.split(":", 1)[0] for line in result.stdout.splitlines() if ":" in line}
+
+    assert would_touch & {*PROTECTED, *FROZEN} == set(), result.stdout
+
+
+def test_naming_a_protected_file_to_the_formatter_does_not_get_it_reformatted():
+    """An editor or a hook passes the file by name, which skips `exclude` unless the
+    configuration says otherwise."""
+    result = ruff_format_check(*PROTECTED, *FROZEN)
+
+    assert "would be reformatted" not in result.stdout + result.stderr
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_the_frozen_corpora_are_the_four_the_evaluations_name():
+    assert len(FROZEN) == 4
