@@ -14,7 +14,7 @@ if ($env:OS -ne "Windows_NT") { throw "This script builds Windows executables an
 Remove-Item -Recurse -Force "$Root\build", $Dist -ErrorAction SilentlyContinue
 & $Python -m venv "$Root\build\venv"; $Py = "$Root\build\venv\Scripts\python.exe"
 & $Py -m pip install --upgrade pip
-& $Py -m pip install -r requirements.txt -r packaging\windows\requirements-build.txt
+& $Py -m pip install -r requirements.txt -r requirements-test.txt -r packaging\windows\requirements-build.txt
 if ($LASTEXITCODE) { throw "dependency installation failed" }
 & $Py -m pip freeze | Out-File -Encoding ascii "$Root\build\build-manifest.txt"
 

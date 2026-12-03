@@ -43,7 +43,7 @@ jobs:
           catch { $ok = $false; "BUILD ERROR: $_" | Tee-Object -FilePath build.log -Append }
           if (-not $ok) {
             # Annotations are readable without logging in; the raw log is not.
-            $tail = (Get-Content build.log -Tail 40 | ForEach-Object { $_ -replace '[\r\n]', '' }) -join '%0A'
+            $tail = (Get-Content build.log -Tail 12 | ForEach-Object { $_ -replace '[\r\n]', '' }) -join '%0A'
             Write-Host "::error title=build failed::$tail"
             exit 1
           }
