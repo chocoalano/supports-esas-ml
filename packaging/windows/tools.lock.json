@@ -1,0 +1,8 @@
+{
+  "winsw": {
+    "version": "2.12.0",
+    "url": "https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW-x64.exe",
+    "sha256": ""
+  },
+  "_note": "sha256 is empty on purpose: it has not been verified from a Windows build. Run build-windows.ps1 -TrustOnFirstUse once, review the printed hash against the release page, commit it here; later builds refuse a different file."
+}

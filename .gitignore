@@ -10,3 +10,5 @@ models/
 .DS_Store
 .corpus-cache/
 validation-results/
+dist/
+build/

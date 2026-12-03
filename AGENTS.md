@@ -523,3 +523,30 @@ Dokumen lengkapnya di `README.md` ("Kebijakan OCR"). Yang harus diingat saat men
   membuktikan apa pun: tiap proses (server dan setiap pekerja PDF) menulis penanda pemasangan hook.
 - **Rotasi halaman diverifikasi dengan membaca.** Deteksi orientasi pada halaman jarang-teks pernah memutar
   180° dan menghasilkan sampah; `_read_picture` membaca halaman asli bila hasil yang diputar buruk.
+
+## 11. Control Panel Windows (`controlpanel/`, `packaging/windows/`, `tests_controlpanel/`)
+
+Paket terpisah dari `app/`: **tidak mengimpor `app`**, ringan (psutil + PySide6), dirilis terpisah dari
+engine. Memanggil engine sebagai proses anak (`controlpanel.api_host run --service <nama>`, di bundle:
+`fsa-api.exe`) dan hanya berbicara lewat HTTP, berkas log, berkas state, dan berkas permintaan-stop.
+
+- **Kebenaran status ada tiga sumber**: proses yang dicatat layanan sendiri (pid + waktu pembuatan, jadi pid
+  yang didaur ulang tidak dikira milik kita), health check HTTP, dan niat panel (`wanted`) untuk membedakan
+  crash dari stop. "Running" = hidup **dan** health 2xx. Hanya proses yang terbukti milik kita yang pernah
+  di-signal/di-kill; yang menduduki port hanya dilaporkan.
+- **Satu instance per layanan** lewat kunci berkas OS (`procs.InstanceLock`), dipegang host; sama untuk mode
+  manual dan Windows Service, jadi keduanya tak bisa jalan bersamaan.
+- **Kredensial**: dibuat di mesin ini, disimpan di `config/secrets/<nama>.env` (0600 / icacls), tidak pernah di
+  `services.json`, XML WinSW, installer, UI (hanya label), atau log (`sanitize.py` + `SanitizingFilter` di host).
+  `FSA_DEBUG` selalu dipaksa `false`; panel tidak pernah mematikan autentikasi.
+- **Tambalan engine untuk Windows** (aditif, perilaku POSIX tak berubah): `tesseract._kill_group` (taskkill
+  /T, karena tak ada `killpg`/`SIGKILL`), `pdf_worker._limits` (lewati rlimit). `pdf_isolated` memakai
+  `selectors` pada pipa (hanya socket di Windows) sehingga di Windows `FSA_OCR_PDF_ISOLATION=off` dipaksa
+  `launch.build_env`: **jangan** mengubahnya jadi `process` tanpa menulis ulang pembacaan pipa dan mengujinya di Windows.
+- **Status bukti**: dijalankan nyata di macOS (runtime Face asli di bawah Supervisor: start, health, 401,
+  duplikat ditolak, `kill -9` dipulihkan, batas restart, bentrok port, adopsi setelah panel ditutup, tak ada
+  proses yatim, kunci tak bocor ke log). **Belum pernah dijalankan di Windows**: PyInstaller, Inno Setup, WinSW,
+  elevasi UAC, `icacls`, `msvcrt.locking`, `CREATE_NO_WINDOW`, uvicorn multi-worker, penanganan sinyal.
+  Jangan menyebut "READY" sebelum `.github/workflows/windows-build.yml` hijau dan VM Windows bersih menguji.
+- Menjalankan: `QT_QPA_PLATFORM=offscreen` untuk tes GUI; `pytest tests_controlpanel -o addopts=""`
+  (`-m "not integration"` melewati yang menjalankan engine sungguhan, ±10 dtk).

@@ -1,0 +1,6 @@
+# Build-time and panel runtime packages. The API engine's own pins are requirements.txt; the build
+# also records `pip freeze` of the exact build environment into the artifact (build-manifest.txt).
+psutil==7.2.2
+PySide6-Essentials==6.9.3
+nvidia-ml-py==13.580.82
+pyinstaller==6.22.3

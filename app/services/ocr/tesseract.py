@@ -25,6 +25,7 @@ import shutil
 import signal
 import struct
 import subprocess
+import sys
 import threading
 import time
 import zlib
@@ -441,8 +442,7 @@ def _end(process: subprocess.Popen) -> None:
     id - which is the group's - cannot have been given to anything else; afterwards it can.
     """
     if process.poll() is None:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(process.pid, signal.SIGKILL)
+        _kill_group(process)
         try:
             process.wait(timeout=KILL_WAIT_SECONDS)
         except subprocess.TimeoutExpired:  # pragma: no cover - a killed process answers wait
@@ -454,6 +454,23 @@ def _end(process: subprocess.Popen) -> None:
         with contextlib.suppress(OSError, ValueError):
             if stream is not None:
                 stream.close()
+
+
+def _kill_group(process: subprocess.Popen) -> None:
+    """SIGKILL the child's process group; on Windows (no groups, no SIGKILL) kill its tree."""
+    if sys.platform == "win32":
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(  # noqa: S603 - fixed argument list
+                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                capture_output=True,
+                timeout=KILL_WAIT_SECONDS,
+                check=False,
+            )
+        with contextlib.suppress(OSError):
+            process.kill()
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, signal.SIGKILL)
 
 
 def _load_failure(stderr: str) -> bool:

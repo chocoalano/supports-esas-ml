@@ -15,6 +15,11 @@ force-exclude = true
 select = ["E", "F", "I", "UP", "B", "SIM"]
 ignore = ["B008"]  # FastAPI uses callables in argument defaults on purpose.
 
+[tool.ruff.lint.per-file-ignores]
+# Long user-facing strings and UI layout in the Windows panel; every other rule still applies.
+"controlpanel/**" = ["E501"]
+"tests_controlpanel/**" = ["E501"]
+
 [tool.ruff.format]
 # What `make fmt` (`ruff format .`) must never rewrite. `ruff check` still lints all of it.
 # tests/test_ops_scripts.py fails if the first two groups ever become reformattable.
@@ -56,4 +61,5 @@ exclude = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = ["integration: runs the real API engine as a child process (slow)"]
 filterwarnings = ["ignore::DeprecationWarning"]

@@ -25,6 +25,9 @@ from typing import Any
 
 
 def _limits(cpu_seconds: int, memory_mb: int) -> None:
+    if sys.platform == "win32":
+        return  # no rlimits on Windows: the parent's wall-clock deadline and kill still apply
+
     import resource
 
     os.umask(0o077)

@@ -1,0 +1,66 @@
+name: windows-build
+# Builds the Windows executables, installer and portable zip on a Windows runner, then exercises them.
+# These steps have NOT been run yet (the repository was developed on macOS): the first green run on
+# GitHub is the first evidence. A hosted runner has Python installed system-wide, so it is not the
+# "clean machine without Python" the acceptance criteria require - that still needs a clean VM.
+on:
+  workflow_dispatch:
+    inputs:
+      trust_on_first_use:
+        description: "Accept the downloaded WinSW hash (first run only; then commit it)"
+        type: boolean
+        default: false
+  push:
+    tags: ["v*"]
+    # First evidence run: remove this branch trigger once the WinSW hash is committed.
+    branches: ["feature/windows-control-panel"]
+    paths: ["controlpanel/**", "packaging/windows/**", ".github/workflows/windows-build.yml", "app/**", "requirements*.txt"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+      - name: Build (tests, engine, panel, WinSW, portable zip, installer)
+        shell: pwsh
+        run: |
+          $args = @()
+          $lock = Get-Content packaging/windows/tools.lock.json -Raw | ConvertFrom-Json
+          # An empty pinned hash means the first run: accept it and print it for review.
+          if ("${{ inputs.trust_on_first_use }}" -eq "true" -or -not $lock.winsw.sha256) { $args += "-TrustOnFirstUse" }
+          ./packaging/windows/build-windows.ps1 @args
+      - name: Smoke test the frozen engine
+        shell: pwsh
+        run: ./packaging/windows/smoke-frozen.ps1 -Exe "$PWD\build\stage\PythonAPIServer\services\api-engine\fsa-api.exe"
+      - name: Installer end-to-end (silent install, upgrade keeps data, uninstall keeps data)
+        shell: pwsh
+        run: |
+          $setup = "$PWD\dist\Python-API-Server-Setup-x64.exe"; $dir = "$env:RUNNER_TEMP\pas"
+          $data = "$env:ProgramData\PythonAPIServer"; New-Item -ItemType Directory $data\config -Force | Out-Null
+          Set-Content "$data\config\marker.txt" "keep me"
+          Start-Process $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$dir" -Wait
+          if (-not (Test-Path "$dir\ControlPanel.exe")) { throw "ControlPanel.exe missing" }
+          if (-not (Test-Path "$dir\services\api-engine\fsa-api.exe")) { throw "engine missing" }
+          Start-Process $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$dir" -Wait   # upgrade in place
+          if (-not (Test-Path "$data\config\marker.txt")) { throw "upgrade removed user data" }
+          & "$dir\ControlPanel.exe" --version
+          Start-Process "$dir\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES" -Wait
+          if (Test-Path "$dir\ControlPanel.exe") { throw "uninstall left the program behind" }
+          if (-not (Test-Path "$data\config\marker.txt")) { throw "uninstall removed user data" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-package
+          path: |
+            dist/Python-API-Server-Setup-x64.exe
+            dist/Python-API-Server-Portable-x64.zip
+            build/build-manifest.txt
