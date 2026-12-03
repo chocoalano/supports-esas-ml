@@ -34,12 +34,12 @@ jobs:
       - name: Build (tests, engine, panel, WinSW, portable zip, installer)
         shell: pwsh
         run: |
-          $args = @()
+          $opts = @{}
           $lock = Get-Content packaging/windows/tools.lock.json -Raw | ConvertFrom-Json
           # An empty pinned hash means the first run: accept it and print it for review.
-          if ("${{ inputs.trust_on_first_use }}" -eq "true" -or -not $lock.winsw.sha256) { $args += "-TrustOnFirstUse" }
+          if ("${{ inputs.trust_on_first_use }}" -eq "true" -or -not $lock.winsw.sha256) { $opts["TrustOnFirstUse"] = $true }
           $ok = $true
-          try { & ./packaging/windows/build-windows.ps1 @args *>&1 | Tee-Object -FilePath build.log }
+          try { & ./packaging/windows/build-windows.ps1 @opts *>&1 | Tee-Object -FilePath build.log }
           catch { $ok = $false; "BUILD ERROR: $_" | Tee-Object -FilePath build.log -Append }
           if (-not $ok) {
             # Annotations are readable without logging in; the raw log is not.
