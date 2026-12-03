@@ -38,7 +38,15 @@ jobs:
           $lock = Get-Content packaging/windows/tools.lock.json -Raw | ConvertFrom-Json
           # An empty pinned hash means the first run: accept it and print it for review.
           if ("${{ inputs.trust_on_first_use }}" -eq "true" -or -not $lock.winsw.sha256) { $args += "-TrustOnFirstUse" }
-          ./packaging/windows/build-windows.ps1 @args
+          $ok = $true
+          try { & ./packaging/windows/build-windows.ps1 @args *>&1 | Tee-Object -FilePath build.log }
+          catch { $ok = $false; "BUILD ERROR: $_" | Tee-Object -FilePath build.log -Append }
+          if (-not $ok) {
+            # Annotations are readable without logging in; the raw log is not.
+            $tail = (Get-Content build.log -Tail 40 | ForEach-Object { $_ -replace '[\r\n]', '' }) -join '%0A'
+            Write-Host "::error title=build failed::$tail"
+            exit 1
+          }
       - name: Smoke test the frozen engine
         shell: pwsh
         run: ./packaging/windows/smoke-frozen.ps1 -Exe "$PWD\build\stage\PythonAPIServer\services\api-engine\fsa-api.exe"
