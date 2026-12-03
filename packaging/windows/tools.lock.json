@@ -2,7 +2,7 @@
   "winsw": {
     "version": "2.12.0",
     "url": "https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW-x64.exe",
-    "sha256": ""
+    "sha256": "05b82d46ad331cc16bdc00de5c6332c1ef818df8ceefcd49c726553209b3a0da"
   },
-  "_note": "sha256 is empty on purpose: it has not been verified from a Windows build. Run build-windows.ps1 -TrustOnFirstUse once, review the printed hash against the release page, commit it here; later builds refuse a different file."
+  "_note": "sha256 is of the file served by the release URL on 2026-12-04 (18,243,033 bytes, PE32+ x64), pinned from a local download; the publisher lists no checksum, so it was NOT cross-checked against a publisher-signed value. Builds refuse any other file."
 }
